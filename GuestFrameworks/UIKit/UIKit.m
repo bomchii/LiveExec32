@@ -6,10 +6,12 @@
 #include "LC32LegacyCanvas.h"
 #include "LC32UIKitCompatibility.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 const NSString *UIApplicationStatusBarHeightChangedNotification = @"UIApplicationStatusBarHeightChangedNotification";
 UIAccessibilityTraits UIAccessibilityTraitNone = 0;
@@ -344,6 +346,47 @@ static uint64_t LC32NoopLegacyAdZero64(id self, SEL _cmd) {
     return 0;
 }
 
+static BOOL LC32NoopLegacyAdYes(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return YES;
+}
+
+static void LC32StubLegacyAdMethodYes(const char *className,
+                                      const char *selectorName,
+                                      BOOL isClassMethod) {
+    Class cls = objc_getClass(className);
+    if(!cls) return;
+
+    SEL selector = sel_getUid(selectorName);
+    if(!selector) return;
+
+    Method method = isClassMethod
+        ? class_getClassMethod(cls, selector)
+        : class_getInstanceMethod(cls, selector);
+    if(!method) return;
+
+    char *returnType = method_copyReturnType(method);
+    if(!returnType) return;
+
+    const char *enc = returnType;
+    while(*enc == 'r' || *enc == 'n' || *enc == 'N' ||
+          *enc == 'o' || *enc == 'O' || *enc == 'R' ||
+          *enc == 'V') {
+        enc++;
+    }
+
+    const BOOL isBoolLike =
+        (*enc == 'c' || *enc == 'C' || *enc == 'B' ||
+         *enc == 'i' || *enc == 'I');
+    free(returnType);
+
+    if(!isBoolLike) return;
+    method_setImplementation(method, (IMP)LC32NoopLegacyAdYes);
+    printf("LC32: stubbed legacy ad SDK method %c[%s %s] -> YES\n",
+           isClassMethod ? '+' : '-', className, selectorName);
+}
+
 static void LC32StubLegacyAdMethod(const char *className,
                                    const char *selectorName,
                                    BOOL isClassMethod) {
@@ -456,6 +499,42 @@ static void LC32DisableLegacyAdMobNetworking(void) {
         { "Tapjoy", "connect:", YES },
         { "TapjoyConnect", "requestTapjoyConnect:", YES },
         { "TapjoyConnect", "connect:", YES },
+        { "OpenFeint", "hasUserApprovedFeint", YES },
+        { "OpenFeint", "isOnline", YES },
+        { "OpenFeint", "hasUserLoggedIn", YES },
+        { "OpenFeint", "initializeWithProductKey:andSecret:andDisplayName:andSettings:andDelegates:", YES },
+        { "OpenFeint", "launchDashboard", YES },
+        { "OpenFeint", "launchDashboardWithHighScorePage:", YES },
+        { "OpenFeint", "launchDashboardWithListLeaderboardsPage", YES },
+        { "OpenFeint", "launchDashboardWithAchievementsPage", YES },
+        { "OpenFeint", "launchDashboardWithDelegate:", YES },
+        { "VGVunglePub", "startWithPubAppID:", YES },
+        { "VGVunglePub", "startWithPubAppID:userData:", YES },
+        { "VGVunglePub", "playModalAd:animated:", YES },
+        { "VungleManager", "startWithAppId:", NO },
+        { "AdMobView", "requestAdWithDelegate:", YES },
+        { "GADInterstitial", "loadRequest:", NO },
+        { "GADInterstitial", "presentFromRootViewController:", NO },
+        { "GADRequest", "loadRequest:", NO },
+        { "GADRequest", "presentFromRootViewController:", NO },
+        { "AdWhirlView", "requestAdWhirlViewWithDelegate:", YES },
+        { "AdWhirlView", "requestFreshAd", NO },
+        { "BurstlyAnchor", "showAd", NO },
+        { "BurstlyAnchor", "requestAd", NO },
+        { "BurstlyAdWrapperView", "showAd", NO },
+        { "BurstlyAdWrapperView", "requestAd", NO },
+        { "AS_AdView", "showAd", NO },
+        { "AS_AdView", "requestAd", NO },
+        { "PHPublisherContentRequest", "send", NO },
+        { "PHPublisherContentRequest", "preload", NO },
+        { "PHPublisherOpenRequest", "send", NO },
+        { "PHPublisherOpenRequest", "preload", NO },
+        { "Crittercism", "enableWithAppID:", YES },
+        { "Crittercism", "enableWithAppID:andDelegate:", YES },
+        { "MCConfig", "start", NO },
+        { "MCSession", "start", NO },
+        { "MCSessionTracking", "start", NO },
+        { "MCCrashReportController", "start", NO },
     };
 
     const size_t targetCount =
@@ -466,6 +545,7 @@ static void LC32DisableLegacyAdMobNetworking(void) {
             kLegacyAdTargets[i].selectorName,
             kLegacyAdTargets[i].isClassMethod);
     }
+    LC32StubLegacyAdMethodYes("OpenFeint", "hasUserSetFeintAccess", YES);
 }
 
 /*
@@ -821,7 +901,96 @@ compatibleWithTraitCollection:nil];
 
 @end
 
+static NSString *(*LC32OriginalUIDeviceSystemVersion)(id, SEL);
+static NSString *LC32SpoofedUIDeviceSystemVersionValue;
+
+static BOOL LC32IsValidIOSVersionString(const char *raw) {
+    if(!raw || raw[0] == '\0') return NO;
+    const char *cursor = raw;
+    for(int part = 0; part < 3; part++) {
+        if(*cursor < '0' || *cursor > '9') return NO;
+        errno = 0;
+        char *end = NULL;
+        const long value = strtol(cursor, &end, 10);
+        if(errno != 0 || end == cursor || value < 0 || value > 999) {
+            return NO;
+        }
+        if(part == 0 && value < 1) return NO;
+        cursor = end;
+        if(*cursor == '\0') return YES;
+        if(*cursor != '.') return NO;
+        cursor++;
+    }
+    return NO;
+}
+
+static NSString *LC32SpoofedUIDeviceSystemVersion(id self, SEL _cmd) {
+    if(LC32SpoofedUIDeviceSystemVersionValue) {
+        return LC32SpoofedUIDeviceSystemVersionValue;
+    }
+    return LC32OriginalUIDeviceSystemVersion
+        ? LC32OriginalUIDeviceSystemVersion(self, _cmd)
+        : @"10.3.3";
+}
+
+static void LC32UIApplicationTerminate(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    _exit(0);
+}
+
+@implementation UIApplication (LC32Terminate)
+
++ (void)load {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        const SEL selectors[] = {
+            @selector(terminate),
+            @selector(terminateWithSuccess),
+        };
+        for(size_t i = 0;
+                i < sizeof(selectors) / sizeof(selectors[0]); i++) {
+            if(!class_addMethod(self, selectors[i],
+                    (IMP)LC32UIApplicationTerminate, "v@:")) {
+                Method method = class_getInstanceMethod(self, selectors[i]);
+                if(method) {
+                    method_setImplementation(
+                        method, (IMP)LC32UIApplicationTerminate);
+                }
+            }
+        }
+    });
+}
+
+@end
+
 @implementation UIDevice (LC32LegacyUniqueIdentifier)
+
++ (void)load {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        const char *env = getenv("LC32_IOS_VERSION");
+        if(env && strcmp(env, "host") == 0) {
+            return;
+        }
+        NSString *spoofed = @"10.3.3";
+        if(env && env[0] != '\0' && LC32IsValidIOSVersionString(env)) {
+            NSString *parsed = [NSString stringWithUTF8String:env];
+            if(parsed.length > 0) {
+                spoofed = parsed;
+            }
+        }
+        LC32SpoofedUIDeviceSystemVersionValue = [spoofed copy];
+        Method method = class_getInstanceMethod(
+            self, @selector(systemVersion));
+        if(method) {
+            LC32OriginalUIDeviceSystemVersion =
+                (NSString *(*)(id, SEL))method_getImplementation(method);
+            method_setImplementation(
+                method, (IMP)LC32SpoofedUIDeviceSystemVersion);
+        }
+    });
+}
 
 - (UIUserInterfaceIdiom)userInterfaceIdiom {
 #if LC32_UIKIT_COMPATIBILITY

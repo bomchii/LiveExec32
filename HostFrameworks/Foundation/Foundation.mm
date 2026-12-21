@@ -1,10 +1,12 @@
 @import Foundation;
 #import <objc/runtime.h>
 #import "bridge.h"
+#import "../LC32/host_selector_hooks.h"
 #import "MachPort.h"
 #include "filesystem.h"
 #include "../../GuestFrameworks/Foundation/LC32FoundationBridge.h"
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -69,6 +71,13 @@ BOOL LC32ShouldSubstituteMissingArchivedClass(NSString *className) {
         "GAD",
         "AdMob",
         "PlayHaven",
+        "AdWhirl",
+        "Burstly",
+        "AS_",
+        "AltAds",
+        "VGVungle",
+        "FLStat",
+        "Crittercism",
     };
     for(size_t i = 0; i < sizeof(kDeadSDKPrefixes) / sizeof(kDeadSDKPrefixes[0]); ++i) {
         const char *prefix = kDeadSDKPrefixes[i];
@@ -92,7 +101,158 @@ void LC32LogMissingArchivedClassOnce(NSString *className) {
     }
 }
 
+bool LC32ParseIOSVersion(const char *raw,
+                         NSOperatingSystemVersion *outVersion) {
+    if(!raw || !raw[0] || !outVersion) return false;
+    NSInteger parts[3] = {0, 0, 0};
+    const char *cursor = raw;
+    for(int index = 0; index < 3; ++index) {
+        if(*cursor < '0' || *cursor > '9') return false;
+        errno = 0;
+        char *end = nullptr;
+        const long value = strtol(cursor, &end, 10);
+        if(errno != 0 || end == cursor || value < 0 || value > 999) {
+            return false;
+        }
+        if(index == 0 && value < 1) return false;
+        parts[index] = static_cast<NSInteger>(value);
+        cursor = end;
+        if(*cursor == '\0') {
+            outVersion->majorVersion = parts[0];
+            outVersion->minorVersion = parts[1];
+            outVersion->patchVersion = parts[2];
+            return true;
+        }
+        if(*cursor != '.') return false;
+        ++cursor;
+    }
+    return false;
+}
+
+bool LC32GetSpoofedOSVersion(NSOperatingSystemVersion *outVersion) {
+    // Do not latch in +load: LC32RunGuest applies bundle quirks / env files
+    // after dyld finishes loading host frameworks.
+    const char *env = getenv("LC32_IOS_VERSION");
+    if(env && strcmp(env, "host") == 0) {
+        return false;
+    }
+    NSOperatingSystemVersion version = {10, 3, 3};
+    if(env && env[0]) {
+        NSOperatingSystemVersion parsed = {0, 0, 0};
+        if(LC32ParseIOSVersion(env, &parsed)) {
+            version = parsed;
+        }
+    }
+    if(outVersion) {
+        *outVersion = version;
+    }
+    return true;
+}
+
+NSArray<NSString *> *LC32GetSpoofedPreferredLanguages() {
+    const char *env = getenv("LC32_PREFERRED_LANGUAGES");
+    if(!env || !env[0]) return nil;
+    NSString *raw = [NSString stringWithUTF8String:env];
+    if(!raw || raw.length == 0) return nil;
+    NSArray<NSString *> *components =
+        [raw componentsSeparatedByString:@","];
+    NSMutableArray<NSString *> *result = [NSMutableArray array];
+    NSCharacterSet *whitespace =
+        [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    for(NSString *item in components) {
+        NSString *trimmed =
+            [item stringByTrimmingCharactersInSet:whitespace];
+        if(trimmed.length > 0) {
+            [result addObject:trimmed];
+        }
+    }
+    return result.count > 0 ? result : nil;
+}
+
 } // namespace
+
+@interface NSProcessInfo (LC32SpoofedOSVersion)
+- (NSOperatingSystemVersion)lc32_guestOperatingSystemVersion;
+- (NSString *)lc32_guestOperatingSystemVersionString;
+- (BOOL)lc32_guestIsOperatingSystemAtLeastVersion:
+    (NSOperatingSystemVersion)version;
+@end
+
+@implementation NSProcessInfo (LC32SpoofedOSVersion)
+
++ (void)load {
+    LC32RegisterHostSelectorHook(
+        self, @selector(operatingSystemVersion),
+        {@selector(lc32_guestOperatingSystemVersion), nullptr});
+    LC32RegisterHostSelectorHook(
+        self, @selector(operatingSystemVersionString),
+        {@selector(lc32_guestOperatingSystemVersionString), nullptr});
+    LC32RegisterHostSelectorHook(
+        self, @selector(isOperatingSystemAtLeastVersion:),
+        {@selector(lc32_guestIsOperatingSystemAtLeastVersion:), nullptr});
+}
+
+- (NSOperatingSystemVersion)lc32_guestOperatingSystemVersion {
+    NSOperatingSystemVersion version = {10, 3, 3};
+    if(LC32GetSpoofedOSVersion(&version)) return version;
+    const SEL selector = @selector(operatingSystemVersion);
+    return ((NSOperatingSystemVersion (*)(id, SEL))LC32NativeHostMethod(
+        self, selector))(self, selector);
+}
+
+- (NSString *)lc32_guestOperatingSystemVersionString {
+    NSOperatingSystemVersion version = {10, 3, 3};
+    if(LC32GetSpoofedOSVersion(&version)) {
+        return [NSString stringWithFormat:@"Version %ld.%ld.%ld (Build 14G60)",
+            static_cast<long>(version.majorVersion),
+            static_cast<long>(version.minorVersion),
+            static_cast<long>(version.patchVersion)];
+    }
+    const SEL selector = @selector(operatingSystemVersionString);
+    return ((NSString *(*)(id, SEL))LC32NativeHostMethod(
+        self, selector))(self, selector);
+}
+
+- (BOOL)lc32_guestIsOperatingSystemAtLeastVersion:
+        (NSOperatingSystemVersion)version {
+    NSOperatingSystemVersion spoofed = {10, 3, 3};
+    if(!LC32GetSpoofedOSVersion(&spoofed)) {
+        const SEL selector = @selector(isOperatingSystemAtLeastVersion:);
+        return ((BOOL (*)(id, SEL, NSOperatingSystemVersion))
+            LC32NativeHostMethod(self, selector))(self, selector, version);
+    }
+    if(spoofed.majorVersion != version.majorVersion) {
+        return spoofed.majorVersion > version.majorVersion;
+    }
+    if(spoofed.minorVersion != version.minorVersion) {
+        return spoofed.minorVersion > version.minorVersion;
+    }
+    return spoofed.patchVersion >= version.patchVersion;
+}
+
+@end
+
+@interface NSLocale (LC32PreferredLanguages)
++ (NSArray<NSString *> *)lc32_guestPreferredLanguages;
+@end
+
+@implementation NSLocale (LC32PreferredLanguages)
+
++ (void)load {
+    LC32RegisterHostSelectorHook(
+        object_getClass(self), @selector(preferredLanguages),
+        {@selector(lc32_guestPreferredLanguages), nullptr});
+}
+
++ (NSArray<NSString *> *)lc32_guestPreferredLanguages {
+    NSArray<NSString *> *overrideLanguages = LC32GetSpoofedPreferredLanguages();
+    if(overrideLanguages) return overrideLanguages;
+    const SEL selector = @selector(preferredLanguages);
+    return ((NSArray<NSString *> *(*)(id, SEL))LC32NativeHostMethod(
+        self, selector))(self, selector);
+}
+
+@end
 
 @interface LC32MissingArchivedObject : NSObject <NSCoding>
 @end

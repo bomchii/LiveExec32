@@ -380,6 +380,7 @@ enum {
 };
 
 static uint8_t LC32SilentRemoteIOComponent;
+static uint8_t LC32SilentVoiceProcessingIOComponent;
 static uint8_t LC32SilentSpatialMixerComponent;
 static uint8_t LC32SilentAUConverterComponent;
 static uint8_t LC32SilentMultiChannelMixerComponent;
@@ -759,11 +760,22 @@ static LC32SilentAudioPump *LC32SilentAudioCreatePump(
     }
     const size_t bytes = (size_t)pump->numberFrames *
         pump->format.mBytesPerFrame;
-    if(bytes > SIZE_MAX - 15u) {
+    size_t strideBytes = bytes;
+    if(pump->numberBuffers > 1) {
+        /* Some legacy titles (e.g. Resident Evil 4) write interleaved stereo
+         * into buffer 0 despite requesting a non-interleaved format. Give
+         * each planar buffer at least 2x slack so that write stays in bounds. */
+        if(strideBytes > SIZE_MAX / 2u) {
+            LC32SilentAudioDestroyPump(pump);
+            return NULL;
+        }
+        strideBytes *= 2u;
+    }
+    if(strideBytes > SIZE_MAX - 15u) {
         LC32SilentAudioDestroyPump(pump);
         return NULL;
     }
-    pump->audioBufferStride = (bytes + 15u) & ~(size_t)15u;
+    pump->audioBufferStride = (strideBytes + 15u) & ~(size_t)15u;
     if(pump->numberBuffers >
        LC32SilentAudioMaximumBufferBytes / pump->audioBufferStride) {
         LC32SilentAudioDestroyPump(pump);
@@ -981,6 +993,8 @@ AudioComponent AudioComponentFindNext(
     } candidates[] = {
         {(AudioComponent)&LC32SilentRemoteIOComponent,
             kAudioUnitType_Output, kAudioUnitSubType_RemoteIO},
+        {(AudioComponent)&LC32SilentVoiceProcessingIOComponent,
+            kAudioUnitType_Output, kAudioUnitSubType_VoiceProcessingIO},
         {(AudioComponent)&LC32SilentSpatialMixerComponent,
             kAudioUnitType_Mixer, kAudioUnitSubType_SpatialMixer},
         {(AudioComponent)&LC32SilentAUConverterComponent,
@@ -1028,7 +1042,8 @@ OSStatus AudioComponentInstanceNew(AudioComponent inComponent,
     if(!outInstance) return kAudio_ParamError;
 
     LC32SilentAudioUnitKind kind;
-    if(inComponent == (AudioComponent)&LC32SilentRemoteIOComponent) {
+    if(inComponent == (AudioComponent)&LC32SilentRemoteIOComponent ||
+       inComponent == (AudioComponent)&LC32SilentVoiceProcessingIOComponent) {
         kind = LC32SilentAudioUnitKindRemoteIO;
     } else if(inComponent == (AudioComponent)&LC32SilentSpatialMixerComponent) {
         kind = LC32SilentAudioUnitKindSpatialMixer;

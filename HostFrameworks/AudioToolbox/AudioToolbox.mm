@@ -1229,6 +1229,7 @@ bool IsAudioSessionObjectProperty(AudioSessionPropertyID property) {
 std::once_flag nativeAudioSessionInitializationOnce;
 OSStatus nativeAudioSessionInitializationStatus =
     kAudioSessionInitializationError;
+std::atomic<u32> otherMixableAudioShouldDuck{0};
 
 OSStatus EnsureNativeAudioSessionInitialized() {
     std::call_once(nativeAudioSessionInitializationOnce, [] {
@@ -1311,6 +1312,16 @@ OSStatus DispatchAudioSessionSetProperty(
             ? noErr : kAudio_ParamError;
     }
 
+    if(property == kAudioSessionProperty_OtherMixableAudioShouldDuck) {
+        if(dataSize != sizeof(UInt32))
+            return kAudioSessionBadPropertySizeError;
+        UInt32 duck = 0;
+        memcpy(&duck, bytes.data(), sizeof(duck));
+        otherMixableAudioShouldDuck.store(duck ? 1u : 0u,
+            std::memory_order_relaxed);
+        return noErr;
+    }
+
     const OSStatus initializationStatus =
         EnsureNativeAudioSessionInitialized();
     if(initializationStatus != noErr) return initializationStatus;
@@ -1364,6 +1375,12 @@ NSString *LegacyAudioRouteFromAVAudioSession(id session) {
 OSStatus DispatchObservedAudioSessionProperty(
         const LC32AudioToolboxCall &call, bool &handled) {
     handled = true;
+    if(SlotU32(call, 0) ==
+            kAudioSessionProperty_OtherMixableAudioShouldDuck) {
+        const u32 value = otherMixableAudioShouldDuck.load(
+            std::memory_order_relaxed);
+        return WriteAudioSessionValue(call, &value, sizeof(value));
+    }
     id session = SharedAVAudioSession();
     if(!session) {
         handled = false;
