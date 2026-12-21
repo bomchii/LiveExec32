@@ -47,6 +47,7 @@ std::vector<HandleEntry> gHandles;
 std::unordered_map<void *, uint32_t> gDeviceTokens;
 std::unordered_map<void *, uint32_t> gContextTokens;
 std::atomic<uint32_t> gSilentCurrentContextToken{0};
+std::atomic<double> gFallbackMixerOutputRate{44100.0};
 
 static bool UseSilentSimulatorContext() {
 #if TARGET_OS_SIMULATOR
@@ -1038,6 +1039,49 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
                 static_cast<size_t>(samples) * bytesPerSample);
             alcCaptureSamples(device, bytes.data(), samples);
             if (!WriteGuestArray(w[1], bytes)) return 0;
+            break;
+        }
+        case LC32_OPENAL_OP_alcMacOSXMixerOutputRate: {
+            const uint64_t bits = static_cast<uint64_t>(w[0]) |
+                (static_cast<uint64_t>(w[1]) << 32);
+            double rate = 0.0;
+            std::memcpy(&rate, &bits, sizeof(rate));
+            if (std::isfinite(rate) && rate > 0.0) {
+                gFallbackMixerOutputRate.store(rate, std::memory_order_release);
+            }
+            if (!UseSilentSimulatorContext()) {
+                using SetRateProc = ALvoid (*)(const ALdouble);
+                auto proc = reinterpret_cast<SetRateProc>(
+                    alcGetProcAddress(nullptr, "alcMacOSXMixerOutputRate"));
+                if (!proc) {
+                    proc = reinterpret_cast<SetRateProc>(
+                        dlsym(RTLD_DEFAULT, "alcMacOSXMixerOutputRate"));
+                }
+                if (proc) proc(rate);
+            }
+            break;
+        }
+        case LC32_OPENAL_OP_alcMacOSXGetMixerOutputRate: {
+            double rate = gFallbackMixerOutputRate.load(std::memory_order_acquire);
+            if (!UseSilentSimulatorContext()) {
+                using GetRateProc = ALdouble (*)();
+                auto proc = reinterpret_cast<GetRateProc>(
+                    alcGetProcAddress(nullptr, "alcMacOSXGetMixerOutputRate"));
+                if (!proc) {
+                    proc = reinterpret_cast<GetRateProc>(
+                        dlsym(RTLD_DEFAULT, "alcMacOSXGetMixerOutputRate"));
+                }
+                if (proc) {
+                    const double hostRate = proc();
+                    if (std::isfinite(hostRate) && hostRate > 0.0) {
+                        rate = hostRate;
+                    }
+                }
+            }
+            uint64_t bits = 0;
+            std::memcpy(&bits, &rate, sizeof(bits));
+            w[0] = static_cast<uint32_t>(bits & 0xffffffffu);
+            w[1] = static_cast<uint32_t>(bits >> 32);
             break;
         }
         default:

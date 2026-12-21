@@ -116,6 +116,8 @@ enum {
     LC32_OPENAL_OP_alcCaptureStart,
     LC32_OPENAL_OP_alcCaptureStop,
     LC32_OPENAL_OP_alcCaptureSamples,
+    LC32_OPENAL_OP_alcMacOSXMixerOutputRate,
+    LC32_OPENAL_OP_alcMacOSXGetMixerOutputRate,
 
     LC32_OPENAL_OP_COUNT
 };

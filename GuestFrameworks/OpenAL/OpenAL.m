@@ -72,6 +72,15 @@ static ALdouble LC32OpenALDoubleResult(uint32_t low, uint32_t high) {
     return result.value;
 }
 
+static void LC32OpenALDoubleWords(ALdouble value, uint32_t *low, uint32_t *high) {
+    union {
+        ALdouble value;
+        uint64_t bits;
+    } converted = { .value = value };
+    *low = (uint32_t)(converted.bits & 0xffffffffu);
+    *high = (uint32_t)(converted.bits >> 32);
+}
+
 static const char *LC32OpenALCopyString(LC32OpenALOpcode opcode,
                                         uint32_t argument0,
                                         uint32_t argument1,
@@ -308,6 +317,18 @@ LC32_OPENAL_PTRRET1(ALCdevice *, alcOpenDevice, const ALCchar *, devicename, LC3
 LC32_OPENAL_RET1(ALCboolean, alcCloseDevice, ALCdevice *, device, LC32_OPENAL_PTR(device))
 LC32_OPENAL_RET1(ALCenum, alcGetError, ALCdevice *, device, LC32_OPENAL_PTR(device))
 
+ALvoid alcMacOSXMixerOutputRate(const ALdouble value) {
+    LC32_OPENAL_PACKET();
+    LC32OpenALDoubleWords(value, &packet.words[0], &packet.words[1]);
+    LC32_OPENAL_CALL(alcMacOSXMixerOutputRate);
+}
+
+ALdouble alcMacOSXGetMixerOutputRate(void) {
+    LC32_OPENAL_PACKET();
+    LC32_OPENAL_CALL(alcMacOSXGetMixerOutputRate);
+    return LC32OpenALDoubleResult(packet.words[0], packet.words[1]);
+}
+
 ALCboolean alcIsExtensionPresent(ALCdevice *device, const ALCchar *extname) {
     (void)device;
     (void)extname;
@@ -448,6 +469,8 @@ static void *LC32OpenALLookupALCProc(const char *name) {
     LC32_OPENAL_PROC(alcCaptureStart);
     LC32_OPENAL_PROC(alcCaptureStop);
     LC32_OPENAL_PROC(alcCaptureSamples);
+    LC32_OPENAL_PROC(alcMacOSXMixerOutputRate);
+    LC32_OPENAL_PROC(alcMacOSXGetMixerOutputRate);
     /* Apple's static-buffer extension is also queried through the ALC API. */
     LC32_OPENAL_PROC(alBufferDataStatic);
     return NULL;
