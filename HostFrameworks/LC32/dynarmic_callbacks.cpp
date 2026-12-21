@@ -2,6 +2,7 @@
 #include "dynarmic_syscalls.h"
 #include "darwin_file_syscalls.h"
 #include "crash_exception.h"
+#include <sys/resource.h>
 
 namespace {
 static kern_return_t WaitForGuestSemaphore(
@@ -17,10 +18,29 @@ static kern_return_t WaitForGuestSemaphore(
         ? Clock::now() + std::chrono::seconds(timeout->tv_sec) +
             std::chrono::nanoseconds(timeout->tv_nsec)
         : Clock::time_point{};
+    static const uint32_t mainThreadWakeMs = [] {
+        const char *env = getenv("LC32_MACH_SEMAPHORE_WAKE_MS");
+        if (env == nullptr || env[0] == '\0') {
+            return 0u;
+        }
+        char *end = nullptr;
+        unsigned long parsed = strtoul(env, &end, 10);
+        if (end == env || *end != '\0' || parsed == 0) {
+            return 0u;
+        }
+        return static_cast<uint32_t>(std::min<unsigned long>(parsed, 60000UL));
+    }();
     for (;;) {
         bool threadStateInterrupted = false;
         const kern_return_t result = debugger_aware_host_wait([&] {
-            if (timeout == nullptr) return semaphore_wait_trap(semaphore);
+            if (timeout == nullptr) {
+                if (mainThreadWakeMs > 0 && pthread_main_np() != 0) {
+                    return semaphore_timedwait_trap(
+                        semaphore, mainThreadWakeMs / 1000u,
+                        (mainThreadWakeMs % 1000u) * 1000000u);
+                }
+                return semaphore_wait_trap(semaphore);
+            }
             const auto remaining = std::max(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     deadline - Clock::now()).count(), int64_t{0});
@@ -2134,7 +2154,6 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
             case SYS_setgid:
             case SYS_setegid:
             case SYS_seteuid:
-            case SYS_setrlimit:
             case SYS_mknod:
             case SYS_reboot:
             case SYS_chroot:
@@ -2163,6 +2182,40 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 cpu->Regs()[0] =
                     return_with_carry_direct(EPERM, true);
                 break;
+            case SYS_setrlimit: {
+                static_assert(sizeof(struct rlimit) == 16,
+                    "unexpected Darwin rlimit layout");
+                const int resource = static_cast<int>(cpu->Regs()[0]);
+                const u32 guestRlp = cpu->Regs()[1];
+                if (guestRlp == 0) {
+                    cpu->Regs()[0] = return_with_carry_direct(EFAULT, true);
+                    break;
+                }
+                struct rlimit guestLimit = {};
+                if (!read_guest_memory_with_permissions(
+                        guestRlp, &guestLimit, sizeof(guestLimit),
+                        PROT_READ)) {
+                    cpu->Regs()[0] = return_with_carry_direct(EFAULT, true);
+                    break;
+                }
+                if (resource == RLIMIT_CORE) {
+                    cpu->Regs()[0] = return_with_carry_direct(0, false);
+                    break;
+                }
+                if (resource == RLIMIT_NOFILE) {
+                    struct rlimit hostLimit = {};
+                    if (getrlimit(RLIMIT_NOFILE, &hostLimit) == 0) {
+                        struct rlimit target = hostLimit;
+                        target.rlim_cur = std::min(
+                            guestLimit.rlim_cur, hostLimit.rlim_max);
+                        (void)setrlimit(RLIMIT_NOFILE, &target);
+                    }
+                    cpu->Regs()[0] = return_with_carry_direct(0, false);
+                    break;
+                }
+                cpu->Regs()[0] = return_with_carry_direct(0, false);
+                break;
+            }
             case SYS_abort_with_payload: {
                 u32 reasonFlagsHigh = 0;
                 if (!read_guest_memory_with_permissions(
