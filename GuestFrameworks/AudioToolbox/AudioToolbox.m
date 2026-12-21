@@ -2307,6 +2307,34 @@ OSStatus AudioFileGetPropertyInfo(AudioFileID audioFile,
         LC32_AUDIO_U32((uintptr_t)isWritable));
 }
 
+OSStatus AudioFileGetGlobalInfoSize(AudioFilePropertyID inPropertyID,
+                                    UInt32 inSpecifierSize,
+                                    void *inSpecifier,
+                                    UInt32 *outDataSize) {
+    if(!outDataSize) return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioFileGetGlobalInfoSize,
+        LC32_AUDIO_U32(inPropertyID),
+        LC32_AUDIO_U32(inSpecifierSize),
+        LC32_AUDIO_U32((uintptr_t)inSpecifier),
+        LC32_AUDIO_U32((uintptr_t)outDataSize));
+}
+
+OSStatus AudioFileGetGlobalInfo(AudioFilePropertyID inPropertyID,
+                                UInt32 inSpecifierSize,
+                                void *inSpecifier,
+                                UInt32 *ioDataSize,
+                                void *outPropertyData) {
+    if(!ioDataSize || !outPropertyData) return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioFileGetGlobalInfo,
+        LC32_AUDIO_U32(inPropertyID),
+        LC32_AUDIO_U32(inSpecifierSize),
+        LC32_AUDIO_U32((uintptr_t)inSpecifier),
+        LC32_AUDIO_U32((uintptr_t)ioDataSize),
+        LC32_AUDIO_U32((uintptr_t)outPropertyData));
+}
+
 OSStatus AudioFileReadBytes(AudioFileID audioFile,
                             Boolean useCache,
                             SInt64 startingByte,

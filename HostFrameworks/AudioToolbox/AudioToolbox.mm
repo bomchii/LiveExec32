@@ -2241,6 +2241,135 @@ OSStatus DispatchAudioFileGetPropertyInfo(
     return noErr;
 }
 
+bool AudioFileGlobalInfoUsesCFObjectSpecifier(AudioFilePropertyID prop) {
+    switch(prop) {
+        case kAudioFileGlobalInfo_TypesForExtension:
+        case kAudioFileGlobalInfo_TypesForUTI:
+        case kAudioFileGlobalInfo_TypesForMIME:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool AudioFileGlobalInfoReturnsCFObject(AudioFilePropertyID prop) {
+    switch(prop) {
+        case kAudioFileGlobalInfo_FileTypeName:
+        case kAudioFileGlobalInfo_AllExtensions:
+        case kAudioFileGlobalInfo_AllUTIs:
+        case kAudioFileGlobalInfo_AllMIMETypes:
+        case kAudioFileGlobalInfo_ExtensionsForType:
+        case kAudioFileGlobalInfo_UTIsForType:
+        case kAudioFileGlobalInfo_MIMETypesForType:
+            return true;
+        default:
+            return false;
+    }
+}
+
+OSStatus DispatchAudioFileGetGlobalInfoSize(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 4)) return kAudio_ParamError;
+    const AudioFilePropertyID prop = SlotU32(call, 0);
+    const u32 specSize = SlotU32(call, 1);
+    const u32 specAddr = SlotU32(call, 2);
+    const u32 outSizeAddr = SlotU32(call, 3);
+    if(!outSizeAddr || specSize > kMaximumAudioBytes) return kAudio_ParamError;
+
+    UInt32 dataSize = 0;
+    OSStatus status = noErr;
+    if(AudioFileGlobalInfoUsesCFObjectSpecifier(prop)) {
+        if(specSize != sizeof(u32) || !specAddr) return kAudio_ParamError;
+        u32 guestObj = 0;
+        if(!ReadGuestU32(specAddr, guestObj) || !guestObj)
+            return kAudio_ParamError;
+        CFTypeRef hostObj = reinterpret_cast<CFTypeRef>(
+            static_cast<uintptr_t>(LC32LookupHostMapping(guestObj)));
+        if(!hostObj) return kAudio_ParamError;
+        status = AudioFileGetGlobalInfoSize(
+            prop, sizeof(CFTypeRef), &hostObj, &dataSize);
+    } else {
+        std::vector<uint8_t> specBuf(specSize);
+        if(specSize && (!specAddr ||
+                !ReadGuestBytes(specAddr, specSize, specBuf.data()))) {
+            return kAudio_ParamError;
+        }
+        status = AudioFileGetGlobalInfoSize(
+            prop, specSize, specSize ? specBuf.data() : nullptr, &dataSize);
+    }
+    if(status != noErr) return status;
+    if(AudioFileGlobalInfoReturnsCFObject(prop)) dataSize = sizeof(u32);
+    return WriteGuestU32(outSizeAddr, dataSize) ? noErr : kAudio_ParamError;
+}
+
+OSStatus DispatchAudioFileGetGlobalInfo(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 5)) return kAudio_ParamError;
+    const AudioFilePropertyID prop = SlotU32(call, 0);
+    const u32 specSize = SlotU32(call, 1);
+    const u32 specAddr = SlotU32(call, 2);
+    const u32 ioSizeAddr = SlotU32(call, 3);
+    const u32 outDataAddr = SlotU32(call, 4);
+    if(!ioSizeAddr || !outDataAddr || specSize > kMaximumAudioBytes)
+        return kAudio_ParamError;
+
+    u32 guestSize = 0;
+    if(!ReadGuestU32(ioSizeAddr, guestSize) || guestSize > kMaximumAudioBytes)
+        return kAudio_ParamError;
+
+    CFTypeRef cfSpec = nullptr;
+    std::vector<uint8_t> rawSpec;
+    void *hostSpec = nullptr;
+    UInt32 hostSpecSize = 0;
+    if(AudioFileGlobalInfoUsesCFObjectSpecifier(prop)) {
+        if(specSize != sizeof(u32) || !specAddr) return kAudio_ParamError;
+        u32 guestObj = 0;
+        if(!ReadGuestU32(specAddr, guestObj) || !guestObj)
+            return kAudio_ParamError;
+        cfSpec = reinterpret_cast<CFTypeRef>(
+            static_cast<uintptr_t>(LC32LookupHostMapping(guestObj)));
+        if(!cfSpec) return kAudio_ParamError;
+        hostSpec = &cfSpec;
+        hostSpecSize = sizeof(CFTypeRef);
+    } else if(specSize) {
+        if(!specAddr) return kAudio_ParamError;
+        rawSpec.resize(specSize);
+        if(!ReadGuestBytes(specAddr, specSize, rawSpec.data()))
+            return kAudio_ParamError;
+        hostSpec = rawSpec.data();
+        hostSpecSize = specSize;
+    }
+
+    if(AudioFileGlobalInfoReturnsCFObject(prop)) {
+        if(guestSize < sizeof(u32)) return kAudio_ParamError;
+        CFTypeRef nativeObj = nullptr;
+        UInt32 nativeSize = sizeof(CFTypeRef);
+        const OSStatus status = AudioFileGetGlobalInfo(
+            prop, hostSpecSize, hostSpec, &nativeSize, &nativeObj);
+        if(status != noErr) return status;
+        const u32 guestObj = nativeObj
+            ? LC32GuestObjectForOwnedHostObject(nativeObj) : 0;
+        if(!WriteGuestU32(outDataAddr, guestObj) ||
+           !WriteGuestU32(ioSizeAddr, sizeof(u32))) {
+            return kAudio_ParamError;
+        }
+        return noErr;
+    }
+
+    std::vector<uint8_t> outBuf(guestSize);
+    UInt32 nativeSize = guestSize;
+    const OSStatus status = AudioFileGetGlobalInfo(
+        prop, hostSpecSize, hostSpec, &nativeSize,
+        guestSize ? outBuf.data() : nullptr);
+    if(status != noErr) return status;
+    if(nativeSize > guestSize) return kAudio_ParamError;
+    if((nativeSize && !WriteGuestBytes(outDataAddr, nativeSize, outBuf.data())) ||
+       !WriteGuestU32(ioSizeAddr, nativeSize)) {
+        return kAudio_ParamError;
+    }
+    return noErr;
+}
+
 OSStatus DispatchAudioFileGetProperty(
         const LC32AudioToolboxCall &call) {
     if(!RequireSlots(call, 4)) return kAudio_ParamError;
@@ -4059,6 +4188,12 @@ extern "C" u32 LC32_AudioToolbox_Dispatch(u32 opcode, u32 guestCall, u32) {
         case LC32AudioToolboxOpAudioFileGetPropertyInfo:
             return static_cast<u32>(
                 DispatchAudioFileGetPropertyInfo(call));
+        case LC32AudioToolboxOpAudioFileGetGlobalInfoSize:
+            return static_cast<u32>(
+                DispatchAudioFileGetGlobalInfoSize(call));
+        case LC32AudioToolboxOpAudioFileGetGlobalInfo:
+            return static_cast<u32>(
+                DispatchAudioFileGetGlobalInfo(call));
         case LC32AudioToolboxOpAudioFileReadPackets:
             return static_cast<u32>(
                 DispatchAudioFileReadPackets(call));
