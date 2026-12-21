@@ -523,3 +523,20 @@ void CFArraySortValues(CFMutableArrayRef array, CFRange range,
     }
     free(storage);
 }
+
+/*
+ * Legacy iOS binaries emitted references to the shared empty NSArray
+ * singleton symbol (___NSArray0__). Initialize it lazily as a genuine
+ * immutable empty CoreFoundation array so it requires no Foundation link
+ * dependency and stays valid across retain/release traffic.
+ */
+__attribute__((visibility("default")))
+id __NSArray0__ = nil;
+
+__attribute__((constructor))
+static void LC32InitializeEmptyArraySingleton(void) {
+    if(!__NSArray0__) {
+        __NSArray0__ = (id)CFArrayCreate(
+            kCFAllocatorDefault, NULL, 0, &kCFTypeArrayCallBacks);
+    }
+}
