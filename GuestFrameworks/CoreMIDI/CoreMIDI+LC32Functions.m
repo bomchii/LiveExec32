@@ -129,14 +129,14 @@ OSStatus MIDIPortConnectSource(MIDIPortRef port,
                                void *connRefCon) {
     (void)connRefCon;
     if(!port) return kMIDIInvalidPort;
-    if(!source) return kMIDIInvalidEndpoint;
+    if(!source) return kMIDIObjectNotFound;
     return noErr;
 }
 
 OSStatus MIDIPortDisconnectSource(MIDIPortRef port,
                                   MIDIEndpointRef source) {
     if(!port) return kMIDIInvalidPort;
-    if(!source) return kMIDIInvalidEndpoint;
+    if(!source) return kMIDIObjectNotFound;
     return noErr;
 }
 
@@ -145,7 +145,7 @@ OSStatus MIDISend(MIDIPortRef port,
                   const MIDIPacketList *pktlist) {
     (void)pktlist;
     if(!port) return kMIDIInvalidPort;
-    if(!dest) return kMIDIInvalidEndpoint;
+    if(!dest) return kMIDIObjectNotFound;
     return noErr;
 }
 
@@ -154,7 +154,7 @@ OSStatus MIDISourceCreate(MIDIClientRef client,
                           MIDIEndpointRef *outSrc) {
     (void)name;
     if(!client) return kMIDIInvalidClient;
-    if(!outSrc) return kMIDIInvalidEndpoint;
+    if(!outSrc) return kMIDIObjectNotFound;
     *outSrc = (MIDIEndpointRef)LC32MIDIAllocateToken();
     return noErr;
 }
@@ -168,13 +168,13 @@ OSStatus MIDIDestinationCreate(MIDIClientRef client,
     (void)readProc;
     (void)refCon;
     if(!client) return kMIDIInvalidClient;
-    if(!outDest) return kMIDIInvalidEndpoint;
+    if(!outDest) return kMIDIObjectNotFound;
     *outDest = (MIDIEndpointRef)LC32MIDIAllocateToken();
     return noErr;
 }
 
 OSStatus MIDIEndpointDispose(MIDIEndpointRef endpt) {
-    return endpt ? noErr : kMIDIInvalidEndpoint;
+    return endpt ? noErr : kMIDIObjectNotFound;
 }
 
 ItemCount MIDIGetNumberOfDevices(void) {
