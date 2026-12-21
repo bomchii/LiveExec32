@@ -28,6 +28,7 @@
 #include <mach-o/dyld_images.h>
 #include <sys/syscall.h>
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <string.h>
 #include <ctype.h>
 #include <string>
@@ -958,6 +959,291 @@ void setupPathEnvs(char* argv0) {
     setenv("DYLD_PATH", path, 0);
 }
 
+static std::string LC32ReadBundleIdentifierFromExecPath(const char *execPath) {
+    if (execPath == nullptr || execPath[0] == '\0') {
+        return {};
+    }
+    const char *lastSlash = strrchr(execPath, '/');
+    if (lastSlash == nullptr || lastSlash == execPath) {
+        return {};
+    }
+    const std::string bundleDir(
+        execPath, static_cast<size_t>(lastSlash - execPath));
+    if (bundleDir.size() <= 4 ||
+            bundleDir.compare(bundleDir.size() - 4, 4, ".app") != 0) {
+        return {};
+    }
+
+    const std::string infoPlistPath = bundleDir + "/Info.plist";
+    const int fd = open(infoPlistPath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return {};
+    }
+    struct stat st = {};
+    constexpr uint64_t kMaxInfoPlistBytes = 4ULL * 1024ULL * 1024ULL;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+            st.st_size <= 0 ||
+            static_cast<uint64_t>(st.st_size) > kMaxInfoPlistBytes) {
+        close(fd);
+        return {};
+    }
+
+    const size_t expectedSize = static_cast<size_t>(st.st_size);
+    std::vector<uint8_t> bytes(expectedSize);
+    size_t totalRead = 0;
+    while (totalRead < expectedSize) {
+        const ssize_t n = read(
+            fd, bytes.data() + totalRead, expectedSize - totalRead);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            return {};
+        }
+        if (n == 0) {
+            break;
+        }
+        totalRead += static_cast<size_t>(n);
+    }
+    close(fd);
+    if (totalRead == 0) {
+        return {};
+    }
+
+    CFDataRef data = CFDataCreate(
+        kCFAllocatorDefault, bytes.data(), static_cast<CFIndex>(totalRead));
+    if (data == nullptr) {
+        return {};
+    }
+    CFPropertyListRef plist = CFPropertyListCreateWithData(
+        kCFAllocatorDefault, data, kCFPropertyListImmutable, nullptr, nullptr);
+    CFRelease(data);
+    if (plist == nullptr) {
+        return {};
+    }
+
+    std::string bundleID;
+    if (CFGetTypeID(plist) == CFDictionaryGetTypeID()) {
+        const void *value = CFDictionaryGetValue(
+            static_cast<CFDictionaryRef>(plist), CFSTR("CFBundleIdentifier"));
+        if (value != nullptr &&
+                CFGetTypeID(value) == CFStringGetTypeID()) {
+            CFStringRef bundleIDRef = static_cast<CFStringRef>(value);
+            const CFIndex length = CFStringGetLength(bundleIDRef);
+            const CFIndex maxSize = CFStringGetMaximumSizeForEncoding(
+                length, kCFStringEncodingUTF8) + 1;
+            if (length > 0 && maxSize > 1 && maxSize <= 1024) {
+                std::string buffer(static_cast<size_t>(maxSize), '\0');
+                if (CFStringGetCString(
+                        bundleIDRef, buffer.data(), maxSize,
+                        kCFStringEncodingUTF8)) {
+                    buffer.resize(strlen(buffer.c_str()));
+                    bundleID = std::move(buffer);
+                }
+            }
+        }
+    }
+    CFRelease(plist);
+    return bundleID;
+}
+
+static bool LC32IsSafeBundleIdentifier(const std::string &bundleID) {
+    if (bundleID.empty() || bundleID.size() > 255) {
+        return false;
+    }
+    if (bundleID.find("..") != std::string::npos) {
+        return false;
+    }
+    for (char c : bundleID) {
+        const unsigned char ch = static_cast<unsigned char>(c);
+        const bool allowed =
+            (ch >= 'A' && ch <= 'Z') ||
+            (ch >= 'a' && ch <= 'z') ||
+            (ch >= '0' && ch <= '9') ||
+            ch == '.' || ch == '_' || ch == '-';
+        if (!allowed) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool LC32IsAllowedEnvFileKey(const std::string &key) {
+    if (key.empty()) {
+        return false;
+    }
+    for (char c : key) {
+        const unsigned char ch = static_cast<unsigned char>(c);
+        const bool allowed =
+            (ch >= 'A' && ch <= 'Z') ||
+            (ch >= 'a' && ch <= 'z') ||
+            (ch >= '0' && ch <= '9') ||
+            ch == '_';
+        if (!allowed) {
+            return false;
+        }
+    }
+    return key.compare(0, 5, "LC32_") == 0 ||
+        key.compare(0, 16, "CLASSIC_OVERRIDE") == 0 ||
+        key.compare(0, 9, "DYNARMIC_") == 0 ||
+        key == "NATIVE_GUEST_THREADS";
+}
+
+static void LC32ApplyEnvFileIfPresent(
+        const std::string &path,
+        std::vector<std::string> *appliedKeys = nullptr) {
+    const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno != ENOENT) {
+            LC32_DEBUG_PRINTF("LC32: open(%s) failed: %s\n",
+                path.c_str(), strerror(errno));
+        }
+        return;
+    }
+
+    struct stat st = {};
+    constexpr size_t kMaxEnvFileBytes = 16 * 1024;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return;
+    }
+    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > kMaxEnvFileBytes) {
+        fprintf(stderr,
+            "LC32: ignoring env file %s exceeding 16 KiB limit\n",
+            path.c_str());
+        close(fd);
+        return;
+    }
+
+    std::string content(kMaxEnvFileBytes + 1, '\0');
+    size_t totalRead = 0;
+    while (totalRead <= kMaxEnvFileBytes) {
+        const ssize_t n = read(
+            fd, content.data() + totalRead, (kMaxEnvFileBytes + 1) - totalRead);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            return;
+        }
+        if (n == 0) {
+            break;
+        }
+        totalRead += static_cast<size_t>(n);
+    }
+    close(fd);
+    if (totalRead > kMaxEnvFileBytes) {
+        fprintf(stderr,
+            "LC32: ignoring env file %s exceeding 16 KiB limit\n",
+            path.c_str());
+        return;
+    }
+    content.resize(totalRead);
+    if (content.find('\0') != std::string::npos) {
+        fprintf(stderr,
+            "LC32: ignoring env file %s containing NUL bytes\n",
+            path.c_str());
+        return;
+    }
+
+    auto trim = [](const std::string &input) -> std::string {
+        size_t start = 0;
+        while (start < input.size() &&
+                (input[start] == ' ' || input[start] == '\t' ||
+                 input[start] == '\r')) {
+            start++;
+        }
+        size_t end = input.size();
+        while (end > start &&
+                (input[end - 1] == ' ' || input[end - 1] == '\t' ||
+                 input[end - 1] == '\r')) {
+            end--;
+        }
+        return input.substr(start, end - start);
+    };
+
+    size_t lineStart = 0;
+    while (lineStart < content.size()) {
+        const size_t lineEnd = content.find('\n', lineStart);
+        const std::string rawLine = (lineEnd == std::string::npos)
+            ? content.substr(lineStart)
+            : content.substr(lineStart, lineEnd - lineStart);
+        lineStart = (lineEnd == std::string::npos)
+            ? content.size()
+            : lineEnd + 1;
+
+        const std::string line = trim(rawLine);
+        if (line.empty() || line[0] == '#') {
+            continue;
+        }
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        const std::string key = trim(line.substr(0, eq));
+        const std::string value = trim(line.substr(eq + 1));
+        if (!LC32IsAllowedEnvFileKey(key)) {
+            fprintf(stderr,
+                "LC32: ignoring disallowed env key '%s' in %s\n",
+                key.c_str(), path.c_str());
+            continue;
+        }
+        if (appliedKeys != nullptr) {
+            appliedKeys->push_back(key);
+        }
+        if (getenv(key.c_str()) == nullptr) {
+            if (setenv(key.c_str(), value.c_str(), 0) == 0) {
+                fprintf(stderr,
+                    "LC32: env[%s]: set %s=%s\n",
+                    path.c_str(), key.c_str(), value.c_str());
+            }
+        }
+    }
+}
+
+static void LC32ApplyBuiltInBundleQuirks(const std::string &bundleID) {
+    if (bundleID.empty()) {
+        return;
+    }
+
+    auto applyQuirk = [&](const char *key, const char *value) {
+        if (getenv(key) != nullptr) {
+            return;
+        }
+        if (setenv(key, value, 0) == 0) {
+            fprintf(stderr, "LC32: quirk[%s]: set %s=%s\n",
+                bundleID.c_str(), key, value);
+        }
+    };
+
+    auto hasPrefix = [&](const char *prefix) {
+        const size_t prefixLen = strlen(prefix);
+        return bundleID.size() >= prefixLen &&
+            bundleID.compare(0, prefixLen, prefix) == 0;
+    };
+
+    if (hasPrefix("com.pangeasoft.")) {
+        applyQuirk("LC32_IGNORE_GL_ERRORS", "1");
+    }
+
+    if (bundleID == "com.glu.ewarriors2" ||
+            bundleID == "com.turner.timetangle" ||
+            bundleID == "com.turner.mixels" ||
+            bundleID == "com.yuguosoft.robo5" ||
+            bundleID == "com.miHoYo.HSoDUS") {
+        applyQuirk("LC32_DISABLE_METAL", "1");
+        applyQuirk("LC32_MEMORY_LIMIT_MB", "512");
+    }
+
+    if (bundleID == "com.gameloft.uno" ||
+            hasPrefix("com.topgear.") ||
+            hasPrefix("com.popcap.")) {
+        applyQuirk("LC32_DISABLE_LEGACY_ADS", "1");
+    }
+}
+
 int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     if(argc < 2 || argv == nullptr || argv[0] == nullptr ||
             argv[1] == nullptr) {
@@ -1067,6 +1353,18 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
         ensureDirectory(guestHome + "/Library/Caches");
         ensureDirectory(guestHome + "/tmp");
     }
+
+    // Apply per-container/per-bundle env files and built-in compatibility quirks
+    // before mapping the executable or reading LC32_MEMORY_LIMIT_MB.
+    std::vector<std::string> envFileKeys;
+    const std::string bundleID = LC32ReadBundleIdentifierFromExecPath(execPath);
+    LC32ApplyEnvFileIfPresent(
+        guestHome + "/Library/Preferences/lc32-env.txt", &envFileKeys);
+    if (LC32IsSafeBundleIdentifier(bundleID)) {
+        LC32ApplyEnvFileIfPresent(
+            "/private/var/idroid/lc32-env/" + bundleID + ".env", &envFileKeys);
+    }
+    LC32ApplyBuiltInBundleQuirks(bundleID);
 
     /* Publish the executable only after its load commands have populated the
      * SDK version. UIKit uses presence of this environment value as the
@@ -1215,6 +1513,32 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     guestArguments.reserve(static_cast<size_t>(argc - 1));
     for(int index = 1; index < argc; index++) {
         guestArguments.emplace_back(argv[index] ? argv[index] : "");
+    }
+
+    // Forward host-configured compatibility flags (from envp, env files, or
+    // built-in bundle quirks) into the guest environment without overriding
+    // explicit LC32_GUEST_ENV_* entries.
+    auto forwardHostVarToGuest = [&](const char *name) {
+        if (name == nullptr || name[0] == '\0' ||
+                strcmp(name, "HOME") == 0 ||
+                strcmp(name, "NATIVE_GUEST_THREADS") == 0 ||
+                strcmp(name, "DYLD_SHARED_REGION") == 0) {
+            return;
+        }
+        if (const char *hostValue = getenv(name)) {
+            guestEnvironmentSelection.values.emplace(name, hostValue);
+        }
+    };
+    for (const std::string &key : envFileKeys) {
+        forwardHostVarToGuest(key.c_str());
+    }
+    for (const char *name : {
+            "LC32_DISABLE_LEGACY_ADS",
+            "LC32_DISABLE_METAL",
+            "LC32_IGNORE_GL_ERRORS",
+            "LC32_MEMORY_LIMIT_MB",
+            "LC32_OFFLINE_MODE" }) {
+        forwardHostVarToGuest(name);
     }
 
     std::vector<std::string> overriddenGuestEnvironmentNames;

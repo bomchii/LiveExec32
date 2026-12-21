@@ -8,6 +8,8 @@
 
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 const NSString *UIApplicationStatusBarHeightChangedNotification = @"UIApplicationStatusBarHeightChangedNotification";
 UIAccessibilityTraits UIAccessibilityTraitNone = 0;
@@ -325,6 +327,83 @@ static void LC32NoopLegacyGADBannerLoadRequest(id self, SEL _cmd,
     (void)request;
 }
 
+static void LC32NoopLegacyAdVoid(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+}
+
+static uintptr_t LC32NoopLegacyAdZero(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return 0;
+}
+
+static uint64_t LC32NoopLegacyAdZero64(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return 0;
+}
+
+static void LC32StubLegacyAdMethod(const char *className,
+                                   const char *selectorName,
+                                   BOOL isClassMethod) {
+    Class cls = objc_getClass(className);
+    if(!cls) return;
+
+    SEL selector = sel_getUid(selectorName);
+    if(!selector) return;
+
+    Method method = isClassMethod
+        ? class_getClassMethod(cls, selector)
+        : class_getInstanceMethod(cls, selector);
+    if(!method) return;
+
+    char *returnType = method_copyReturnType(method);
+    if(!returnType) return;
+
+    const char *enc = returnType;
+    while(*enc == 'r' || *enc == 'n' || *enc == 'N' ||
+          *enc == 'o' || *enc == 'O' || *enc == 'R' ||
+          *enc == 'V') {
+        enc++;
+    }
+
+    IMP replacement = NULL;
+    switch(*enc) {
+        case 'v':
+            replacement = (IMP)LC32NoopLegacyAdVoid;
+            break;
+        case 'q':
+        case 'Q':
+            replacement = (IMP)LC32NoopLegacyAdZero64;
+            break;
+        case '@':
+        case '#':
+        case ':':
+        case 'c':
+        case 'C':
+        case 's':
+        case 'S':
+        case 'i':
+        case 'I':
+        case 'l':
+        case 'L':
+        case 'B':
+        case '*':
+        case '^':
+            replacement = (IMP)LC32NoopLegacyAdZero;
+            break;
+        default:
+            break;
+    }
+    free(returnType);
+
+    if(!replacement) return;
+    method_setImplementation(method, replacement);
+    printf("LC32: disabled legacy ad SDK method %c[%s %s]\n",
+           isClassMethod ? '+' : '-', className, selectorName);
+}
+
 static void LC32DisableLegacyAdMobNetworking(void) {
     /*
      * A few old games statically embedded a Google Mobile Ads release whose
@@ -334,15 +413,59 @@ static void LC32DisableLegacyAdMobNetworking(void) {
      * classes supplied by the main executable have already been registered.
      */
     Class bannerClass = objc_getClass("GADBannerView");
-    if(!bannerClass) return;
+    if(bannerClass) {
+        Method loadRequest = class_getInstanceMethod(
+            bannerClass, sel_registerName("loadRequest:"));
+        if(loadRequest) {
+            method_setImplementation(
+                loadRequest, (IMP)LC32NoopLegacyGADBannerLoadRequest);
+            printf("LC32: disabled obsolete GADBannerView networking\n");
+        }
+    }
 
-    Method loadRequest = class_getInstanceMethod(
-        bannerClass, sel_registerName("loadRequest:"));
-    if(!loadRequest) return;
+    const char *disableLegacyAds = getenv("LC32_DISABLE_LEGACY_ADS");
+    if(!disableLegacyAds || disableLegacyAds[0] == '\0' ||
+            strcmp(disableLegacyAds, "0") == 0) {
+        return;
+    }
 
-    method_setImplementation(
-        loadRequest, (IMP)LC32NoopLegacyGADBannerLoadRequest);
-    printf("LC32: disabled obsolete GADBannerView networking\n");
+    static const struct {
+        const char *className;
+        const char *selectorName;
+        BOOL isClassMethod;
+    } kLegacyAdTargets[] = {
+        { "Flurry", "startSession:", YES },
+        { "Flurry", "startSession:withOptions:", YES },
+        { "Flurry", "logEvent:", YES },
+        { "Flurry", "logEvent:withParameters:", YES },
+        { "FlurryAnalytics", "startSession:", YES },
+        { "FlurryAnalytics", "startSession:withOptions:", YES },
+        { "FlurryAnalytics", "logEvent:", YES },
+        { "FlurryAnalytics", "logEvent:withParameters:", YES },
+        { "Mobclix", "start", YES },
+        { "Mobclix", "startWithApplicationId:", YES },
+        { "InMobi", "initialize:", YES },
+        { "IMAdView", "loadIMAd", NO },
+        { "VungleSDK", "startWithAppId:", NO },
+        { "Chartboost", "startWithAppId:appSignature:delegate:", YES },
+        { "Chartboost", "startSession", NO },
+        { "Chartboost", "showInterstitial:", NO },
+        { "UAirship", "takeOff:", YES },
+        { "UAirship", "takeOff", YES },
+        { "Tapjoy", "requestTapjoyConnect:", YES },
+        { "Tapjoy", "connect:", YES },
+        { "TapjoyConnect", "requestTapjoyConnect:", YES },
+        { "TapjoyConnect", "connect:", YES },
+    };
+
+    const size_t targetCount =
+        sizeof(kLegacyAdTargets) / sizeof(kLegacyAdTargets[0]);
+    for(size_t i = 0; i < targetCount; i++) {
+        LC32StubLegacyAdMethod(
+            kLegacyAdTargets[i].className,
+            kLegacyAdTargets[i].selectorName,
+            kLegacyAdTargets[i].isClassMethod);
+    }
 }
 
 /*

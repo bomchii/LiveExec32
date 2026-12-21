@@ -6,6 +6,7 @@
 
 #include <poll.h>
 #include <net/if.h>
+#include <netinet/in.h>
 #include <sys/sockio.h>
 #include <termios.h>
 
@@ -3723,6 +3724,15 @@ ssize_t guest_recvfrom(int syscall_number, int socket,
         static_cast<int>(result), false);
 }
 
+static bool LC32OfflineModeEnabled() {
+    static const bool enabled = []() {
+        const char *value = getenv("LC32_OFFLINE_MODE");
+        return value != nullptr && value[0] != '\0' &&
+            strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
 int guest_connect(int NR, int socket, u32 guest_address,
         socklen_t address_len) {
     // See https://developer.apple.com/forums/thread/756756?answerId=790507022#790507022
@@ -3741,11 +3751,37 @@ int guest_connect(int NR, int socket, u32 guest_address,
         return return_with_carry_direct(EFAULT, true);
     }
 
+    const sa_family_t family =
+        reinterpret_cast<const sockaddr *>(
+            host_address.data())->sa_family;
+    if (LC32OfflineModeEnabled()) {
+        if (family == AF_INET) {
+            if (address_len < sizeof(sockaddr_in)) {
+                return return_with_carry_direct(EINVAL, true);
+            }
+            sockaddr_in sin = {};
+            memcpy(&sin, host_address.data(), sizeof(sin));
+            const auto *octets =
+                reinterpret_cast<const uint8_t *>(&sin.sin_addr.s_addr);
+            if (octets[0] != 127) {
+                return return_with_carry_direct(ENETUNREACH, true);
+            }
+        } else if (family == AF_INET6) {
+            if (address_len < sizeof(sockaddr_in6)) {
+                return return_with_carry_direct(EINVAL, true);
+            }
+            sockaddr_in6 sin6 = {};
+            memcpy(&sin6, host_address.data(), sizeof(sin6));
+            if (!IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr)) {
+                return return_with_carry_direct(ENETUNREACH, true);
+            }
+        }
+    }
+
     constexpr size_t path_offset =
         offsetof(sockaddr_un, sun_path);
     if (address_len > path_offset &&
-            reinterpret_cast<const sockaddr *>(
-                host_address.data())->sa_family == AF_UNIX &&
+            family == AF_UNIX &&
             host_address[path_offset] != '\0') {
         std::array<char,
             SOCK_MAXADDRLEN - path_offset + 1> guest_path = {};
