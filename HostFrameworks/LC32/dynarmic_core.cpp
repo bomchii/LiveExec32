@@ -18,10 +18,28 @@ static Dynarmic::HaltReason RunGuestJit(
         Dynarmic::A32::Jit *jit) {
     for (;;) {
         Dynarmic::HaltReason reason;
-        {
+        try {
             GuestVmEpochGuard guard(
                 CurrentGuestVmEpochParticipant());
             reason = jit->Run();
+        } catch (const std::exception &e) {
+            const u32 pc = jit ? jit->Regs()[Reg::PC] : 0;
+            fprintf(stderr,
+                "LC32: Dynarmic JIT exception at pc=0x%08x: %s\n",
+                pc, e.what());
+            SetPendingGuestCrashMessage(
+                "Dynarmic JIT exception at 0x%08x: %s", pc, e.what());
+            RecordGuestStopSignal(SIGILL, true);
+            return LC32HaltReasonTrap;
+        } catch (...) {
+            const u32 pc = jit ? jit->Regs()[Reg::PC] : 0;
+            fprintf(stderr,
+                "LC32: unknown Dynarmic JIT exception at pc=0x%08x\n",
+                pc);
+            SetPendingGuestCrashMessage(
+                "Unknown Dynarmic JIT exception at 0x%08x", pc);
+            RecordGuestStopSignal(SIGILL, true);
+            return LC32HaltReasonTrap;
         }
         if (!!reason ||
                 NativeThreadStatePauseRequestedForCurrent()) {
@@ -33,9 +51,29 @@ static Dynarmic::HaltReason RunGuestJit(
 
 static Dynarmic::HaltReason StepGuestJit(
         Dynarmic::A32::Jit *jit) {
-    GuestVmEpochGuard guard(
-        CurrentGuestVmEpochParticipant());
-    return jit->Step();
+    try {
+        GuestVmEpochGuard guard(
+            CurrentGuestVmEpochParticipant());
+        return jit->Step();
+    } catch (const std::exception &e) {
+        const u32 pc = jit ? jit->Regs()[Reg::PC] : 0;
+        fprintf(stderr,
+            "LC32: Dynarmic JIT step exception at pc=0x%08x: %s\n",
+            pc, e.what());
+        SetPendingGuestCrashMessage(
+            "Dynarmic JIT step exception at 0x%08x: %s", pc, e.what());
+        RecordGuestStopSignal(SIGILL, true);
+        return LC32HaltReasonTrap;
+    } catch (...) {
+        const u32 pc = jit ? jit->Regs()[Reg::PC] : 0;
+        fprintf(stderr,
+            "LC32: unknown Dynarmic JIT step exception at pc=0x%08x\n",
+            pc);
+        SetPendingGuestCrashMessage(
+            "Unknown Dynarmic JIT step exception at 0x%08x", pc);
+        RecordGuestStopSignal(SIGILL, true);
+        return LC32HaltReasonTrap;
+    }
 }
 
 static void ServiceGuestSVC() {
@@ -105,10 +143,15 @@ bool Dynarmic_nativeInitialize() {
         Dynarmic::A32::UserConfig config;
         config.callbacks =
             DynarmicCallbacks32UserCallbacks(callbacks);
+        const auto &ignoredCoprocessor =
+            ArmDynarmicSharedIgnoredCoprocessor();
+        for (size_t cp = 0; cp < 15; ++cp) {
+            config.coprocessors[cp] = ignoredCoprocessor;
+        }
         config.coprocessors[15] = DynarmicCallbacks32CP15(callbacks);
         config.processor_id = 0;
         config.global_monitor = sharedHandle.monitor;
-        config.always_little_endian = false;
+        config.always_little_endian = true;
         config.wall_clock_cntpct = true;
         config.check_halt_on_memory_access = true;
         //    config.page_table_pointer_mask_bits = DYN_PAGE_BITS;

@@ -360,10 +360,15 @@ static NativeGuestJit *CreateNativeGuestJit(
     Dynarmic::A32::UserConfig config;
     config.callbacks =
         DynarmicCallbacks32UserCallbacks(runtime->callbacks);
+    const auto &ignoredCoprocessor =
+        ArmDynarmicSharedIgnoredCoprocessor();
+    for (size_t cp = 0; cp < 15; ++cp) {
+        config.coprocessors[cp] = ignoredCoprocessor;
+    }
     config.coprocessors[15] = DynarmicCallbacks32CP15(runtime->callbacks);
     config.processor_id = processorId;
     config.global_monitor = sharedHandle.monitor;
-    config.always_little_endian = false;
+    config.always_little_endian = true;
     config.wall_clock_cntpct = true;
     config.check_halt_on_memory_access = true;
     config.define_unpredictable_behaviour = true;

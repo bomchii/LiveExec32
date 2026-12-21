@@ -1506,13 +1506,13 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     u32 commpage = Dynarmic_mmap(0xffff4000, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     sharedHandle.ucb->MemoryWrite16(commpage + 0x1E, 3); // version
     sharedHandle.ucb->MemoryWrite32(commpage + 0x20, 0x9000);
-    sharedHandle.ucb->MemoryWrite8(commpage + 0x22, 1); // number of CPUs
+    sharedHandle.ucb->MemoryWrite8(commpage + 0x22, 2); // number of CPUs
     sharedHandle.ucb->MemoryWrite8(commpage + 0x24, DYN_PAGE_BITS); // 32-bit page shift
-    sharedHandle.ucb->MemoryWrite16(commpage + 0x26, 128); // cache line size, 32? 64?
+    sharedHandle.ucb->MemoryWrite16(commpage + 0x26, 64); // cache line size
     //sharedHandle.ucb->MemoryWrite32(commpage + 0x28, 128); // sched count
-    sharedHandle.ucb->MemoryWrite8(commpage + 0x34, 1); // active CPU
-    sharedHandle.ucb->MemoryWrite8(commpage + 0x35, 1); // physical CPU
-    sharedHandle.ucb->MemoryWrite8(commpage + 0x36, 1); // logical CPU
+    sharedHandle.ucb->MemoryWrite8(commpage + 0x34, 2); // active CPUs
+    sharedHandle.ucb->MemoryWrite8(commpage + 0x35, 2); // physical CPUs
+    sharedHandle.ucb->MemoryWrite8(commpage + 0x36, 2); // logical CPUs
     sharedHandle.ucb->MemoryWrite8(commpage + 0x37, DYN_PAGE_BITS); // kernel page shift
     uint32_t memoryLimitBytes = 0x40000000u; // default 1 GiB
     if(const char *memLimitEnv = getenv("LC32_MEMORY_LIMIT_MB")) {

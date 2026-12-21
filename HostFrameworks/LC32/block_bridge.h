@@ -10,6 +10,8 @@ extern "C" {
 #endif
 
 uint64_t LC32CreateHostBlock(uint32_t guest_block);
+uint64_t LC32CreateHostBlockWithSignatureHint(
+    uint32_t guest_block, const char *signature_hint);
 bool LC32SubmitTypedGuestSelectorCallback(
     uint32_t guestSelf,
     uint32_t guestSelector,

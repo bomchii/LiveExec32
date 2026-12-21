@@ -60,7 +60,41 @@ enum class BlockValueKind : uint32_t {
     Unsigned64 = LC32GuestBlockValueUnsigned64,
     Range = LC32GuestBlockValueRange,
     CharPointer = LC32GuestBlockValueCharPointer,
+    // Host-direct-only indirect pointer encodings. These are not part of the
+    // fixed LC32GuestBlockCallbackDescriptor guest-executor ABI.
+    ObjectPointer = 100,
+    Signed32Pointer = 101,
+    Unsigned32Pointer = 102,
+    Signed64Pointer = 103,
+    Unsigned64Pointer = 104,
 };
+
+static bool IsPointerValueKind(BlockValueKind kind) {
+    switch(kind) {
+        case BlockValueKind::CharPointer:
+        case BlockValueKind::ObjectPointer:
+        case BlockValueKind::Signed32Pointer:
+        case BlockValueKind::Unsigned32Pointer:
+        case BlockValueKind::Signed64Pointer:
+        case BlockValueKind::Unsigned64Pointer:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool IsHostOnlyPointerKind(BlockValueKind kind) {
+    switch(kind) {
+        case BlockValueKind::ObjectPointer:
+        case BlockValueKind::Signed32Pointer:
+        case BlockValueKind::Unsigned32Pointer:
+        case BlockValueKind::Signed64Pointer:
+        case BlockValueKind::Unsigned64Pointer:
+            return true;
+        default:
+            return false;
+    }
+}
 
 struct BlockSignature {
     BlockValueKind result = BlockValueKind::Void;
@@ -264,12 +298,42 @@ static bool ConsumeValueType(const char *&cursor, bool allowVoid,
         case '^': {
             cursor++;
             SkipQualifiers(cursor);
-            if(*cursor != 'B' && *cursor != 'c' && *cursor != 'C') {
-                return false;
+            switch(*cursor) {
+                case 'B':
+                case 'c':
+                case 'C':
+                    cursor++;
+                    kind = BlockValueKind::CharPointer;
+                    return true;
+                case 'i':
+                case 'l':
+                    // Apple's ObjC type encoding defines 'l'/'L' as 32-bit on
+                    // both ILP32 and LP64 targets; 'q'/'Q' represent 64-bit.
+                    cursor++;
+                    kind = BlockValueKind::Signed32Pointer;
+                    return true;
+                case 'I':
+                case 'L':
+                    cursor++;
+                    kind = BlockValueKind::Unsigned32Pointer;
+                    return true;
+                case 'q':
+                    cursor++;
+                    kind = BlockValueKind::Signed64Pointer;
+                    return true;
+                case 'Q':
+                    cursor++;
+                    kind = BlockValueKind::Unsigned64Pointer;
+                    return true;
+                case '@':
+                    if(!ConsumeObjectType(cursor, false)) {
+                        return false;
+                    }
+                    kind = BlockValueKind::ObjectPointer;
+                    return true;
+                default:
+                    return false;
             }
-            cursor++;
-            kind = BlockValueKind::CharPointer;
-            return true;
         }
         case '{':
             if(!ConsumeRangeType(cursor)) return false;
@@ -285,7 +349,7 @@ static bool ParseBlockSignature(const char *encoding,
     const char *cursor = encoding;
     if(!ConsumeValueType(cursor, true, signature.result)) return false;
     if(signature.result == BlockValueKind::Range ||
-       signature.result == BlockValueKind::CharPointer) {
+       IsPointerValueKind(signature.result)) {
         return false;
     }
     SkipOffset(cursor);
@@ -305,24 +369,99 @@ static bool ParseBlockSignature(const char *encoding,
     return true;
 }
 
-class GuestCharPointerStorage {
+static id HostObjectForGuestResult(u32 guestObject);
+
+class GuestPointerStorage {
 public:
-    GuestCharPointerStorage() {
+    GuestPointerStorage() {
         originalStackPointer = threadHandle.jit->Regs()[Reg::SP];
     }
 
-    ~GuestCharPointerStorage() {
+    ~GuestPointerStorage() {
+        std::array<u64, MaxLogicalArguments> rawValues = {};
+        std::array<bool, MaxLogicalArguments> readOk = {};
         for(size_t index = 0; index < count; index++) {
-            char value = 0;
-            if(Dynarmic_mem_1read(entries[index].guestPointer,
-                    sizeof(value), &value) == 0) {
-                *entries[index].hostPointer = value;
+            const Entry &entry = entries[index];
+            switch(entry.kind) {
+                case BlockValueKind::CharPointer: {
+                    char value = 0;
+                    if(Dynarmic_mem_1read(entry.guestPointer,
+                            sizeof(value), &value) == 0) {
+                        rawValues[index] = static_cast<uint8_t>(value);
+                        readOk[index] = true;
+                    }
+                    break;
+                }
+                case BlockValueKind::ObjectPointer:
+                case BlockValueKind::Signed32Pointer:
+                case BlockValueKind::Unsigned32Pointer: {
+                    u32 value = 0;
+                    if(Dynarmic_mem_1read(entry.guestPointer,
+                            sizeof(value),
+                            reinterpret_cast<char *>(&value)) == 0) {
+                        rawValues[index] = value;
+                        readOk[index] = true;
+                    }
+                    break;
+                }
+                case BlockValueKind::Signed64Pointer:
+                case BlockValueKind::Unsigned64Pointer: {
+                    u64 value = 0;
+                    if(Dynarmic_mem_1read(entry.guestPointer,
+                            sizeof(value),
+                            reinterpret_cast<char *>(&value)) == 0) {
+                        rawValues[index] = value;
+                        readOk[index] = true;
+                    }
+                    break;
+                }
+                default:
+                    break;
             }
         }
+        // Restore guest SP before calling back into guest host_self helpers.
         threadHandle.jit->Regs()[Reg::SP] = originalStackPointer;
+
+        for(size_t index = 0; index < count; index++) {
+            if(!readOk[index]) continue;
+            const Entry &entry = entries[index];
+            switch(entry.kind) {
+                case BlockValueKind::CharPointer:
+                    *static_cast<char *>(entry.hostPointer) =
+                        static_cast<char>(rawValues[index]);
+                    break;
+                case BlockValueKind::Signed32Pointer:
+                case BlockValueKind::Unsigned32Pointer: {
+                    const u32 value = static_cast<u32>(rawValues[index]);
+                    memcpy(entry.hostPointer, &value, sizeof(value));
+                    break;
+                }
+                case BlockValueKind::Signed64Pointer:
+                case BlockValueKind::Unsigned64Pointer: {
+                    const u64 value = rawValues[index];
+                    memcpy(entry.hostPointer, &value, sizeof(value));
+                    break;
+                }
+                case BlockValueKind::ObjectPointer: {
+                    const u32 outGuestObject =
+                        static_cast<u32>(rawValues[index]);
+                    if(outGuestObject == 0) {
+                        *static_cast<id *>(entry.hostPointer) = nil;
+                    } else if(outGuestObject != entry.initialGuestObject) {
+                        id outHostObject =
+                            HostObjectForGuestResult(outGuestObject);
+                        *static_cast<id *>(entry.hostPointer) =
+                            objc_autorelease(objc_retain(outHostObject));
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
     }
 
-    bool Add(char *hostPointer, u32 &guestPointer) {
+    bool Add(BlockValueKind kind, void *hostPointer, u32 &guestPointer) {
         if(!hostPointer) {
             guestPointer = 0;
             return true;
@@ -331,20 +470,61 @@ public:
 
         u32 &stackPointer = threadHandle.jit->Regs()[Reg::SP];
         stackPointer -= sizeof(u64);
-        const char value = *hostPointer;
-        if(Dynarmic_mem_1write(stackPointer, sizeof(value),
-                const_cast<char *>(&value)) != 0) {
-            return false;
+        u32 initialGuestObject = 0;
+        switch(kind) {
+            case BlockValueKind::CharPointer: {
+                const char value = *static_cast<char *>(hostPointer);
+                if(Dynarmic_mem_1write(stackPointer, sizeof(value),
+                        const_cast<char *>(&value)) != 0) {
+                    return false;
+                }
+                break;
+            }
+            case BlockValueKind::Signed32Pointer:
+            case BlockValueKind::Unsigned32Pointer: {
+                u32 value = 0;
+                memcpy(&value, hostPointer, sizeof(value));
+                if(Dynarmic_mem_1write(stackPointer, sizeof(value),
+                        reinterpret_cast<char *>(&value)) != 0) {
+                    return false;
+                }
+                break;
+            }
+            case BlockValueKind::Signed64Pointer:
+            case BlockValueKind::Unsigned64Pointer: {
+                u64 value = 0;
+                memcpy(&value, hostPointer, sizeof(value));
+                if(Dynarmic_mem_1write(stackPointer, sizeof(value),
+                        reinterpret_cast<char *>(&value)) != 0) {
+                    return false;
+                }
+                break;
+            }
+            case BlockValueKind::ObjectPointer: {
+                id inObject = *static_cast<id *>(hostPointer);
+                initialGuestObject = inObject ? [inObject guest_self] : 0;
+                if(Dynarmic_mem_1write(stackPointer,
+                        sizeof(initialGuestObject),
+                        reinterpret_cast<char *>(&initialGuestObject)) != 0) {
+                    return false;
+                }
+                break;
+            }
+            default:
+                return false;
         }
-        entries[count++] = {hostPointer, stackPointer};
+        entries[count++] = {kind, hostPointer, stackPointer,
+            initialGuestObject};
         guestPointer = stackPointer;
         return true;
     }
 
 private:
     struct Entry {
-        char *hostPointer = nullptr;
+        BlockValueKind kind = BlockValueKind::Void;
+        void *hostPointer = nullptr;
         u32 guestPointer = 0;
+        u32 initialGuestObject = 0;
     };
 
     u32 originalStackPointer = 0;
@@ -381,6 +561,11 @@ static u64 NormalizeGuestResult(BlockValueKind kind, u64 result) {
             return result;
         case BlockValueKind::Range:
         case BlockValueKind::CharPointer:
+        case BlockValueKind::ObjectPointer:
+        case BlockValueKind::Signed32Pointer:
+        case BlockValueKind::Unsigned32Pointer:
+        case BlockValueKind::Signed64Pointer:
+        case BlockValueKind::Unsigned64Pointer:
             return 0;
     }
 }
@@ -524,7 +709,7 @@ static u64 InvokeGuestBlockDirect(const GuestBlockContext &context,
     size_t guestWordCount = 1;
     size_t hostSlot = 0;
     guestArguments[0] = context.block;
-    GuestCharPointerStorage pointerStorage;
+    GuestPointerStorage pointerStorage;
 
     for(size_t index = 0; index < context.signature.argumentCount; index++) {
         const BlockValueKind kind = context.signature.arguments[index];
@@ -568,10 +753,15 @@ static u64 InvokeGuestBlockDirect(const GuestBlockContext &context,
             case BlockValueKind::Unsigned32:
                 value = static_cast<u32>(hostArguments[hostSlot++]);
                 break;
-            case BlockValueKind::CharPointer: {
-                char *hostPointer = reinterpret_cast<char *>(
+            case BlockValueKind::CharPointer:
+            case BlockValueKind::ObjectPointer:
+            case BlockValueKind::Signed32Pointer:
+            case BlockValueKind::Unsigned32Pointer:
+            case BlockValueKind::Signed64Pointer:
+            case BlockValueKind::Unsigned64Pointer: {
+                void *hostPointer = reinterpret_cast<void *>(
                     static_cast<uintptr_t>(hostArguments[hostSlot++]));
-                if(!pointerStorage.Add(hostPointer, value)) return 0;
+                if(!pointerStorage.Add(kind, hostPointer, value)) return 0;
                 break;
             }
             default:
@@ -609,6 +799,13 @@ static u64 InvokeGuestBlock(const GuestBlockContext &context,
     size_t hostSlot = 0;
     for(size_t index = 0; index < context.signature.argumentCount; index++) {
         const BlockValueKind kind = context.signature.arguments[index];
+        if(IsHostOnlyPointerKind(kind)) {
+            fprintf(stderr,
+                "LC32: guest block 0x%x with indirect pointer signature %s "
+                "cannot execute on an unregistered host thread\n",
+                context.block, context.encoding);
+            return 0;
+        }
         LC32GuestBlockCallbackArgument &argument =
             descriptor.arguments[index];
         argument.kind = static_cast<uint32_t>(kind);
@@ -883,35 +1080,59 @@ extern "C" bool LC32SubmitTypedGuestSelectorCallback(
     return true;
 }
 
-extern "C" u64 LC32CreateHostBlock(u32 guestBlock) {
+extern "C" u64 LC32CreateHostBlockWithSignatureHint(
+        u32 guestBlock, const char *signatureHint) {
     const u32 copiedGuestBlock = LC32CopyGuestBlock(guestBlock);
     if(!copiedGuestBlock) return 0;
 
     GuestBlockLiteral32 literal = {};
     if(Dynarmic_mem_1read(copiedGuestBlock, sizeof(literal),
             reinterpret_cast<char *>(&literal)) != 0 ||
-       !literal.invoke || !literal.descriptor ||
-       !(literal.flags & BlockHasSignature)) {
+       !literal.invoke) {
         fprintf(stderr,
             "LC32: cannot bridge guest block 0x%x without a readable "
-            "invoke pointer and signature\n", copiedGuestBlock);
+            "invoke pointer\n", copiedGuestBlock);
         LC32ReleaseGuestBlock(copiedGuestBlock);
         return 0;
     }
 
-    u32 signatureAddress = 0;
-    const u32 signatureOffset = 8 +
-        ((literal.flags & BlockHasCopyDispose) ? 8 : 0);
     char encoding[128] = {};
-    if(Dynarmic_mem_1read(literal.descriptor + signatureOffset,
-            sizeof(signatureAddress),
-            reinterpret_cast<char *>(&signatureAddress)) != 0 ||
-       !ReadCString(signatureAddress, encoding, sizeof(encoding))) {
-        fprintf(stderr,
-            "LC32: cannot read signature for guest block 0x%x\n",
-            copiedGuestBlock);
-        LC32ReleaseGuestBlock(copiedGuestBlock);
-        return 0;
+    if(literal.flags & BlockHasSignature) {
+        u32 signatureAddress = 0;
+        const u32 signatureOffset = 8 +
+            ((literal.flags & BlockHasCopyDispose) ? 8 : 0);
+        if(!literal.descriptor ||
+           Dynarmic_mem_1read(literal.descriptor + signatureOffset,
+                sizeof(signatureAddress),
+                reinterpret_cast<char *>(&signatureAddress)) != 0 ||
+           !ReadCString(signatureAddress, encoding, sizeof(encoding))) {
+            fprintf(stderr,
+                "LC32: cannot read signature for guest block 0x%x\n",
+                copiedGuestBlock);
+            LC32ReleaseGuestBlock(copiedGuestBlock);
+            return 0;
+        }
+    } else {
+        const char *fallback =
+            (signatureHint && signatureHint[0] != '\0')
+                ? signatureHint
+                : "v4@?0";
+        if(strlcpy(encoding, fallback, sizeof(encoding)) >=
+           sizeof(encoding)) {
+            fprintf(stderr,
+                "LC32: fallback signature too long for guest block 0x%x\n",
+                copiedGuestBlock);
+            LC32ReleaseGuestBlock(copiedGuestBlock);
+            return 0;
+        }
+        static std::atomic<bool> warnedMissingSignature{false};
+        if(!warnedMissingSignature.exchange(
+                true, std::memory_order_relaxed)) {
+            fprintf(stderr,
+                "LC32: guest block 0x%x lacks BLOCK_HAS_SIGNATURE; "
+                "using fallback signature %s\n",
+                copiedGuestBlock, encoding);
+        }
     }
 
     BlockSignature signature;
@@ -939,6 +1160,10 @@ extern "C" u64 LC32CreateHostBlock(u32 guestBlock) {
 #else
     return (u64)[nativeBlock autorelease];
 #endif
+}
+
+extern "C" u64 LC32CreateHostBlock(u32 guestBlock) {
+    return LC32CreateHostBlockWithSignatureHint(guestBlock, nullptr);
 }
 
 /* Focused integration hook used by test/block_bridge.m. The guest supplies a
