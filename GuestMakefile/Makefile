@@ -162,6 +162,12 @@ ImageIO_LDFLAGS = \
   -compatibility_version 1.0.0 \
   -current_version 0
 
+IOKit_FRAMEWORKS = LC32 CoreFoundation
+IOKit_LDFLAGS = \
+  -compatibility_version 1.0.0 \
+  -current_version 275.0.0 \
+  -Wl,-install_name,/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit
+
 CoreText_FRAMEWORKS = LC32
 CoreText_LDFLAGS = \
   -compatibility_version 359.4.0 \
@@ -292,6 +298,8 @@ CoreVideo: | CoreFoundation
 CoreVideo.all.framework.variables: | CoreFoundation.all.framework.variables
 ImageIO: | CoreFoundation
 ImageIO.all.framework.variables: | CoreFoundation.all.framework.variables
+IOKit: | CoreFoundation
+IOKit.all.framework.variables: | CoreFoundation.all.framework.variables
 endif
 
 # Exclude linking against CoreFoundation and Foundation for themselves
