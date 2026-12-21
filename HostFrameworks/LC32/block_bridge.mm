@@ -802,6 +802,87 @@ extern "C" u32 LC32CompleteTypedGuestBlock(
     return CompleteTypedGuestBlock(guestDescriptor);
 }
 
+// Relay a non-void guest selector callback through the existing typed-block
+// completion protocol (LC32GuestBlockCallbackKindInvoke + objc_msgSend) so
+// guest-to-host object conversion and retention happen on the executor thread
+// without changing the fixed 160-byte LC32GuestBlockCallbackDescriptor ABI.
+extern "C" bool LC32SubmitTypedGuestSelectorCallback(
+        uint32_t guestSelf,
+        uint32_t guestSelector,
+        uint32_t guestObjCMsgSend,
+        uint32_t resultKind,
+        const struct LC32GuestBlockCallbackArgument *arguments,
+        uint32_t argumentCount,
+        uint64_t *resultOut) {
+    if(!guestSelf || !guestSelector || !guestObjCMsgSend ||
+       argumentCount > LC32_GUEST_BLOCK_CALLBACK_MAX_ARGUMENTS - 1 ||
+       (argumentCount > 0 && !arguments)) {
+        return false;
+    }
+
+    switch(static_cast<LC32GuestBlockValueKind>(resultKind)) {
+        case LC32GuestBlockValueVoid:
+        case LC32GuestBlockValueObject:
+        case LC32GuestBlockValueSignedChar:
+        case LC32GuestBlockValueSigned32:
+        case LC32GuestBlockValueUnsigned32:
+        case LC32GuestBlockValueSigned64:
+        case LC32GuestBlockValueUnsigned64:
+            break;
+        default:
+            return false;
+    }
+
+    LC32GuestBlockCallbackDescriptor descriptor = {};
+    descriptor.kind = LC32GuestBlockCallbackKindInvoke;
+    descriptor.guestBlock = guestSelf;
+    descriptor.guestInvoke = guestObjCMsgSend;
+    descriptor.resultKind = resultKind;
+    descriptor.argumentCount = 1 + argumentCount;
+    descriptor.arguments[0].kind = LC32GuestBlockValueUnsigned32;
+    descriptor.arguments[0].value = guestSelector;
+    for(uint32_t index = 0; index < argumentCount; index++) {
+        const LC32GuestBlockCallbackArgument &argument = arguments[index];
+        if(argument.reserved != 0) return false;
+        switch(static_cast<LC32GuestBlockValueKind>(argument.kind)) {
+            case LC32GuestBlockValueObject:
+            case LC32GuestBlockValueSignedChar:
+            case LC32GuestBlockValueSigned32:
+            case LC32GuestBlockValueUnsigned32:
+            case LC32GuestBlockValueSigned64:
+            case LC32GuestBlockValueUnsigned64:
+            case LC32GuestBlockValueRange:
+                break;
+            default:
+                return false;
+        }
+        descriptor.arguments[1 + index] = argument;
+    }
+
+    TypedCallbackCompletion completion;
+    TypedCallbackRegistration registration(completion);
+    descriptor.completionToken = registration.Token();
+    completion.expected = descriptor;
+    if(!Dynarmic_submit_guest_block_callback(&descriptor)) {
+        return false;
+    }
+
+    LC32GuestBlockCallbackDescriptor completed = {};
+    if(!registration.CopyCompleted(completed)) {
+        return false;
+    }
+    if(resultOut) {
+        if(resultKind == LC32GuestBlockValueObject) {
+            *resultOut = reinterpret_cast<u64>(objc_autorelease(
+                registration.TakeObjectResult()));
+        } else {
+            *resultOut = NormalizeGuestResult(
+                static_cast<BlockValueKind>(resultKind), completed.result);
+        }
+    }
+    return true;
+}
+
 extern "C" u64 LC32CreateHostBlock(u32 guestBlock) {
     const u32 copiedGuestBlock = LC32CopyGuestBlock(guestBlock);
     if(!copiedGuestBlock) return 0;

@@ -1,4 +1,5 @@
 #import "bridge.h"
+#import "block_bridge.h"
 #include "dynarmic_internal.h"
 #include "crash_exception.h"
 #include "guest_dispatch.h"
@@ -3474,6 +3475,8 @@ static u32 LC32CachedGuestSymbol(std::atomic<u32> &cache,
     return value;
 }
 
+static std::atomic<u32> LC32GuestObjCMsgSendCache{0};
+
 static u32 LC32CachedGuestSelector(std::atomic<u32> &cache,
                                    const char *name) {
     u32 value = cache.load(std::memory_order_acquire);
@@ -4648,7 +4651,9 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
                                      u64 arg2, u64 arg3, u64 arg4,
                                      u64 arg5, u64 arg6, u64 arg7,
                                      va_list *hostStackArguments,
-                                     Method *resolvedMethod) {
+                                     Method *resolvedMethod,
+                                     bool *alreadyConvertedToHost = nullptr) {
+    if(alreadyConvertedToHost) *alreadyConvertedToHost = false;
     LC32TraceGuestMethodCallback(self, _cmd);
     Method method = object_isClass(self) ? class_getClassMethod(self, _cmd) : class_getInstanceMethod((Class)[self class], _cmd);
     if(resolvedMethod) *resolvedMethod = method;
@@ -4672,6 +4677,8 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
     LC32GuestBlockCallbackDescriptor callback = {};
     std::vector<id> callbackObjects;
     const char *callbackFailure = nullptr;
+    char returnEncoding = 0;
+    bool useTypedSelectorRelay = false;
     if(!registered) {
         callback.kind = LC32GuestBlockCallbackKindSelector;
         callback.guestBlock = guestSelf;
@@ -4684,12 +4691,53 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
                 strchr("rnNoORVA", *unqualifiedReturnType)) {
             unqualifiedReturnType++;
         }
-        if(*unqualifiedReturnType != 'v') {
-            callbackFailure = "non-void result";
-        } else if(!guestSelf) {
-            callbackFailure = "missing guest receiver mapping";
-        } else if(!guestCommand) {
-            callbackFailure = "missing guest selector mapping";
+        returnEncoding = *unqualifiedReturnType;
+        switch(returnEncoding) {
+            case 'v':
+                callback.resultKind = LC32GuestBlockValueVoid;
+                break;
+            case 'B':
+            case 'c':
+                callback.resultKind = LC32GuestBlockValueSignedChar;
+                useTypedSelectorRelay = true;
+                break;
+            case 'C':
+            case 'S':
+            case 'I':
+            case 'L':
+            case ':':
+                callback.resultKind = LC32GuestBlockValueUnsigned32;
+                useTypedSelectorRelay = true;
+                break;
+            case 's':
+            case 'i':
+            case 'l':
+                callback.resultKind = LC32GuestBlockValueSigned32;
+                useTypedSelectorRelay = true;
+                break;
+            case 'q':
+                callback.resultKind = LC32GuestBlockValueSigned64;
+                useTypedSelectorRelay = true;
+                break;
+            case 'Q':
+                callback.resultKind = LC32GuestBlockValueUnsigned64;
+                useTypedSelectorRelay = true;
+                break;
+            case '@':
+            case '#':
+                callback.resultKind = LC32GuestBlockValueObject;
+                useTypedSelectorRelay = true;
+                break;
+            default:
+                callbackFailure = "unsupported non-void result";
+                break;
+        }
+        if(!callbackFailure) {
+            if(!guestSelf) {
+                callbackFailure = "missing guest receiver mapping";
+            } else if(!guestCommand) {
+                callbackFailure = "missing guest selector mapping";
+            }
         }
         free(returnType);
     }
@@ -4727,6 +4775,10 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
     } else if(nargs > 8 || nargs - 2 >
                   LC32_GUEST_BLOCK_CALLBACK_MAX_ARGUMENTS) {
         callbackFailure = "too many arguments for the callback executor";
+    } else if(useTypedSelectorRelay && nargs - 2 >
+                  LC32_GUEST_BLOCK_CALLBACK_MAX_ARGUMENTS - 1) {
+        callbackFailure =
+            "too many arguments for typed selector callback relay";
     }
     callback.argumentCount = (uint32_t)(nargs - 2);
     for(int i = 2; i < nargs; i++) {
@@ -4884,12 +4936,33 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
 
     if(!registered) {
         bool submitted = false;
+        u64 hostResult = 0;
         if(!callbackFailure) {
             id retainedReceiver = objc_retain(self);
-            submitted =
-                Dynarmic_submit_guest_selector_callback(&callback);
+            if(useTypedSelectorRelay) {
+                const u32 guestObjCMsgSend =
+                    LC32GuestObjCMsgSendCache.load(
+                        std::memory_order_acquire);
+                if(!guestObjCMsgSend) {
+                    callbackFailure =
+                        "guest objc_msgSend not yet resolved";
+                } else {
+                    submitted = LC32SubmitTypedGuestSelectorCallback(
+                        guestSelf, guestCommand, guestObjCMsgSend,
+                        callback.resultKind, callback.arguments,
+                        callback.argumentCount, &hostResult);
+                    if(!submitted) {
+                        callbackFailure = "callback executor rejected it";
+                    }
+                }
+            } else {
+                submitted =
+                    Dynarmic_submit_guest_selector_callback(&callback);
+                if(!submitted) {
+                    callbackFailure = "callback executor rejected it";
+                }
+            }
             objc_release(retainedReceiver);
-            if(!submitted) callbackFailure = "callback executor rejected it";
         }
         for(id object : callbackObjects) objc_release(object);
         if(callbackFailure) {
@@ -4900,8 +4973,21 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
                 self ? class_getName(object_getClass(self)) : "(null)",
                 _cmd ? sel_getName(_cmd) : "(null)",
                 callbackFailure);
+            return 0;
         }
-        return 0;
+        if(alreadyConvertedToHost) *alreadyConvertedToHost = true;
+        if(!useTypedSelectorRelay) return 0;
+        switch(returnEncoding) {
+            case 'B': return hostResult != 0;
+            case 'C': return static_cast<uint8_t>(hostResult);
+            case 's': return static_cast<u64>(static_cast<int64_t>(
+                          static_cast<int16_t>(hostResult)));
+            case 'S': return static_cast<uint16_t>(hostResult);
+            case ':': return hostResult
+                          ? LC32GetHostSelector(static_cast<u32>(hostResult))
+                          : 0;
+            default:  return hostResult;
+        }
     }
     return guest_objc_msgSend((int)guest_argc, guest_args);
 }
@@ -4911,11 +4997,12 @@ u64 LC32InvokeGuestSelector(id self, SEL _cmd, u64 arg2, u64 arg3,
     va_list hostStackArguments;
     va_start(hostStackArguments, arg7);
     Method method = nullptr;
+    bool alreadyConvertedToHost = false;
     const u64 guest_result = LC32InvokeGuestSelectorRaw(
         self, _cmd, arg2, arg3, arg4, arg5, arg6, arg7,
-        &hostStackArguments, &method);
+        &hostStackArguments, &method, &alreadyConvertedToHost);
     va_end(hostStackArguments);
-    if(!method) return 0;
+    if(!method || alreadyConvertedToHost) return guest_result;
 
     char *returnType = method_copyReturnType(method);
     u64 host_result = LC32GuestToHostReturnType(returnType, guest_result);
@@ -5924,8 +6011,8 @@ static u64 LC32GuestObjCMsgSendWithoutDeferredReleases(
         }
     }
 #endif
-    static std::atomic<u32> cache{0};
-    const u32 guestPtr = LC32CachedGuestSymbol(cache, "objc_msgSend");
+    const u32 guestPtr = LC32CachedGuestSymbol(
+        LC32GuestObjCMsgSendCache, "objc_msgSend");
     return LC32InvokeGuestC(guestPtr, true, argc, args);
 }
 

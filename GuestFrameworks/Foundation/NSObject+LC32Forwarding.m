@@ -63,12 +63,12 @@ static unsigned LC32ForwardingTypeWords(const char *type, BOOL result) {
         case 'q': case 'Q': case 'd': return 2;
         case 'B': case 'c': case 'C': case 's': case 'S':
         case 'i': case 'I': case 'l': case 'L': case 'f':
-        case '#': case ':': return 1;
-        case '@': return type[1] == '?' ? UINT32_MAX : 1;
+        case '#': case ':': case '@': case '^': case '*': return 1;
         case '{': {
             LC32PODType aggregate;
-            return !result && LC32PODStructType(type, 0, &aggregate)
-                ? (aggregate.size + 3) / 4 : UINT32_MAX;
+            if(!LC32PODStructType(type, 0, &aggregate)) return UINT32_MAX;
+            const unsigned words = (aggregate.size + 3) / 4;
+            return words <= 64 ? words : UINT32_MAX;
         }
         default: return UINT32_MAX;
     }
@@ -77,12 +77,12 @@ static unsigned LC32ForwardingTypeWords(const char *type, BOOL result) {
 uint64_t LC32GuestForwardInvocation(const uint32_t *words, uint32_t stret) {
     id receiver = (id)(uintptr_t)words[stret ? 1 : 0];
     SEL selector = (SEL)(uintptr_t)words[stret ? 2 : 1];
-    if(stret) {
-        LC32ForwardingFailure(receiver, selector,
-            "aggregate return requires an unsupported full-forwarding ABI");
-    }
     if(!receiver || !selector) {
         LC32ForwardingFailure(receiver, selector, "invalid receiver or selector");
+    }
+    void *stretBuffer = stret ? (void *)(uintptr_t)words[0] : NULL;
+    if(stret && !stretBuffer) {
+        LC32ForwardingFailure(receiver, selector, "null stret buffer");
     }
     const SEL signatureSelector = @selector(methodSignatureForSelector:);
     if(!class_getInstanceMethod(object_getClass(receiver), signatureSelector)) {
@@ -108,6 +108,10 @@ uint64_t LC32GuestForwardInvocation(const uint32_t *words, uint32_t stret) {
     if(resultWords == UINT32_MAX) {
         LC32ForwardingFailure(receiver, selector, "unsupported return encoding");
     }
+    if(!stret && resultWords > 2) {
+        LC32ForwardingFailure(receiver, selector,
+            "unsupported return width for non-stret dispatch");
+    }
     const char *unqualifiedResult = type;
     while(*unqualifiedResult && strchr("rnNoORVA", *unqualifiedResult))
         ++unqualifiedResult;
@@ -129,7 +133,7 @@ uint64_t LC32GuestForwardInvocation(const uint32_t *words, uint32_t stret) {
     NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
     invocation.target = receiver;
     invocation.selector = selector;
-    size_t word = 2;
+    size_t word = stret ? 3 : 2;
     for(NSUInteger index = 2; index < argumentCount; ++index) {
         [invocation setArgument:(void *)&words[word] atIndex:index];
         /* Apple's ARM32 Objective-C ABI packs scalar words at four-byte
@@ -137,6 +141,11 @@ uint64_t LC32GuestForwardInvocation(const uint32_t *words, uint32_t stret) {
         word += widths[index - 2];
     }
     [receiver forwardInvocation:invocation];
+    if(stret) {
+        if(resultWords > 0) [invocation getReturnValue:stretBuffer];
+        /* ARM32 AAPCS returns the hidden sret buffer pointer in r0. */
+        return (uint64_t)(uintptr_t)stretBuffer;
+    }
     uint64_t result = 0;
     if(resultWords) [invocation getReturnValue:&result];
     /* NSInvocation copies the value's storage width, but ARM32 returns
