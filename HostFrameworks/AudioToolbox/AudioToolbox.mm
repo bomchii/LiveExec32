@@ -1390,6 +1390,46 @@ OSStatus DispatchObservedAudioSessionProperty(
             return WriteAudioSessionValue(
                 call, &guestRoute, sizeof(guestRoute));
         }
+        case kAudioSessionProperty_AudioInputAvailable: {
+            SEL selector = sel_registerName("isInputAvailable");
+            if(![session respondsToSelector:selector]) break;
+            const u32 value = reinterpret_cast<BOOL (*)(id, SEL)>(
+                objc_msgSend)(session, selector) ? 1 : 0;
+            return WriteAudioSessionValue(call, &value, sizeof(value));
+        }
+        case kAudioSessionProperty_CurrentHardwareSampleRate: {
+            SEL selector = sel_registerName("sampleRate");
+            if(![session respondsToSelector:selector]) break;
+            const double sampleRate = reinterpret_cast<double (*)(id, SEL)>(
+                objc_msgSend)(session, selector);
+            const Float64 value = sampleRate > 0.0 ? sampleRate : 44100.0;
+            return WriteAudioSessionValue(call, &value, sizeof(value));
+        }
+        case kAudioSessionProperty_CurrentHardwareIOBufferDuration: {
+            SEL selector = sel_registerName("IOBufferDuration");
+            if(![session respondsToSelector:selector]) break;
+            const double duration = reinterpret_cast<double (*)(id, SEL)>(
+                objc_msgSend)(session, selector);
+            const Float32 value = duration > 0.0
+                ? static_cast<Float32>(duration) : 0.0232f;
+            return WriteAudioSessionValue(call, &value, sizeof(value));
+        }
+        case kAudioSessionProperty_CurrentHardwareInputNumberChannels: {
+            SEL selector = sel_registerName("inputNumberOfChannels");
+            if(![session respondsToSelector:selector]) break;
+            const NSInteger channels = reinterpret_cast<NSInteger (*)(id, SEL)>(
+                objc_msgSend)(session, selector);
+            const u32 value = channels > 0 ? static_cast<u32>(channels) : 0;
+            return WriteAudioSessionValue(call, &value, sizeof(value));
+        }
+        case kAudioSessionProperty_CurrentHardwareOutputNumberChannels: {
+            SEL selector = sel_registerName("outputNumberOfChannels");
+            if(![session respondsToSelector:selector]) break;
+            const NSInteger channels = reinterpret_cast<NSInteger (*)(id, SEL)>(
+                objc_msgSend)(session, selector);
+            const u32 value = channels > 0 ? static_cast<u32>(channels) : 2;
+            return WriteAudioSessionValue(call, &value, sizeof(value));
+        }
         default:
             handled = false;
             return kAudioSessionUnsupportedPropertyError;
@@ -2222,14 +2262,31 @@ OSStatus DispatchAudioFileGetPropertyInfo(
     auto entry = FindAudioFile(SlotU32(call, 0));
     if(!entry) return kAudio_ParamError;
 
+    const AudioFilePropertyID property = SlotU32(call, 1);
     UInt32 dataSize = 0;
     UInt32 isWritable = 0;
     OSStatus status;
     {
         std::lock_guard<std::mutex> lock(entry->mutex);
         if(!entry->file) return kAudio_ParamError;
-        status = AudioFileGetPropertyInfo(entry->file, SlotU32(call, 1),
+        status = AudioFileGetPropertyInfo(entry->file, property,
             &dataSize, &isWritable);
+        if(property == kAudioFilePropertyChannelLayout &&
+           (status == kAudioFileBadPropertySizeError ||
+            status == kAudioFileUnsupportedPropertyError)) {
+            AudioStreamBasicDescription asbd = {};
+            UInt32 asbdSize = sizeof(asbd);
+            if(AudioFileGetProperty(entry->file, kAudioFilePropertyDataFormat,
+                    &asbdSize, &asbd) == noErr &&
+               (asbd.mChannelsPerFrame == 1 || asbd.mChannelsPerFrame == 2)) {
+                constexpr UInt32 layoutHeaderSize =
+                    offsetof(AudioChannelLayout, mChannelDescriptions);
+                static_assert(layoutHeaderSize == 12);
+                dataSize = layoutHeaderSize;
+                isWritable = 0;
+                status = noErr;
+            }
+        }
     }
     if(status != noErr) return status;
     if((SlotU32(call, 2) &&
@@ -2376,6 +2433,7 @@ OSStatus DispatchAudioFileGetProperty(
     auto entry = FindAudioFile(SlotU32(call, 0));
     if(!entry) return kAudio_ParamError;
 
+    const AudioFilePropertyID property = SlotU32(call, 1);
     u32 requestedSize = 0;
     if(!ReadGuestU32(SlotU32(call, 2), requestedSize) ||
        requestedSize > kMaximumPropertyBytes ||
@@ -2389,8 +2447,32 @@ OSStatus DispatchAudioFileGetProperty(
     {
         std::lock_guard<std::mutex> lock(entry->mutex);
         if(!entry->file) return kAudio_ParamError;
-        status = AudioFileGetProperty(entry->file, SlotU32(call, 1),
+        status = AudioFileGetProperty(entry->file, property,
             &returnedSize, requestedSize ? bytes.data() : nullptr);
+        if(property == kAudioFilePropertyChannelLayout &&
+           (status == kAudioFileBadPropertySizeError ||
+            status == kAudioFileUnsupportedPropertyError)) {
+            AudioStreamBasicDescription asbd = {};
+            UInt32 asbdSize = sizeof(asbd);
+            if(AudioFileGetProperty(entry->file, kAudioFilePropertyDataFormat,
+                    &asbdSize, &asbd) == noErr &&
+               (asbd.mChannelsPerFrame == 1 || asbd.mChannelsPerFrame == 2)) {
+                constexpr UInt32 layoutHeaderSize =
+                    offsetof(AudioChannelLayout, mChannelDescriptions);
+                static_assert(layoutHeaderSize == 12);
+                returnedSize = layoutHeaderSize;
+                if(requestedSize >= layoutHeaderSize && SlotU32(call, 3)) {
+                    AudioChannelLayout layout = {};
+                    layout.mChannelLayoutTag = (asbd.mChannelsPerFrame == 1)
+                        ? kAudioChannelLayoutTag_Mono
+                        : kAudioChannelLayoutTag_Stereo;
+                    memcpy(bytes.data(), &layout, layoutHeaderSize);
+                    status = noErr;
+                } else {
+                    status = kAudioFileBadPropertySizeError;
+                }
+            }
+        }
     }
 
     if(!WriteGuestU32(SlotU32(call, 2), returnedSize))
