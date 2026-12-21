@@ -103,6 +103,8 @@ typedef enum : uint32_t {
     LC32CoreTextOpRunGetAdvances = 52,
     LC32CoreTextOpRunGetStringIndices = 53,
     LC32CoreTextOpTypesetterSuggestLineBreak = 54,
+    LC32CoreTextOpFontManagerRegisterGraphicsFont = 55,
+    LC32CoreTextOpFontManagerUnregisterGraphicsFont = 56,
 } LC32CoreTextOpcode;
 
 #endif

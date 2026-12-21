@@ -571,3 +571,27 @@ double CTRunGetTypographicBounds(CTRunRef run, CFRange range,
     if(leading) *leading = LC32CoreTextResultFloat(response.leading);
     return LC32CoreTextResultDouble(&response);
 }
+
+bool CTFontManagerRegisterGraphicsFont(CGFontRef font, CFErrorRef *error) {
+    if(error) *error = NULL;
+    if(!font) return false;
+    uint64_t hostError = 0;
+    const bool ok = LC32_CT_CALL(LC32CoreTextOpFontManagerRegisterGraphicsFont,
+        LC32_CT_HOST(font),
+        LC32_CT_U32(error ? (uintptr_t)&hostError : 0)) != 0;
+    if(error && hostError)
+        *error = (CFErrorRef)LC32HostToGuestOwnedObject(hostError);
+    return ok;
+}
+
+bool CTFontManagerUnregisterGraphicsFont(CGFontRef font, CFErrorRef *error) {
+    if(error) *error = NULL;
+    if(!font) return false;
+    uint64_t hostError = 0;
+    const bool ok = LC32_CT_CALL(LC32CoreTextOpFontManagerUnregisterGraphicsFont,
+        LC32_CT_HOST(font),
+        LC32_CT_U32(error ? (uintptr_t)&hostError : 0)) != 0;
+    if(error && hostError)
+        *error = (CFErrorRef)LC32HostToGuestOwnedObject(hostError);
+    return ok;
+}

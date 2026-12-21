@@ -796,6 +796,31 @@ u32 LC32_CoreText_Dispatch(u32 opcode, u32 guestCall, u32) {
             return WriteTypographicBounds(
                 SlotU32(call, 3), width, ascent, descent, leading);
         }
+
+        case LC32CoreTextOpFontManagerRegisterGraphicsFont:
+        case LC32CoreTextOpFontManagerUnregisterGraphicsFont: {
+            if(!RequireCoreTextSlots(call, 2)) return 0;
+            CGFontRef font = SlotHostObject<CGFontRef>(call, 0);
+            if(!font) return 0;
+            const u32 guestError = SlotU32(call, 1);
+            CFErrorRef nativeError = nullptr;
+            const bool registerFont =
+                static_cast<LC32CoreTextOpcode>(opcode) ==
+                LC32CoreTextOpFontManagerRegisterGraphicsFont;
+            const bool ok = registerFont
+                ? CTFontManagerRegisterGraphicsFont(
+                    font, guestError ? &nativeError : nullptr)
+                : CTFontManagerUnregisterGraphicsFont(
+                    font, guestError ? &nativeError : nullptr);
+            if(guestError && nativeError) {
+                const uint64_t hostError =
+                    reinterpret_cast<uintptr_t>(nativeError);
+                if(!WriteGuestValue(guestError, hostError)) {
+                    CFRelease(nativeError);
+                }
+            }
+            return ok ? 1u : 0u;
+        }
     }
     return 0;
 }
