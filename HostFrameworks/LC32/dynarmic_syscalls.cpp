@@ -309,9 +309,32 @@ static bool HandleGuestSysctlByName(
     }
 
     if (strcmp(name, "hw.machine") == 0) {
-        const char *value = LC32IsHostIPad() ? "iPad3,4" : "iPhone5,2";
+        const char *overrideMachine = getenv("LC32_HW_MACHINE");
+        const char *value = (overrideMachine != nullptr &&
+                overrideMachine[0] != '\0')
+            ? overrideMachine
+            : (LC32IsHostIPad() ? "iPad3,4" : "iPhone5,2");
         *outResult = WriteGuestSysctlValue(
             value, strlen(value) + 1, guest_oldp, guest_oldlenp);
+        return true;
+    }
+    if (strcmp(name, "sysctl.proc_native") == 0) {
+        const int32_t value = 1;
+        *outResult = WriteGuestSysctlValue(
+            &value, sizeof(value), guest_oldp, guest_oldlenp);
+        return true;
+    }
+    if (strcmp(name, "hw.activecpu") == 0 ||
+            strcmp(name, "hw.ncpu") == 0) {
+        const int32_t value = 2;
+        *outResult = WriteGuestSysctlValue(
+            &value, sizeof(value), guest_oldp, guest_oldlenp);
+        return true;
+    }
+    if (strcmp(name, "hw.cachelinesize") == 0) {
+        const int32_t value = 64;
+        *outResult = WriteGuestSysctlValue(
+            &value, sizeof(value), guest_oldp, guest_oldlenp);
         return true;
     }
     if (strcmp(name, "hw.model") == 0) {
@@ -389,6 +412,13 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
         } else if(host_name[0] == CTL_HW) {
             if(host_name[1] == HW_MACHINE) mappedName = "hw.machine";
             else if(host_name[1] == HW_MODEL) mappedName = "hw.model";
+            else if(host_name[1] == HW_NCPU) mappedName = "hw.ncpu";
+#ifdef HW_AVAILCPU
+            else if(host_name[1] == HW_AVAILCPU) mappedName = "hw.activecpu";
+#endif
+#ifdef HW_CACHELINE
+            else if(host_name[1] == HW_CACHELINE) mappedName = "hw.cachelinesize";
+#endif
             else if(host_name[1] == HW_PHYSMEM) mappedName = "hw.physmem";
             else if(host_name[1] == HW_USERMEM) mappedName = "hw.usermem";
             else if(host_name[1] == HW_MEMSIZE) mappedName = "hw.memsize";
@@ -3733,6 +3763,38 @@ static bool LC32OfflineModeEnabled() {
     return enabled;
 }
 
+static int CheckOfflineDestination(
+        const void *addrBytes, socklen_t addrLen) {
+    if (!LC32OfflineModeEnabled() || addrBytes == nullptr ||
+            addrLen < sizeof(__sockaddr_header)) {
+        return 0;
+    }
+    const sa_family_t family =
+        reinterpret_cast<const sockaddr *>(addrBytes)->sa_family;
+    if (family == AF_INET) {
+        if (addrLen < sizeof(sockaddr_in)) {
+            return EINVAL;
+        }
+        sockaddr_in sin = {};
+        memcpy(&sin, addrBytes, sizeof(sin));
+        const auto *octets =
+            reinterpret_cast<const uint8_t *>(&sin.sin_addr.s_addr);
+        if (octets[0] != 127) {
+            return ENETUNREACH;
+        }
+    } else if (family == AF_INET6) {
+        if (addrLen < sizeof(sockaddr_in6)) {
+            return EINVAL;
+        }
+        sockaddr_in6 sin6 = {};
+        memcpy(&sin6, addrBytes, sizeof(sin6));
+        if (!IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr)) {
+            return ENETUNREACH;
+        }
+    }
+    return 0;
+}
+
 int guest_connect(int NR, int socket, u32 guest_address,
         socklen_t address_len) {
     // See https://developer.apple.com/forums/thread/756756?answerId=790507022#790507022
@@ -3754,28 +3816,9 @@ int guest_connect(int NR, int socket, u32 guest_address,
     const sa_family_t family =
         reinterpret_cast<const sockaddr *>(
             host_address.data())->sa_family;
-    if (LC32OfflineModeEnabled()) {
-        if (family == AF_INET) {
-            if (address_len < sizeof(sockaddr_in)) {
-                return return_with_carry_direct(EINVAL, true);
-            }
-            sockaddr_in sin = {};
-            memcpy(&sin, host_address.data(), sizeof(sin));
-            const auto *octets =
-                reinterpret_cast<const uint8_t *>(&sin.sin_addr.s_addr);
-            if (octets[0] != 127) {
-                return return_with_carry_direct(ENETUNREACH, true);
-            }
-        } else if (family == AF_INET6) {
-            if (address_len < sizeof(sockaddr_in6)) {
-                return return_with_carry_direct(EINVAL, true);
-            }
-            sockaddr_in6 sin6 = {};
-            memcpy(&sin6, host_address.data(), sizeof(sin6));
-            if (!IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr)) {
-                return return_with_carry_direct(ENETUNREACH, true);
-            }
-        }
+    if (const int offlineError = CheckOfflineDestination(
+            host_address.data(), address_len)) {
+        return return_with_carry_direct(offlineError, true);
     }
 
     constexpr size_t path_offset =
@@ -3924,6 +3967,11 @@ ssize_t guest_sendto(int NR, int socket, u32 guest_buffer,
                 host_dest.data()) != 0) {
             return static_cast<ssize_t>(
                 return_with_carry_direct(EFAULT, true));
+        }
+        if (const int offlineError = CheckOfflineDestination(
+                host_dest.data(), dest_len)) {
+            return static_cast<ssize_t>(
+                return_with_carry_direct(offlineError, true));
         }
         host_dest_pointer = reinterpret_cast<const sockaddr *>(
             host_dest.data());
@@ -4096,6 +4144,11 @@ ssize_t guest_sendmsg(int NR, int socket,
                 host_name_length, PROT_READ)) {
             return static_cast<ssize_t>(
                 return_with_carry_direct(EFAULT, true));
+        }
+        if (const int offlineError = CheckOfflineDestination(
+                host_name.data(), host_name_length)) {
+            return static_cast<ssize_t>(
+                return_with_carry_direct(offlineError, true));
         }
         host_name_pointer = reinterpret_cast<sockaddr *>(
             host_name.data());

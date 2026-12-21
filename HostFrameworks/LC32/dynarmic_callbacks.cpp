@@ -498,10 +498,408 @@ public:
         DumpCrashReport(SIGILL);
     }
 
+    bool TryEmulateUnimplementedNeon(u32 pc, bool isThumb,
+                                     Dynarmic::A32::Jit *cpu) {
+        if (cpu == nullptr) {
+            return false;
+        }
+        // Advanced SIMD instructions are undefined inside a Thumb IT block.
+        if (isThumb && (cpu->Cpsr() & 0x0600FC00u) != 0) {
+            return false;
+        }
+
+        u32 insn = 0;
+        if (isThumb) {
+            u16 hw1 = 0;
+            u16 hw2 = 0;
+            if (!read_guest_memory_with_permissions(
+                    pc, &hw1, sizeof(hw1), PROT_EXEC) ||
+                (hw1 & 0xEF00u) != 0xEF00u ||
+                !read_guest_memory_with_permissions(
+                    pc + 2u, &hw2, sizeof(hw2), PROT_EXEC)) {
+                return false;
+            }
+            insn = 0xF2000000u |
+                   (((static_cast<u32>(hw1) >> 12) & 1u) << 24) |
+                   ((static_cast<u32>(hw1) & 0x00FFu) << 16) |
+                   static_cast<u32>(hw2);
+        } else {
+            const std::optional<u32> word = MemoryReadCode(pc);
+            if (!word.has_value() || (*word & 0xFE000000u) != 0xF2000000u) {
+                return false;
+            }
+            insn = *word;
+        }
+
+        enum NeonEmulGroup : uint32_t {
+            kNeonVqdmlal = 1u << 0,
+            kNeonVqdmlsl = 1u << 1,
+            kNeonVqdmull = 1u << 2,
+            kNeonVaddhn  = 1u << 3,
+            kNeonVraddhn = 1u << 4,
+            kNeonVsubhn  = 1u << 5,
+            kNeonVrsubhn = 1u << 6,
+            kNeonVqrshl  = 1u << 7,
+        };
+        auto logOnce = [&](uint32_t bit, const char *name) {
+            static std::atomic<uint32_t> loggedMask{0};
+            if ((loggedMask.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+                fprintf(stderr,
+                    "[LC32] Emulating unimplemented NEON %s at pc=0x%08x "
+                    "(%s, insn=0x%08x)\n",
+                    name, pc, isThumb ? "Thumb-2" : "ARM32", insn);
+                fflush(stderr);
+            }
+        };
+
+        auto &ext = cpu->ExtRegs();
+        auto readD = [&](u32 reg) -> u64 {
+            return static_cast<u64>(ext[2u * reg]) |
+                   (static_cast<u64>(ext[2u * reg + 1u]) << 32);
+        };
+        auto writeD = [&](u32 reg, u64 value) {
+            ext[2u * reg] = static_cast<u32>(value);
+            ext[2u * reg + 1u] = static_cast<u32>(value >> 32);
+        };
+        auto setQCIfNeeded = [&](bool qc) {
+            if (qc) {
+                cpu->SetFpscr(cpu->Fpscr() | (1u << 27));
+            }
+        };
+        auto signedSat32 = [](int64_t val, bool &qc) -> int32_t {
+            if (val > INT32_MAX) {
+                qc = true;
+                return INT32_MAX;
+            }
+            if (val < INT32_MIN) {
+                qc = true;
+                return INT32_MIN;
+            }
+            return static_cast<int32_t>(val);
+        };
+        auto signedSat64 = [](__int128 val, bool &qc) -> int64_t {
+            constexpr __int128 kMax = static_cast<__int128>(INT64_MAX);
+            constexpr __int128 kMin = static_cast<__int128>(INT64_MIN);
+            if (val > kMax) {
+                qc = true;
+                return INT64_MAX;
+            }
+            if (val < kMin) {
+                qc = true;
+                return INT64_MIN;
+            }
+            return static_cast<int64_t>(val);
+        };
+
+        const u32 D = (insn >> 22) & 1u;
+        const u32 size = (insn >> 20) & 3u;
+        const u32 Vn = (insn >> 16) & 0xFu;
+        const u32 Vd = (insn >> 12) & 0xFu;
+        const u32 N = (insn >> 7) & 1u;
+        const u32 Q = (insn >> 6) & 1u;
+        const u32 M = (insn >> 5) & 1u;
+        const u32 Vm = insn & 0xFu;
+        const u32 d = (D << 4) | Vd;
+        const u32 n = (N << 4) | Vn;
+
+        // Group 1: VADDHN, VRADDHN, VSUBHN, VRSUBHN (3-reg different lengths)
+        // ARMv7-A/R: 1111 001 U 1 D size Vn | Vd 01x0 N 0 M 0 Vm
+        const u32 hnKey = insn & 0xFF800F50u;
+        if (hnKey == 0xF2800400u || hnKey == 0xF3800400u ||
+            hnKey == 0xF2800600u || hnKey == 0xF3800600u) {
+            const u32 m = (M << 4) | Vm;
+            if (size >= 3u || (n & 1u) != 0 || (m & 1u) != 0) {
+                return false;
+            }
+            const bool isSub = (hnKey & 0x00000200u) != 0;
+            const bool isRound = (hnKey & 0x01000000u) != 0;
+            const u32 outBits = 8u << size;
+            const u32 lanes = 64u / outBits;
+            const u32 inBits = outBits * 2u;
+            const u64 inMask = (inBits == 64u)
+                ? ~u64{0}
+                : ((u64{1} << inBits) - 1u);
+            const u64 outMask = (u64{1} << outBits) - 1u;
+            const unsigned __int128 roundConst =
+                isRound ? (static_cast<unsigned __int128>(1) << (outBits - 1u))
+                        : 0u;
+            const u64 vnPair[2] = { readD(n), readD(n + 1u) };
+            const u64 vmPair[2] = { readD(m), readD(m + 1u) };
+            u64 outVal = 0;
+            for (u32 i = 0; i < lanes; ++i) {
+                const u32 half = (i * inBits) / 64u;
+                const u32 shift = (i * inBits) % 64u;
+                const unsigned __int128 a = (vnPair[half] >> shift) & inMask;
+                const unsigned __int128 b = (vmPair[half] >> shift) & inMask;
+                const unsigned __int128 tmp = isSub
+                    ? (a - b + roundConst)
+                    : (a + b + roundConst);
+                const u64 lane = static_cast<u64>(tmp >> outBits) & outMask;
+                outVal |= lane << (i * outBits);
+            }
+            writeD(d, outVal);
+            if (!isSub && !isRound) logOnce(kNeonVaddhn, "VADDHN");
+            else if (!isSub && isRound) logOnce(kNeonVraddhn, "VRADDHN");
+            else if (isSub && !isRound) logOnce(kNeonVsubhn, "VSUBHN");
+            else logOnce(kNeonVrsubhn, "VRSUBHN");
+            cpu->Regs()[Reg::PC] = pc + 4u;
+            return true;
+        }
+
+        // Group 2: VQDMLAL, VQDMLSL, VQDMULL (3-reg different lengths & scalar)
+        // 3-reg:  1111 001 0 1 D size Vn | Vd {1001,1011,1101} N 0 M 0 Vm
+        // Scalar: 1111 001 0 1 D size Vn | Vd {0011,0111,1011} N 1 M 0 Vm
+        enum QdOp { kQdNone, kQdMlal, kQdMlsl, kQdMull };
+        QdOp qdOp = kQdNone;
+        bool isScalar = false;
+        if (hnKey == 0xF2800900u) { qdOp = kQdMlal; }
+        else if (hnKey == 0xF2800B00u) { qdOp = kQdMlsl; }
+        else if (hnKey == 0xF2800D00u) { qdOp = kQdMull; }
+        else if (hnKey == 0xF2800340u) { qdOp = kQdMlal; isScalar = true; }
+        else if (hnKey == 0xF2800740u) { qdOp = kQdMlsl; isScalar = true; }
+        else if (hnKey == 0xF2800B40u) { qdOp = kQdMull; isScalar = true; }
+
+        if (qdOp != kQdNone) {
+            if ((size != 1u && size != 2u) || (d & 1u) != 0) {
+                return false;
+            }
+            u32 m = 0;
+            u32 scalarIndex = 0;
+            if (isScalar) {
+                if (size == 1u) {
+                    m = Vm & 0x7u;
+                    scalarIndex = (M << 1) | ((Vm >> 3) & 1u);
+                } else {
+                    m = Vm;
+                    scalarIndex = M;
+                }
+            } else {
+                m = (M << 4) | Vm;
+            }
+
+            const u64 accPair[2] = { readD(d), readD(d + 1u) };
+            const u64 vnVal = readD(n);
+            const u64 vmVal = readD(m);
+            u64 outPair[2] = { 0, 0 };
+            bool qc = false;
+
+            if (size == 1u) {
+                for (u32 i = 0; i < 4u; ++i) {
+                    const int16_t a = static_cast<int16_t>(
+                        (vnVal >> (i * 16u)) & 0xFFFFu);
+                    const u32 bi = isScalar ? scalarIndex : i;
+                    const int16_t b = static_cast<int16_t>(
+                        (vmVal >> (bi * 16u)) & 0xFFFFu);
+                    const int64_t prod =
+                        static_cast<int64_t>(2) *
+                        static_cast<int64_t>(a) *
+                        static_cast<int64_t>(b);
+                    const int32_t satProd = signedSat32(prod, qc);
+                    int32_t lane = satProd;
+                    if (qdOp != kQdMull) {
+                        const u32 half = i / 2u;
+                        const u32 shift = (i % 2u) * 32u;
+                        const int32_t acc = static_cast<int32_t>(
+                            (accPair[half] >> shift) & 0xFFFFFFFFu);
+                        const int64_t combined = (qdOp == kQdMlal)
+                            ? (static_cast<int64_t>(acc) +
+                               static_cast<int64_t>(satProd))
+                            : (static_cast<int64_t>(acc) -
+                               static_cast<int64_t>(satProd));
+                        lane = signedSat32(combined, qc);
+                    }
+                    outPair[i / 2u] |=
+                        static_cast<u64>(static_cast<u32>(lane)) <<
+                        ((i % 2u) * 32u);
+                }
+            } else {
+                for (u32 i = 0; i < 2u; ++i) {
+                    const int32_t a = static_cast<int32_t>(
+                        (vnVal >> (i * 32u)) & 0xFFFFFFFFu);
+                    const u32 bi = isScalar ? scalarIndex : i;
+                    const int32_t b = static_cast<int32_t>(
+                        (vmVal >> (bi * 32u)) & 0xFFFFFFFFu);
+                    const __int128 prod =
+                        static_cast<__int128>(2) *
+                        static_cast<__int128>(a) *
+                        static_cast<__int128>(b);
+                    const int64_t satProd = signedSat64(prod, qc);
+                    int64_t lane = satProd;
+                    if (qdOp != kQdMull) {
+                        const int64_t acc = static_cast<int64_t>(accPair[i]);
+                        const __int128 combined = (qdOp == kQdMlal)
+                            ? (static_cast<__int128>(acc) +
+                               static_cast<__int128>(satProd))
+                            : (static_cast<__int128>(acc) -
+                               static_cast<__int128>(satProd));
+                        lane = signedSat64(combined, qc);
+                    }
+                    outPair[i] = static_cast<u64>(lane);
+                }
+            }
+
+            writeD(d, outPair[0]);
+            writeD(d + 1u, outPair[1]);
+            setQCIfNeeded(qc);
+            if (qdOp == kQdMlal) logOnce(kNeonVqdmlal, "VQDMLAL");
+            else if (qdOp == kQdMlsl) logOnce(kNeonVqdmlsl, "VQDMLSL");
+            else logOnce(kNeonVqdmull, "VQDMULL");
+            cpu->Regs()[Reg::PC] = pc + 4u;
+            return true;
+        }
+
+        // Group 3: VQRSHL (3-reg same length, signed & unsigned, Q=0/1)
+        // ARMv7-A/R: 1111 001 U 0 D size Vn | Vd 0101 N Q M 1 Vm
+        if ((insn & 0xFE800F10u) == 0xF2000510u) {
+            const u32 m = (M << 4) | Vm;
+            if (Q != 0 && ((d & 1u) != 0 || (n & 1u) != 0 || (m & 1u) != 0)) {
+                return false;
+            }
+            const bool isUnsigned = ((insn >> 24) & 1u) != 0;
+            const u32 esize = 8u << size;
+            const u32 lanesPerD = 64u / esize;
+            const u32 regCount = Q ? 2u : 1u;
+            const u64 umask = (esize == 64u)
+                ? ~u64{0}
+                : ((u64{1} << esize) - 1u);
+            const unsigned __int128 umax = static_cast<unsigned __int128>(umask);
+            const __int128 smax =
+                static_cast<__int128>((u64{1} << (esize - 1u)) - 1u);
+            const __int128 smin = -smax - 1;
+
+            u64 vnRegs[2] = { readD(n), Q ? readD(n + 1u) : 0 };
+            u64 vmRegs[2] = { readD(m), Q ? readD(m + 1u) : 0 };
+            u64 outRegs[2] = { 0, 0 };
+            bool qc = false;
+
+            for (u32 r = 0; r < regCount; ++r) {
+                for (u32 i = 0; i < lanesPerD; ++i) {
+                    const u32 bitOff = i * esize;
+                    const u64 rawVal = (vmRegs[r] >> bitOff) & umask;
+                    const int shift = static_cast<int8_t>(
+                        (vnRegs[r] >> bitOff) & 0xFFu);
+                    u64 outLane = 0;
+                    if (isUnsigned) {
+                        if (shift == 0) {
+                            outLane = rawVal;
+                        } else if (shift > 0) {
+                            if (rawVal == 0) {
+                                outLane = 0;
+                            } else if (static_cast<u32>(shift) >= esize) {
+                                qc = true;
+                                outLane = umask;
+                            } else {
+                                const unsigned __int128 shifted =
+                                    static_cast<unsigned __int128>(rawVal) <<
+                                    static_cast<u32>(shift);
+                                if (shifted > umax) {
+                                    qc = true;
+                                    outLane = umask;
+                                } else {
+                                    outLane = static_cast<u64>(shifted);
+                                }
+                            }
+                        } else {
+                            const u32 rshift = static_cast<u32>(-shift);
+                            if (rshift > esize) {
+                                outLane = 0;
+                            } else if (rshift == esize) {
+                                outLane = (rawVal >> (esize - 1u)) & 1u;
+                            } else {
+                                const unsigned __int128 round =
+                                    static_cast<unsigned __int128>(1) <<
+                                    (rshift - 1u);
+                                outLane = static_cast<u64>(
+                                    (static_cast<unsigned __int128>(rawVal) +
+                                     round) >> rshift);
+                            }
+                        }
+                    } else {
+                        int64_t sVal = 0;
+                        if (esize == 8u) sVal = static_cast<int8_t>(rawVal);
+                        else if (esize == 16u) sVal = static_cast<int16_t>(rawVal);
+                        else if (esize == 32u) sVal = static_cast<int32_t>(rawVal);
+                        else sVal = static_cast<int64_t>(rawVal);
+
+                        if (shift == 0) {
+                            outLane = static_cast<u64>(sVal) & umask;
+                        } else if (shift > 0) {
+                            if (sVal == 0) {
+                                outLane = 0;
+                            } else if (static_cast<u32>(shift) >= esize) {
+                                qc = true;
+                                outLane = static_cast<u64>(sVal > 0 ? smax : smin) &
+                                          umask;
+                            } else {
+                                const __int128 scale =
+                                    static_cast<__int128>(
+                                        static_cast<unsigned __int128>(1) <<
+                                        static_cast<u32>(shift));
+                                __int128 scaled =
+                                    static_cast<__int128>(sVal) * scale;
+                                if (scaled > smax) {
+                                    qc = true;
+                                    scaled = smax;
+                                } else if (scaled < smin) {
+                                    qc = true;
+                                    scaled = smin;
+                                }
+                                outLane = static_cast<u64>(scaled) & umask;
+                            }
+                        } else {
+                            const u32 rshift = static_cast<u32>(-shift);
+                            if (rshift >= esize) {
+                                outLane = 0;
+                            } else {
+                                const __int128 round =
+                                    static_cast<__int128>(
+                                        static_cast<unsigned __int128>(1) <<
+                                        (rshift - 1u));
+                                const __int128 biased =
+                                    static_cast<__int128>(sVal) + round;
+                                __int128 rounded = 0;
+                                if (biased >= 0) {
+                                    rounded = static_cast<__int128>(
+                                        static_cast<unsigned __int128>(biased) >>
+                                        rshift);
+                                } else {
+                                    const unsigned __int128 mag =
+                                        static_cast<unsigned __int128>(-biased);
+                                    const unsigned __int128 add =
+                                        (static_cast<unsigned __int128>(1) <<
+                                         rshift) - 1u;
+                                    rounded = -static_cast<__int128>(
+                                        (mag + add) >> rshift);
+                                }
+                                outLane = static_cast<u64>(rounded) & umask;
+                            }
+                        }
+                    }
+                    outRegs[r] |= outLane << bitOff;
+                }
+            }
+
+            for (u32 r = 0; r < regCount; ++r) {
+                writeD(d + r, outRegs[r]);
+            }
+            setQCIfNeeded(qc);
+            logOnce(kNeonVqrshl, "VQRSHL");
+            cpu->Regs()[Reg::PC] = pc + 4u;
+            return true;
+        }
+
+        return false;
+    }
+
     void ExceptionRaised(u32 pc, Dynarmic::A32::Exception exception) override {
         const bool isBkpt =
             exception == Dynarmic::A32::Exception::Breakpoint;
         if (isBkpt && ConsumeGuestSoftwareTracepoint(pc, cpu)) {
+            return;
+        }
+        if ((exception == Dynarmic::A32::Exception::UndefinedInstruction ||
+             exception == Dynarmic::A32::Exception::DecodeError) &&
+            TryEmulateUnimplementedNeon(pc, cpsr->isThumb(), cpu)) {
             return;
         }
         const bool isDebuggerBreakpoint =

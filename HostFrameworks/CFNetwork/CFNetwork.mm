@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
+#include <netdb.h>
 #include <strings.h>
 #include <vector>
 
@@ -466,6 +467,16 @@ u32 LC32_CFNetwork_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             const u32 guestError = SlotU32(call, 2);
             CFStreamError error = {};
             if(!host || !ReadGuestCFStreamError(guestError, error)) return 0;
+            const char *offlineEnv = getenv("LC32_OFFLINE_MODE");
+            if(offlineEnv != nullptr && offlineEnv[0] != '\0' &&
+               strcmp(offlineEnv, "0") != 0) {
+                if(guestError) {
+                    error.domain = kCFStreamErrorDomainNetDB;
+                    error.error = EAI_NONAME;
+                    (void)WriteGuestCFStreamError(guestError, error);
+                }
+                return 0;
+            }
             // CFHost performs a synchronous lookup when no client is set.
             // Stage the error: CFIndex is 64-bit on the host, 32-bit in ARM.
             Boolean result;

@@ -254,6 +254,11 @@ Boolean SCNetworkReachabilityGetFlags(
         SCNetworkReachabilityRef target,
         SCNetworkReachabilityFlags *flags) {
     if(!target || !flags) return invalidArgument();
+    const char *offline = getenv("LC32_OFFLINE_MODE");
+    if(offline && offline[0] != '\0' && strcmp(offline, "0") != 0) {
+        *flags = 0;
+        return true;
+    }
     *flags = LC32ReachableFlags;
     return true;
 }

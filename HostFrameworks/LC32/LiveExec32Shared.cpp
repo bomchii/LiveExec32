@@ -1224,8 +1224,55 @@ static void LC32ApplyBuiltInBundleQuirks(const std::string &bundleID) {
             bundleID.compare(0, prefixLen, prefix) == 0;
     };
 
-    if (hasPrefix("com.pangeasoft.")) {
+    if (hasPrefix("com.pangea.") ||
+            hasPrefix("com.pangeasoft.") ||
+            bundleID == "com.indiagames.brucelee" ||
+            bundleID == "com.2k.bioshock") {
         applyQuirk("LC32_IGNORE_GL_ERRORS", "1");
+    }
+
+    if (bundleID == "com.lego.NinjagoSpinjitzuScavengerHunt" ||
+            bundleID == "com.lego.riseofthesnakes" ||
+            bundleID == "com.lego.ninjago.thefinalbattle") {
+        applyQuirk("LC32_FIX_TEXTURE_MIN_FILTER", "1");
+    }
+
+    if (bundleID == "fi.twomenandadog.zombiecatchers") {
+        applyQuirk("LC32_IGNORE_MAIN_RUNLOOP_STOP", "1");
+        applyQuirk("LC32_DISABLE_LEGACY_ADS", "1");
+    }
+
+    if (bundleID == "com.squareenix.dxm") {
+        applyQuirk("LC32_MACH_SEMAPHORE_WAKE_MS", "100");
+    }
+
+    if (bundleID == "com.nexonmobile.dnfswordman") {
+        applyQuirk("LC32_LIMIT_FPS", "30");
+    }
+
+    if (bundleID == "com.rockstargames.gta3vc" ||
+            bundleID == "jp.co.capcom.mhp2gjp" ||
+            bundleID == "jp.co.capcom.mhp2gwd") {
+        applyQuirk("LC32_IOS_VERSION", "7.0");
+    }
+
+    if (bundleID == "com.dodreams.crashonwheels" ||
+            bundleID == "com.wb.GreenLantern" ||
+            bundleID == "com.telltalegames.MC100") {
+        applyQuirk("LC32_PREFER_GLES2_CONTEXT", "1");
+    }
+
+    if (bundleID == "com.2k.bioshock") {
+        applyQuirk("LC32_HW_MACHINE", "iPhone5,3");
+    } else if (bundleID == "jp.co.capcom.deadrisingus") {
+        applyQuirk("LC32_HW_MACHINE", "iPhone3,1");
+    } else if (bundleID == "com.rockstargames.gta3vc") {
+        applyQuirk("LC32_HW_MACHINE", "iPhone4,1");
+    }
+
+    if (bundleID == "com.ea.simcitybv" ||
+            bundleID == "com.ea.simcityinc") {
+        applyQuirk("LC32_PREFERRED_LANGUAGES", "en");
     }
 
     if (bundleID == "com.glu.ewarriors2" ||
@@ -1536,8 +1583,16 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
             "LC32_DISABLE_LEGACY_ADS",
             "LC32_DISABLE_METAL",
             "LC32_IGNORE_GL_ERRORS",
+            "LC32_IGNORE_MAIN_RUNLOOP_STOP",
             "LC32_MEMORY_LIMIT_MB",
-            "LC32_OFFLINE_MODE" }) {
+            "LC32_OFFLINE_MODE",
+            "LC32_IOS_VERSION",
+            "LC32_PREFER_GLES2_CONTEXT",
+            "LC32_PREFERRED_LANGUAGES",
+            "LC32_HW_MACHINE",
+            "LC32_FIX_TEXTURE_MIN_FILTER",
+            "LC32_LIMIT_FPS",
+            "LC32_REVERSE_ATTRIB_LOCATIONS" }) {
         forwardHostVarToGuest(name);
     }
 
