@@ -70,6 +70,110 @@ void ReleaseDataProviderBacking(void *info, const void *, size_t) {
     }
 }
 
+struct SequentialDataProviderBacking {
+    u32 guestInfo = 0;
+    u32 guestGetBytes = 0;
+    u32 guestSkipForward = 0;
+    u32 guestRewind = 0;
+    u32 guestReleaseInfo = 0;
+    std::atomic<bool> releaseCalled{false};
+};
+
+u32 AllocateGuestScratch(u32 byteCount) {
+    if(!byteCount || !Dynarmic_guest_thread_is_registered()) return 0;
+    static std::atomic<u32> guestMalloc{0};
+    u32 fn = guestMalloc.load(std::memory_order_acquire);
+    if(!fn) {
+        const u32 resolved = guest_dlsym("malloc");
+        if(!resolved) return 0;
+        if(guestMalloc.compare_exchange_strong(fn, resolved,
+                std::memory_order_release, std::memory_order_acquire)) {
+            fn = resolved;
+        }
+    }
+    u32 args[] = {byteCount};
+    return static_cast<u32>(LC32InvokeGuestC(fn, false, 1, args));
+}
+
+size_t SequentialGetBytesBridge(void *info, void *buffer, size_t count) {
+    auto *owner = static_cast<std::shared_ptr<SequentialDataProviderBacking> *>(info);
+    const auto backing = *owner;
+    if(!backing->guestGetBytes || !buffer || !count ||
+       !Dynarmic_guest_thread_is_registered()) {
+        return 0;
+    }
+    constexpr size_t kChunkLimit = 256u * 1024u;
+    const size_t chunkCap = count < kChunkLimit ? count : kChunkLimit;
+    const u32 guestBuffer = AllocateGuestScratch(static_cast<u32>(chunkCap));
+    if(!guestBuffer) return 0;
+
+    size_t totalCopied = 0;
+    uint8_t *out = static_cast<uint8_t *>(buffer);
+    while(totalCopied < count) {
+        const size_t remaining = count - totalCopied;
+        const u32 request = static_cast<u32>(
+            remaining < chunkCap ? remaining : chunkCap);
+        u32 args[] = {backing->guestInfo, guestBuffer, request};
+        const u32 got = static_cast<u32>(
+            LC32InvokeGuestC(backing->guestGetBytes, false, 3, args));
+        if(!got) break;
+        const u32 clamped = got < request ? got : request;
+        if(Dynarmic_mem_1read(guestBuffer, clamped,
+                reinterpret_cast<char *>(out + totalCopied)) != 0) {
+            break;
+        }
+        totalCopied += clamped;
+        if(clamped < request) break;
+    }
+    (void)guest_free(guestBuffer);
+    return totalCopied;
+}
+
+off_t SequentialSkipForwardBridge(void *info, off_t count) {
+    auto *owner = static_cast<std::shared_ptr<SequentialDataProviderBacking> *>(info);
+    const auto backing = *owner;
+    if(!backing->guestSkipForward || !Dynarmic_guest_thread_is_registered())
+        return 0;
+    /* Darwin's ARM32 ABI packs the 64-bit off_t second argument into r1:r2. */
+    const uint64_t rawCount = static_cast<uint64_t>(count);
+    u32 args[] = {
+        backing->guestInfo,
+        static_cast<u32>(rawCount & 0xffffffffu),
+        static_cast<u32>(rawCount >> 32),
+    };
+    return static_cast<off_t>(
+        LC32InvokeGuestC(backing->guestSkipForward, true, 3, args));
+}
+
+void SequentialRewindBridge(void *info) {
+    auto *owner = static_cast<std::shared_ptr<SequentialDataProviderBacking> *>(info);
+    const auto backing = *owner;
+    if(!backing->guestRewind || !Dynarmic_guest_thread_is_registered()) return;
+    u32 args[] = {backing->guestInfo};
+    (void)LC32InvokeGuestC(backing->guestRewind, false, 1, args);
+}
+
+void SequentialReleaseInfoBridge(void *info) {
+    std::unique_ptr<std::shared_ptr<SequentialDataProviderBacking>> owner(
+        static_cast<std::shared_ptr<SequentialDataProviderBacking> *>(info));
+    const auto backing = *owner;
+    backing->releaseCalled.store(true, std::memory_order_release);
+    if(!backing->guestReleaseInfo) return;
+    u32 args[] = {backing->guestInfo};
+    if(Dynarmic_guest_thread_is_registered()) {
+        (void)LC32InvokeGuestC(backing->guestReleaseInfo, false, 1, args);
+        return;
+    }
+    LC32GuestBlockCallbackDescriptor descriptor = {};
+    descriptor.kind = LC32GuestBlockCallbackKindFunction;
+    descriptor.guestInvoke = backing->guestReleaseInfo;
+    descriptor.argumentCount = 1;
+    descriptor.resultKind = LC32GuestBlockValueVoid;
+    descriptor.arguments[0].kind = LC32GuestBlockValueUnsigned32;
+    descriptor.arguments[0].value = backing->guestInfo;
+    (void)Dynarmic_submit_guest_function_callback(&descriptor);
+}
+
 std::mutex bitmapBackingsMutex;
 std::unordered_map<CGContextRef, BitmapBacking *> bitmapBackings;
 
@@ -834,6 +938,69 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
                 decode, shouldInterpolate != 0,
                 static_cast<CGColorRenderingIntent>(intentValue));
             return image ? LC32GuestObjectForOwnedHostObject(image) : 0;
+        }
+        case LC32CoreGraphicsOpImageMaskCreate: {
+            if(!RequireCoreGraphicsSlots(call, 8)) return 0;
+            const size_t width = SlotU32(call, 0);
+            const size_t height = SlotU32(call, 1);
+            const size_t bitsPerComponent = SlotU32(call, 2);
+            const size_t bitsPerPixel = SlotU32(call, 3);
+            const size_t bytesPerRow = SlotU32(call, 4);
+            CGDataProviderRef provider =
+                SlotHostObject<CGDataProviderRef>(call, 5);
+            const u32 guestDecode = SlotU32(call, 6);
+            const u32 shouldInterpolate = SlotU32(call, 7);
+
+            if(!width || !height || !bitsPerComponent || !bitsPerPixel ||
+               !bytesPerRow || !provider || shouldInterpolate > 1 ||
+               CFGetTypeID(provider) != CGDataProviderGetTypeID()) {
+                return 0;
+            }
+            if(width > (SIZE_MAX - 7) / bitsPerPixel) return 0;
+            const size_t minimumBytesPerRow =
+                (width * bitsPerPixel + 7) / 8;
+            if(bytesPerRow < minimumBytesPerRow ||
+               bytesPerRow > kMaximumBitmapBytes / height) {
+                return 0;
+            }
+
+            std::vector<CGFloat> decodeValues;
+            const CGFloat *decode = nullptr;
+            if(guestDecode && !ReadGuestCGFloatArray(
+                    guestDecode, 2, false, decodeValues, decode)) {
+                return 0;
+            }
+
+            CGImageRef mask = CGImageMaskCreate(width, height,
+                bitsPerComponent, bitsPerPixel, bytesPerRow, provider,
+                decode, shouldInterpolate != 0);
+            return mask ? LC32GuestObjectForOwnedHostObject(mask) : 0;
+        }
+        case LC32CoreGraphicsOpDataProviderCreateSequential: {
+            if(!RequireCoreGraphicsSlots(call, 5)) return 0;
+            auto backing = std::make_shared<SequentialDataProviderBacking>();
+            backing->guestInfo = SlotU32(call, 0);
+            backing->guestGetBytes = SlotU32(call, 1);
+            backing->guestSkipForward = SlotU32(call, 2);
+            backing->guestRewind = SlotU32(call, 3);
+            backing->guestReleaseInfo = SlotU32(call, 4);
+            CGDataProviderSequentialCallbacks callbacks = {
+                0,
+                backing->guestGetBytes ? SequentialGetBytesBridge : nullptr,
+                backing->guestSkipForward ? SequentialSkipForwardBridge : nullptr,
+                backing->guestRewind ? SequentialRewindBridge : nullptr,
+                SequentialReleaseInfoBridge,
+            };
+            auto *owner =
+                new std::shared_ptr<SequentialDataProviderBacking>(backing);
+            CGDataProviderRef provider =
+                CGDataProviderCreateSequential(owner, &callbacks);
+            if(!provider &&
+                    !backing->releaseCalled.load(std::memory_order_acquire)) {
+                delete owner;
+            }
+            return provider
+                ? LC32GuestObjectForOwnedHostObject(provider) : 0;
         }
         case LC32CoreGraphicsOpImageCreateWithJPEGDataProvider:
         case LC32CoreGraphicsOpImageCreateWithPNGDataProvider: {

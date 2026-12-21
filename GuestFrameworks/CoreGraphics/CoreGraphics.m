@@ -684,6 +684,34 @@ CGImageRef CGImageCreate(size_t width, size_t height,
         LC32_CG_U32(shouldInterpolate), LC32_CG_U32(intent));
 }
 
+CGImageRef CGImageMaskCreate(size_t width, size_t height,
+        size_t bitsPerComponent, size_t bitsPerPixel, size_t bytesPerRow,
+        CGDataProviderRef provider, const CGFloat *decode,
+        bool shouldInterpolate) {
+    if(!width || !height || !bitsPerComponent || !bitsPerPixel ||
+       !bytesPerRow || !provider) {
+        return NULL;
+    }
+    return (CGImageRef)LC32_CG_CALL(LC32CoreGraphicsOpImageMaskCreate,
+        LC32_CG_U32(width), LC32_CG_U32(height),
+        LC32_CG_U32(bitsPerComponent), LC32_CG_U32(bitsPerPixel),
+        LC32_CG_U32(bytesPerRow), LC32_CG_HOST(provider),
+        LC32_CG_U32((uintptr_t)decode),
+        LC32_CG_U32(shouldInterpolate));
+}
+
+CGDataProviderRef CGDataProviderCreateSequential(
+        void *info, const CGDataProviderSequentialCallbacks *callbacks) {
+    if(!callbacks || callbacks->version != 0) return NULL;
+    return (CGDataProviderRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpDataProviderCreateSequential,
+        LC32_CG_U32((uintptr_t)info),
+        LC32_CG_U32((uintptr_t)callbacks->getBytes),
+        LC32_CG_U32((uintptr_t)callbacks->skipForward),
+        LC32_CG_U32((uintptr_t)callbacks->rewind),
+        LC32_CG_U32((uintptr_t)callbacks->releaseInfo));
+}
+
 void CGDataProviderRelease(CGDataProviderRef provider) {
     if(!provider) return;
     /* Native providers do not always support Objective-C weak promotion.

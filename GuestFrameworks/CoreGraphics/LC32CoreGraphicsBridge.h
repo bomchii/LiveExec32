@@ -229,6 +229,8 @@ typedef enum : uint32_t {
     LC32CoreGraphicsOpContextConvertSizeToDeviceSpace = 211,
     LC32CoreGraphicsOpContextConvertRectToUserSpace = 212,
     LC32CoreGraphicsOpContextConvertRectToDeviceSpace = 213,
+    LC32CoreGraphicsOpImageMaskCreate = 214,
+    LC32CoreGraphicsOpDataProviderCreateSequential = 215,
 } LC32CoreGraphicsOpcode;
 
 #endif
