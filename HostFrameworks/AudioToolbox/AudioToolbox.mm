@@ -2245,7 +2245,7 @@ bool AudioFileGlobalInfoUsesCFObjectSpecifier(AudioFilePropertyID prop) {
     switch(prop) {
         case kAudioFileGlobalInfo_TypesForExtension:
         case kAudioFileGlobalInfo_TypesForUTI:
-        case kAudioFileGlobalInfo_TypesForMIME:
+        case kAudioFileGlobalInfo_TypesForMIMEType:
             return true;
         default:
             return false;
