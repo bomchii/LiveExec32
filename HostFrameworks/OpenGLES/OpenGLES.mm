@@ -2840,6 +2840,12 @@ bool ContextSupportsPaletted() {
     return ContextSupportsExtension(kPalettedExtension);
 }
 
+constexpr const char *kShadowSamplersExtension = "GL_EXT_shadow_samplers";
+
+bool ContextSupportsShadowSamplers() {
+    return ContextSupportsExtension(kShadowSamplersExtension);
+}
+
 std::vector<const char *> MissingAdvertisedExtensions() {
     std::vector<const char *> missing;
     if(!EAGLContext.currentContext) return missing;
@@ -3505,6 +3511,340 @@ bool PatchFragmentShaderPrecision(std::string &src) {
     static constexpr const char kDefaultPrecision[] =
         "\nprecision mediump float;\n";
     src.insert(insertPos, kDefaultPrecision, sizeof(kDefaultPrecision) - 1);
+    return true;
+}
+
+bool GlslRangeContainsIdent(const std::string &src, size_t start, size_t end,
+                            const char *ident) {
+    const size_t targetLen = strlen(ident);
+    size_t pos = start;
+    while(pos < end) {
+        const char ch = src[pos];
+        if(ch == '/' && pos + 1 < end) {
+            if(src[pos + 1] == '/') {
+                pos += 2;
+                while(pos < end && src[pos] != '\n') ++pos;
+                if(pos < end) ++pos;
+                continue;
+            }
+            if(src[pos + 1] == '*') {
+                pos += 2;
+                while(pos + 1 < end &&
+                      !(src[pos] == '*' && src[pos + 1] == '/')) {
+                    ++pos;
+                }
+                pos = (pos + 1 < end) ? pos + 2 : end;
+                continue;
+            }
+        }
+        if(IsGlslIdentStart(ch)) {
+            const size_t identStart = pos++;
+            while(pos < end && IsGlslIdentChar(src[pos])) ++pos;
+            const bool prevOk =
+                (identStart == 0) || !IsGlslIdentChar(src[identStart - 1]);
+            const bool nextOk =
+                (pos == src.size()) || !IsGlslIdentChar(src[pos]);
+            if(prevOk && nextOk && (pos - identStart) == targetLen &&
+               src.compare(identStart, targetLen, ident) == 0) {
+                return true;
+            }
+            continue;
+        }
+        ++pos;
+    }
+    return false;
+}
+
+size_t FindGlslShadowHelperInsertPos(const std::string &src) {
+    auto skipTrivia = [&](size_t &p, bool &lineStart) {
+        while(p < src.size()) {
+            const char ch = src[p];
+            if(IsGlslWhitespace(ch)) {
+                if(ch == '\n') lineStart = true;
+                ++p;
+                continue;
+            }
+            if(ch == '/' && p + 1 < src.size()) {
+                if(src[p + 1] == '/') {
+                    p += 2;
+                    while(p < src.size() && src[p] != '\n') ++p;
+                    if(p < src.size()) {
+                        ++p;
+                        lineStart = true;
+                    }
+                    continue;
+                }
+                if(src[p + 1] == '*') {
+                    p += 2;
+                    while(p + 1 < src.size() &&
+                          !(src[p] == '*' && src[p + 1] == '/')) {
+                        if(src[p] == '\n') lineStart = true;
+                        ++p;
+                    }
+                    p = (p + 1 < src.size()) ? p + 2 : src.size();
+                    continue;
+                }
+            }
+            break;
+        }
+    };
+    auto nextSimpleToken = [&](size_t &p, bool &lineStart,
+                               std::string &tok) -> bool {
+        skipTrivia(p, lineStart);
+        if(p >= src.size() || (lineStart && src[p] == '#')) return false;
+        lineStart = false;
+        if(IsGlslIdentStart(src[p])) {
+            const size_t start = p++;
+            while(p < src.size() && IsGlslIdentChar(src[p])) ++p;
+            tok = src.substr(start, p - start);
+            return true;
+        }
+        tok.assign(1, src[p++]);
+        return true;
+    };
+
+    size_t p = 0;
+    size_t insertPos = 0;
+    bool lineStart = true;
+    while(p < src.size()) {
+        skipTrivia(p, lineStart);
+        insertPos = p;
+        if(p >= src.size()) break;
+        if(lineStart && src[p] == '#') {
+            size_t argStart = 0;
+            const std::string directive =
+                ReadGlslPreprocessorDirective(src, p, argStart);
+            if(directive == "version" || directive == "extension") {
+                SkipGlslPreprocessorLine(src, p);
+                lineStart = true;
+                insertPos = p;
+                continue;
+            }
+            break;
+        }
+        size_t tp = p;
+        bool tLineStart = lineStart;
+        std::string t0, t1, t2, t3;
+        if(nextSimpleToken(tp, tLineStart, t0) && t0 == "precision" &&
+           nextSimpleToken(tp, tLineStart, t1) &&
+           (t1 == "lowp" || t1 == "mediump" || t1 == "highp") &&
+           nextSimpleToken(tp, tLineStart, t2) && t2 == "float" &&
+           nextSimpleToken(tp, tLineStart, t3) && t3 == ";") {
+            p = tp;
+            lineStart = tLineStart;
+            insertPos = p;
+            continue;
+        }
+        break;
+    }
+    return insertPos;
+}
+
+bool PatchFragmentShaderShadowSamplers(std::string &src) {
+    if(src.find(kShadowSamplersExtension) == std::string::npos &&
+       src.find("sampler2DShadow") == std::string::npos &&
+       src.find("shadow2DEXT") == std::string::npos &&
+       src.find("shadow2DProjEXT") == std::string::npos) {
+        return false;
+    }
+
+    // Pass 1: skip empty/comment-only shaders and GLSL ES 3.00+.
+    size_t pos = 0;
+    bool atLineStart = true;
+    bool hasBody = false;
+    while(pos < src.size()) {
+        const char ch = src[pos];
+        if(IsGlslWhitespace(ch)) {
+            if(ch == '\n') atLineStart = true;
+            ++pos;
+            continue;
+        }
+        if(ch == '/' && pos + 1 < src.size()) {
+            if(src[pos + 1] == '/') {
+                pos += 2;
+                while(pos < src.size() && src[pos] != '\n') ++pos;
+                if(pos < src.size()) {
+                    ++pos;
+                    atLineStart = true;
+                }
+                continue;
+            }
+            if(src[pos + 1] == '*') {
+                pos += 2;
+                while(pos + 1 < src.size() &&
+                      !(src[pos] == '*' && src[pos + 1] == '/')) {
+                    if(src[pos] == '\n') atLineStart = true;
+                    ++pos;
+                }
+                pos = (pos + 1 < src.size()) ? pos + 2 : src.size();
+                continue;
+            }
+        }
+        if(atLineStart && ch == '#') {
+            size_t argStart = 0;
+            const std::string directive =
+                ReadGlslPreprocessorDirective(src, pos, argStart);
+            if(directive == "version") {
+                size_t vpos = argStart;
+                while(vpos < src.size() &&
+                      (src[vpos] == ' ' || src[vpos] == '\t')) {
+                    ++vpos;
+                }
+                uint32_t version = 0;
+                bool hasDigits = false;
+                while(vpos < src.size() &&
+                      src[vpos] >= '0' && src[vpos] <= '9') {
+                    hasDigits = true;
+                    if(version < 100000u) {
+                        version = version * 10u +
+                            static_cast<uint32_t>(src[vpos] - '0');
+                    }
+                    ++vpos;
+                }
+                if(hasDigits && version >= 300u) return false;
+                SkipGlslPreprocessorLine(src, pos);
+                atLineStart = true;
+                continue;
+            }
+            if(directive == "extension") {
+                SkipGlslPreprocessorLine(src, pos);
+                atLineStart = true;
+                continue;
+            }
+            hasBody = true;
+            break;
+        }
+        hasBody = true;
+        break;
+    }
+    if(!hasBody) return false;
+
+    // Pass 2: rewrite GL_EXT_shadow_samplers directives and tokens outside
+    // comments.
+    std::string out;
+    out.reserve(src.size() + 192);
+    pos = 0;
+    atLineStart = true;
+    bool modified = false;
+    bool usedShadow2D = false;
+    bool usedShadow2DProj = false;
+    while(pos < src.size()) {
+        const char ch = src[pos];
+        if(IsGlslWhitespace(ch)) {
+            out.push_back(ch);
+            if(ch == '\n') atLineStart = true;
+            ++pos;
+            continue;
+        }
+        if(ch == '/' && pos + 1 < src.size()) {
+            if(src[pos + 1] == '/') {
+                const size_t start = pos;
+                pos += 2;
+                while(pos < src.size() && src[pos] != '\n') ++pos;
+                if(pos < src.size()) {
+                    ++pos;
+                    atLineStart = true;
+                }
+                out.append(src, start, pos - start);
+                continue;
+            }
+            if(src[pos + 1] == '*') {
+                const size_t start = pos;
+                pos += 2;
+                while(pos + 1 < src.size() &&
+                      !(src[pos] == '*' && src[pos + 1] == '/')) {
+                    if(src[pos] == '\n') atLineStart = true;
+                    ++pos;
+                }
+                pos = (pos + 1 < src.size()) ? pos + 2 : src.size();
+                out.append(src, start, pos - start);
+                continue;
+            }
+        }
+        if(atLineStart && ch == '#') {
+            size_t argStart = 0;
+            const std::string directive =
+                ReadGlslPreprocessorDirective(src, pos, argStart);
+            if(directive == "define") {
+                out.push_back(ch);
+                atLineStart = false;
+                ++pos;
+                continue;
+            }
+            size_t lineEnd = pos;
+            SkipGlslPreprocessorLine(src, lineEnd);
+            if(directive == "extension" &&
+               GlslRangeContainsIdent(src, argStart, lineEnd,
+                                      kShadowSamplersExtension)) {
+                out.append("// ");
+                modified = true;
+            }
+            out.append(src, pos, lineEnd - pos);
+            if(lineEnd > pos && src[lineEnd - 1] == '\n') {
+                atLineStart = true;
+            }
+            pos = lineEnd;
+            continue;
+        }
+        if(IsGlslIdentStart(ch)) {
+            const size_t start = pos++;
+            while(pos < src.size() && IsGlslIdentChar(src[pos])) ++pos;
+            const size_t len = pos - start;
+            const bool prevOk =
+                (start == 0) || !IsGlslIdentChar(src[start - 1]);
+            const bool nextOk =
+                (pos == src.size()) || !IsGlslIdentChar(src[pos]);
+            if(prevOk && nextOk) {
+                if(len == 15 &&
+                   src.compare(start, len, "sampler2DShadow") == 0) {
+                    out.append("sampler2D");
+                    modified = true;
+                } else if(len == 11 &&
+                          src.compare(start, len, "shadow2DEXT") == 0) {
+                    out.append("lc32_shadow2DEXT");
+                    usedShadow2D = true;
+                    modified = true;
+                } else if(len == 15 &&
+                          src.compare(start, len, "shadow2DProjEXT") == 0) {
+                    out.append("lc32_shadow2DProjEXT");
+                    usedShadow2DProj = true;
+                    modified = true;
+                } else {
+                    out.append(src, start, len);
+                }
+            } else {
+                out.append(src, start, len);
+            }
+            atLineStart = false;
+            continue;
+        }
+        out.push_back(ch);
+        atLineStart = false;
+        ++pos;
+    }
+
+    if(!modified) return false;
+
+    if(usedShadow2D || usedShadow2DProj) {
+        const size_t insertPos = FindGlslShadowHelperInsertPos(out);
+        std::string helpers;
+        if(insertPos > 0 && out[insertPos - 1] != '\n') {
+            helpers.push_back('\n');
+        }
+        if(usedShadow2D) {
+            helpers.append(
+                "float lc32_shadow2DEXT(sampler2D s, vec3 p) "
+                "{ return texture2D(s, p.xy).r >= p.z ? 1.0 : 0.0; }\n");
+        }
+        if(usedShadow2DProj) {
+            helpers.append(
+                "float lc32_shadow2DProjEXT(sampler2D s, vec4 p) "
+                "{ return texture2D(s, p.xy / p.w).r >= (p.z / p.w) ? 1.0 : 0.0; }\n");
+        }
+        out.insert(insertPos, helpers);
+    }
+
+    src.swap(out);
     return true;
 }
 
@@ -5351,7 +5691,11 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                     for(const std::string &part : storage) {
                         combined.append(part);
                     }
-                    if(PatchFragmentShaderPrecision(combined)) {
+                    bool modified = PatchFragmentShaderPrecision(combined);
+                    if(!ContextSupportsShadowSamplers()) {
+                        modified = PatchFragmentShaderShadowSamplers(combined) || modified;
+                    }
+                    if(modified) {
                         const GLchar *patchedPtr = combined.c_str();
                         const GLint patchedLen =
                             static_cast<GLint>(combined.size());

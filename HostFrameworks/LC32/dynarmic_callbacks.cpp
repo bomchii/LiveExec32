@@ -199,6 +199,33 @@ static uint64_t GuestAbortReasonCode(
         reasonNamespace, reasonCode};
 }
 
+static bool IsBenignGuestThreadSignal(u32 sig) {
+    switch (sig) {
+        case SIGUSR1:
+        case SIGUSR2:
+        case SIGPIPE:
+        case SIGCONT:
+        case SIGWINCH:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void LogBenignGuestSignalOnce(const char *syscallName, u32 sig) {
+    if (sig >= 64) {
+        return;
+    }
+    static std::atomic<uint64_t> loggedMask{0};
+    const uint64_t bit = uint64_t{1} << sig;
+    if ((loggedMask.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+        fprintf(stderr,
+            "[LC32] Ignoring benign guest %s signal %u (non-fatal)\n",
+            syscallName, sig);
+        fflush(stderr);
+    }
+}
+
 class DynarmicCallbacks32 final : public Dynarmic::A32::UserCallbacks {
 private:
     bool dumpingBacktrace = false;
@@ -1941,23 +1968,30 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 cpu->Regs()[0] =
                     return_with_carry_direct(0, false);
                 break;
-            case SYS___pthread_kill:
-                printf("pthread_kill called with signal %u\n", cpu->Regs()[1]);
-                if (cpu->Regs()[1] == 0) {
+            case SYS___pthread_kill: {
+                const u32 sig = cpu->Regs()[1];
+                if (sig == 0) {
                     // Signal zero only probes whether the target thread exists.
                     cpu->Regs()[0] = 0;
-                } else if (cpu->Regs()[1] >= NSIG) {
+                } else if (sig >= NSIG) {
+                    printf("pthread_kill called with signal %u\n", sig);
                     cpu->Regs()[0] =
                         return_with_carry_direct(EINVAL, true);
+                } else if (IsBenignGuestThreadSignal(sig)) {
+                    LogBenignGuestSignalOnce("pthread_kill", sig);
+                    cpu->Regs()[0] =
+                        return_with_carry_direct(0, false);
                 } else {
+                    printf("pthread_kill called with signal %u\n", sig);
                     cpu->Regs()[0] = 0;
                     SetPendingGuestCrashMessage(
                         "Guest pthread_kill requested signal %u",
-                        cpu->Regs()[1]);
-                    DumpCrashReport(static_cast<int>(cpu->Regs()[1]));
+                        sig);
+                    DumpCrashReport(static_cast<int>(sig));
                     return;
                 }
                 break;
+            }
             case SYS___pthread_sigmask:
                 cpu->Regs()[0] = guest_pthread_sigmask(cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2]);
                 break;
@@ -2131,6 +2165,20 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                     cpu->Regs()[2] |
                         (static_cast<u64>(cpu->Regs()[3]) << 32));
                 break;
+            case SYS_kill: {
+                const int32_t pid = static_cast<int32_t>(cpu->Regs()[0]);
+                const u32 sig = cpu->Regs()[1];
+                if ((pid == 0 || pid == getpid()) &&
+                        IsBenignGuestThreadSignal(sig)) {
+                    LogBenignGuestSignalOnce("kill", sig);
+                    cpu->Regs()[0] =
+                        return_with_carry_direct(0, false);
+                    break;
+                }
+                cpu->Regs()[0] =
+                    return_with_carry_direct(EPERM, true);
+                break;
+            }
             /* These operations cannot be honored by an iOS app sandbox and
              * must never be forwarded into the process hosting LiveExec32.
              * Return the kernel-visible sandbox failure instead of turning a
@@ -2140,7 +2188,6 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
             case SYS_execve:
             case SYS_posix_spawn:
             case SYS_ptrace:
-            case SYS_kill:
             case SYS_setlogin:
             case SYS_setuid:
             case SYS_revoke:
