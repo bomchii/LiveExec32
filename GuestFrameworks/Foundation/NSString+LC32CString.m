@@ -50,6 +50,61 @@
     return [self cStringUsingEncoding:[NSString defaultCStringEncoding]];
 }
 
+- (NSUInteger)cStringLength {
+    const char *bytes = [self cString];
+    return bytes ? strlen(bytes) : 0;
+}
+
+- (void)getCString:(char *)bytes {
+    if(!bytes) return;
+    const char *source = [self cString];
+    if(!source) {
+        bytes[0] = '\0';
+        return;
+    }
+    strcpy(bytes, source);
+}
+
+- (void)getCString:(char *)bytes maxLength:(NSUInteger)maxLength {
+    if(!bytes) return;
+    const char *source = [self cString];
+    if(!source) {
+        bytes[0] = '\0';
+        return;
+    }
+    const size_t len = strlen(source);
+    const size_t copyLen = len < maxLength ? len : maxLength;
+    if(copyLen) memcpy(bytes, source, copyLen);
+    bytes[copyLen] = '\0';
+}
+
+- (void)getCString:(char *)bytes
+         maxLength:(NSUInteger)maxLength
+             range:(NSRange)aRange
+    remainingRange:(NSRangePointer)leftoverRange {
+    if(!bytes) return;
+    NSString *sub = [self substringWithRange:aRange];
+    const char *source = [sub cString];
+    if(!source) {
+        bytes[0] = '\0';
+        if(leftoverRange) *leftoverRange = NSMakeRange(aRange.location, aRange.length);
+        return;
+    }
+    const size_t len = strlen(source);
+    const size_t copyLen = len < maxLength ? len : maxLength;
+    if(copyLen) memcpy(bytes, source, copyLen);
+    bytes[copyLen] = '\0';
+    if(leftoverRange) {
+        if(len <= maxLength) {
+            *leftoverRange = NSMakeRange(NSMaxRange(aRange), 0);
+        } else {
+            const NSUInteger consumed = copyLen < aRange.length ? copyLen : aRange.length;
+            *leftoverRange = NSMakeRange(aRange.location + consumed,
+                                         aRange.length - consumed);
+        }
+    }
+}
+
 - (const char *)fileSystemRepresentation {
     /* Darwin paths are UTF-8.  Keep the bytes in guest-owned associated
      * storage so POSIX calls can safely consume the returned pointer. */
