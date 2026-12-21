@@ -459,7 +459,8 @@ static LC32SilentAudioUnit *LC32SilentAudioMixerForConnection(
         connection->sourceAudioUnit);
     return source &&
             (source->kind == LC32SilentAudioUnitKindSpatialMixer ||
-             source->kind == LC32SilentAudioUnitKindMultiChannelMixer)
+             source->kind == LC32SilentAudioUnitKindMultiChannelMixer ||
+             source->kind == LC32SilentAudioUnitKindAUConverter)
         ? source : NULL;
 }
 
@@ -673,6 +674,34 @@ static OSStatus LC32SilentAudioRenderMixer(
     return result;
 }
 
+static OSStatus LC32SilentAudioRenderConverter(
+        LC32SilentAudioPump *pump,
+        AudioUnitRenderActionFlags *actionFlags,
+        const AudioTimeStamp *timeStamp) {
+    LC32SilentAudioUnit *converter = pump ? pump->sourceMixer : NULL;
+    if(!converter || !actionFlags || !timeStamp)
+        return kAudio_ParamError;
+
+    pthread_mutex_lock(&converter->mutex);
+    if(converter->magic != LC32SilentAudioUnitMagic ||
+       converter->kind != LC32SilentAudioUnitKindAUConverter ||
+       !converter->initialized ||
+       converter->disposed) {
+        pthread_mutex_unlock(&converter->mutex);
+        return kAudioUnitErr_Uninitialized;
+    }
+    const AURenderCallbackStruct callback = converter->renderCallback;
+    pthread_mutex_unlock(&converter->mutex);
+
+    if(!callback.inputProc) {
+        *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
+        return noErr;
+    }
+    return callback.inputProc(
+        callback.inputProcRefCon, actionFlags, timeStamp, 0,
+        pump->numberFrames, pump->bufferList);
+}
+
 static void LC32SilentAudioApplyOutputVolume(
         LC32SilentAudioPump *pump,
         AudioUnitRenderActionFlags *actionFlags) {
@@ -751,7 +780,8 @@ static LC32SilentAudioPump *LC32SilentAudioCreatePump(
         return NULL;
     }
 
-    if(sourceMixer) {
+    if(sourceMixer &&
+       sourceMixer->kind != LC32SilentAudioUnitKindAUConverter) {
         if(pump->numberFrames > SIZE_MAX / sizeof(Float32)) {
             LC32SilentAudioDestroyPump(pump);
             return NULL;
@@ -803,13 +833,20 @@ static void *LC32SilentAudioPumpMain(void *context) {
         actionFlags &= ~(kAudioUnitRenderAction_PreRender |
             kAudioUnitRenderAction_PostRender |
             kAudioUnitRenderAction_PostRenderError);
-        const OSStatus renderStatus = pump->sourceMixer
-            ? LC32SilentAudioRenderMixer(
-                pump, &actionFlags, &timeStamp)
-            : pump->callback.inputProc(
+        OSStatus renderStatus;
+        if(pump->sourceMixer) {
+            renderStatus =
+                pump->sourceMixer->kind == LC32SilentAudioUnitKindAUConverter
+                    ? LC32SilentAudioRenderConverter(
+                        pump, &actionFlags, &timeStamp)
+                    : LC32SilentAudioRenderMixer(
+                        pump, &actionFlags, &timeStamp);
+        } else {
+            renderStatus = pump->callback.inputProc(
                 pump->callback.inputProcRefCon,
                 &actionFlags, &timeStamp, 0, pump->numberFrames,
                 pump->bufferList);
+        }
         if(renderStatus == noErr) {
             LC32SilentAudioApplyOutputVolume(pump, &actionFlags);
         }

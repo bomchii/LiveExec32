@@ -179,6 +179,8 @@ struct RemoteIOOutputEntry {
     u32 guestBytesPerFrame = 0;
     u32 nativeBytesPerFrame = 0;
     u32 nativeBufferBytes = 0;
+    u32 channelCount = 0;
+    u32 sampleBytes = 0;
     u32 submitTimeoutMilliseconds = 100;
     bool nonInterleaved = false;
     RemoteIOOutputBufferEntry buffers[kRemoteIOOutputBufferCount];
@@ -1573,6 +1575,11 @@ OSStatus ConfigureRemoteIOOutputEntry(
     const bool nonInterleaved =
         (guestFormat.mFormatFlags &
             kAudioFormatFlagIsNonInterleaved) != 0;
+    if(nonInterleaved && guestFormat.mChannelsPerFrame > 1 &&
+       (guestFormat.mBytesPerFrame == 0 ||
+        guestFormat.mBytesPerFrame > 8)) {
+        return kAudioUnitErr_FormatNotSupported;
+    }
     const uint64_t nativeBytesPerFrame =
         static_cast<uint64_t>(guestFormat.mBytesPerFrame) *
         (nonInterleaved ? guestFormat.mChannelsPerFrame : 1u);
@@ -1586,6 +1593,7 @@ OSStatus ConfigureRemoteIOOutputEntry(
 
     AudioStreamBasicDescription nativeFormat = guestFormat;
     nativeFormat.mFormatFlags &= ~kAudioFormatFlagIsNonInterleaved;
+    nativeFormat.mFramesPerPacket = 1;
     nativeFormat.mBytesPerFrame = static_cast<u32>(nativeBytesPerFrame);
     nativeFormat.mBytesPerPacket = nativeFormat.mBytesPerFrame;
 
@@ -1595,6 +1603,8 @@ OSStatus ConfigureRemoteIOOutputEntry(
     entry.guestBytesPerFrame = guestFormat.mBytesPerFrame;
     entry.nativeBytesPerFrame = nativeFormat.mBytesPerFrame;
     entry.nativeBufferBytes = static_cast<u32>(nativeBufferBytes);
+    entry.channelCount = guestFormat.mChannelsPerFrame;
+    entry.sampleBytes = guestFormat.mBytesPerFrame;
     entry.nonInterleaved = nonInterleaved;
     const double timeoutMilliseconds =
         3000.0 * framesPerQuantum / guestFormat.mSampleRate;
@@ -1840,11 +1850,31 @@ OSStatus DispatchRemoteIOOutputSubmit(
             guest.byteSize >= entry->nativeBufferBytes && guest.data &&
             ReadGuestBytes(guest.data, entry->nativeBufferBytes,
                 nativeBytes);
+    } else if(guestBufferCount == 1) {
+        const GuestAudioBuffer &guest = guestBuffers[0];
+        copied = guest.channels == 1 &&
+            guest.byteSize >= entry->nativeBufferBytes && guest.data &&
+            ReadGuestBytes(guest.data, entry->nativeBufferBytes,
+                nativeBytes);
     } else {
-        const size_t channelBytes =
-            static_cast<size_t>(entry->guestBytesPerFrame) *
-            entry->framesPerQuantum;
-        const size_t totalGuestBytes = channelBytes * guestBufferCount;
+        const u32 channelCount = entry->channelCount;
+        const u32 sampleBytes = entry->sampleBytes;
+        const u32 frames = entry->framesPerQuantum;
+        const uint64_t channelBytes64 =
+            static_cast<uint64_t>(sampleBytes) * frames;
+        const uint64_t totalGuestBytes64 = channelBytes64 * channelCount;
+        if(channelCount != guestBufferCount ||
+           channelCount == 0 || channelCount > kRemoteIOOutputMaximumChannels ||
+           sampleBytes == 0 || sampleBytes > 8 ||
+           channelBytes64 == 0 ||
+           totalGuestBytes64 != entry->nativeBufferBytes ||
+           totalGuestBytes64 > kRemoteIOOutputMaximumBufferBytes ||
+           totalGuestBytes64 > selected->buffer->mAudioDataBytesCapacity) {
+            releaseSelected();
+            return kAudio_ParamError;
+        }
+        const size_t channelBytes = static_cast<size_t>(channelBytes64);
+        const size_t totalGuestBytes = static_cast<size_t>(totalGuestBytes64);
         std::vector<uint8_t> planarBytes;
         try {
             planarBytes.resize(totalGuestBytes);
@@ -1853,7 +1883,7 @@ OSStatus DispatchRemoteIOOutputSubmit(
             return kAudio_MemFullError;
         }
         for(size_t channel = 0;
-                copied && channel < guestBufferCount; ++channel) {
+                copied && channel < channelCount; ++channel) {
             const GuestAudioBuffer &guest = guestBuffers[channel];
             copied = guest.channels == 1 &&
                 guest.byteSize >= channelBytes && guest.data &&
@@ -1861,17 +1891,45 @@ OSStatus DispatchRemoteIOOutputSubmit(
                     planarBytes.data() + channel * channelBytes);
         }
         if(copied) {
-            for(u32 frame = 0; frame < entry->framesPerQuantum; ++frame) {
-                for(size_t channel = 0;
-                        channel < guestBufferCount; ++channel) {
-                    memcpy(nativeBytes +
-                            (static_cast<size_t>(frame) *
-                                guestBufferCount + channel) *
-                                entry->guestBytesPerFrame,
-                        planarBytes.data() + channel * channelBytes +
-                            static_cast<size_t>(frame) *
-                                entry->guestBytesPerFrame,
-                        entry->guestBytesPerFrame);
+            const uint8_t *srcBase = planarBytes.data();
+            if(sampleBytes == 2) {
+                for(u32 frame = 0; frame < frames; ++frame) {
+                    uint8_t *dstFrame = nativeBytes +
+                        static_cast<size_t>(frame) * channelCount * 2;
+                    const size_t srcOffset =
+                        static_cast<size_t>(frame) * 2;
+                    for(u32 channel = 0;
+                            channel < channelCount; ++channel) {
+                        memcpy(dstFrame + static_cast<size_t>(channel) * 2,
+                            srcBase + channel * channelBytes + srcOffset, 2);
+                    }
+                }
+            } else if(sampleBytes == 4) {
+                for(u32 frame = 0; frame < frames; ++frame) {
+                    uint8_t *dstFrame = nativeBytes +
+                        static_cast<size_t>(frame) * channelCount * 4;
+                    const size_t srcOffset =
+                        static_cast<size_t>(frame) * 4;
+                    for(u32 channel = 0;
+                            channel < channelCount; ++channel) {
+                        memcpy(dstFrame + static_cast<size_t>(channel) * 4,
+                            srcBase + channel * channelBytes + srcOffset, 4);
+                    }
+                }
+            } else {
+                for(u32 frame = 0; frame < frames; ++frame) {
+                    uint8_t *dstFrame = nativeBytes +
+                        static_cast<size_t>(frame) * channelCount *
+                            sampleBytes;
+                    const size_t srcOffset =
+                        static_cast<size_t>(frame) * sampleBytes;
+                    for(u32 channel = 0;
+                            channel < channelCount; ++channel) {
+                        memcpy(dstFrame +
+                                static_cast<size_t>(channel) * sampleBytes,
+                            srcBase + channel * channelBytes + srcOffset,
+                            sampleBytes);
+                    }
                 }
             }
         }

@@ -1,10 +1,15 @@
 @import Foundation;
+#import <objc/runtime.h>
 #import "bridge.h"
 #import "MachPort.h"
 #include "filesystem.h"
 #include "../../GuestFrameworks/Foundation/LC32FoundationBridge.h"
 
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_set>
 
 namespace {
 
@@ -43,7 +48,106 @@ NSString *LC32UserSearchPath(NSSearchPathDirectory directory,
     return [base stringByAppendingPathComponent:suffix];
 }
 
+BOOL LC32ShouldSubstituteMissingArchivedClass(NSString *className) {
+    if(!className || className.length == 0) return NO;
+    const char *env = getenv("LC32_TOLERANT_UNARCHIVER");
+    if(env && env[0]) {
+        return strcmp(env, "0") != 0;
+    }
+    const char *name = className.UTF8String;
+    if(!name || !name[0]) return NO;
+    static const char *const kDeadSDKPrefixes[] = {
+        "OF",
+        "OpenFeint",
+        "Flurry",
+        "Mobclix",
+        "InMobi",
+        "UAirship",
+        "Vungle",
+        "Chartboost",
+        "Tapjoy",
+        "GAD",
+        "AdMob",
+        "PlayHaven",
+    };
+    for(size_t i = 0; i < sizeof(kDeadSDKPrefixes) / sizeof(kDeadSDKPrefixes[0]); ++i) {
+        const char *prefix = kDeadSDKPrefixes[i];
+        if(strncmp(name, prefix, strlen(prefix)) == 0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+void LC32LogMissingArchivedClassOnce(NSString *className) {
+    const char *utf8 = className.UTF8String;
+    if(!utf8 || !utf8[0]) return;
+    static std::mutex *mutex = new std::mutex();
+    static std::unordered_set<std::string> *logged =
+        new std::unordered_set<std::string>();
+    std::lock_guard<std::mutex> lock(*mutex);
+    if(logged->insert(utf8).second) {
+        NSLog(@"LC32: NSKeyedUnarchiver substituting missing class %@ with LC32MissingArchivedObject",
+            className);
+    }
+}
+
 } // namespace
+
+@interface LC32MissingArchivedObject : NSObject <NSCoding>
+@end
+
+@implementation LC32MissingArchivedObject
+
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    (void)coder;
+    return [super init];
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder {
+    (void)coder;
+}
+
+- (id)valueForUndefinedKey:(NSString *)key {
+    (void)key;
+    return nil;
+}
+
+- (void)setValue:(id)value forUndefinedKey:(NSString *)key {
+    (void)value;
+    (void)key;
+}
+
+@end
+
+@implementation NSKeyedUnarchiver (LC32TolerantMissingClasses)
+
++ (void)load {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Method original = class_getInstanceMethod(
+            self, @selector(classForClassName:));
+        Method replacement = class_getInstanceMethod(
+            self, @selector(lc32_classForClassName:));
+        if(original && replacement) {
+            method_exchangeImplementations(original, replacement);
+        }
+    });
+}
+
+- (Class)lc32_classForClassName:(NSString *)codedName {
+    Class mapped = [self lc32_classForClassName:codedName];
+    if(mapped || !codedName || codedName.length == 0) return mapped;
+    if([[self class] classForClassName:codedName]) return nil;
+    if([NSKeyedUnarchiver classForClassName:codedName]) return nil;
+    const char *utf8 = codedName.UTF8String;
+    if(!utf8 || !utf8[0] || objc_lookUpClass(utf8)) return nil;
+    if(!LC32ShouldSubstituteMissingArchivedClass(codedName)) return nil;
+    LC32LogMissingArchivedClassOnce(codedName);
+    return [LC32MissingArchivedObject class];
+}
+
+@end
 
 __BEGIN_DECLS
 
