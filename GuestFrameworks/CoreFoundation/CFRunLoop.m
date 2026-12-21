@@ -1,6 +1,8 @@
 #import <CoreFoundation/CoreFoundation+LC32.h>
 
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 _Static_assert(sizeof(CFTimeInterval) == sizeof(uint64_t),
     "CFTimeInterval must retain its 64-bit ARM ABI");
@@ -173,6 +175,11 @@ Boolean CFRunLoopSourceIsValid(CFRunLoopSourceRef source) {
 
 void CFRunLoopStop(CFRunLoopRef runLoop) {
     if(!runLoop) return;
+    const char *ignore = getenv("LC32_IGNORE_MAIN_RUNLOOP_STOP");
+    if(ignore && ignore[0] != '\0' && strcmp(ignore, "0") != 0 &&
+       runLoop == CFRunLoopGetMain()) {
+        return;
+    }
     LC32_CF_CALL(LC32CoreFoundationOpRunLoopStop,
         LC32_CF_HOST(runLoop));
 }
