@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <strings.h>
 
 const NSErrorDomain NSCocoaErrorDomain = @"NSCocoaErrorDomain";
 const NSErrorDomain NSPOSIXErrorDomain = @"NSPOSIXErrorDomain";
@@ -145,6 +146,78 @@ static BOOL LC32GuestUsesPopCapBundleCompatibility(void) {
     return (NSBundle *)CFBundleGetMainBundle();
 }
 
+static NSString *LC32FindLocalizationMatch(
+        NSString *candidate,
+        NSArray<NSString *> *available) {
+    if([candidate length] == 0 || [available count] == 0) return nil;
+
+    for(NSString *entry in available) {
+        if([entry isEqualToString:candidate]) return entry;
+    }
+    for(NSString *entry in available) {
+        if([entry caseInsensitiveCompare:candidate] == NSOrderedSame) {
+            return entry;
+        }
+    }
+    return nil;
+}
+
+static NSString *LC32LegacyLocalizationAlias(NSString *languageCode) {
+    static const struct {
+        const char *code;
+        const char *alias;
+    } aliases[] = {
+        {"en", "English"},
+        {"es", "Spanish"},
+        {"fr", "French"},
+        {"de", "German"},
+        {"ja", "Japanese"},
+        {"it", "Italian"},
+        {"pt", "Portuguese"},
+        {"ru", "Russian"},
+        {"zh", "Chinese"},
+        {"ko", "Korean"},
+        {"nl", "Dutch"},
+    };
+    const char *utf8 = languageCode.UTF8String;
+    if(!utf8) return nil;
+    for(size_t index = 0; index < sizeof(aliases) / sizeof(aliases[0]); ++index) {
+        if(strcasecmp(utf8, aliases[index].code) == 0) {
+            return [NSString stringWithUTF8String:aliases[index].alias];
+        }
+    }
+    return nil;
+}
+
+static NSString *LC32MatchLegacyLocalization(
+        NSArray<NSString *> *candidates,
+        NSArray<NSString *> *available) {
+    if([candidates count] == 0 || [available count] == 0) return nil;
+
+    for(NSString *raw in candidates) {
+        if([raw length] == 0) continue;
+
+        NSString *normalized =
+            [raw stringByReplacingOccurrencesOfString:@"_" withString:@"-"];
+        NSString *probe = normalized;
+        for(;;) {
+            NSString *match = LC32FindLocalizationMatch(probe, available);
+            if(match) return match;
+
+            NSRange dash = [probe rangeOfString:@"-" options:NSBackwardsSearch];
+            if(dash.location == NSNotFound || dash.location == 0) break;
+            probe = [probe substringToIndex:dash.location];
+        }
+
+        NSString *alias = LC32LegacyLocalizationAlias(probe);
+        if(alias) {
+            NSString *match = LC32FindLocalizationMatch(alias, available);
+            if(match) return match;
+        }
+    }
+    return nil;
+}
+
 + (NSArray<NSString *> *)preferredLocalizationsFromArray:
         (NSArray<NSString *> *)localizationsArray {
     static uint64_t hostSelector __attribute__((aligned(8)));
@@ -156,10 +229,6 @@ static BOOL LC32GuestUsesPopCapBundleCompatibility(void) {
     NSArray<NSString *> *preferred =
         LC32ReturnBorrowedGuestObject(hostResult);
 
-    if(!LC32GuestUsesPopCapBundleCompatibility()) {
-        return preferred;
-    }
-
     NSBundle *guestBundle = [NSBundle mainBundle];
     NSArray<NSString *> *bundleLocalizations =
         [guestBundle localizations];
@@ -169,11 +238,19 @@ static BOOL LC32GuestUsesPopCapBundleCompatibility(void) {
         return preferred;
     }
 
-    /* Some early PopCap titles pass AppleLanguages here instead of the
-     * bundle's supported localizations.  Newer Foundation can consequently
-     * select an unsupported device language, while those titles only split
-     * locale names on underscores and never reach their shipped fallback.
-     * Keep the workaround inside Foundation's existing PopCap/iOS 6 gate. */
+    NSString *matched = LC32MatchLegacyLocalization(
+        preferred, bundleLocalizations);
+    if(!matched && [bundleLocalizations count] == 0) {
+        matched = LC32MatchLegacyLocalization(preferred, localizationsArray);
+    }
+    if(matched) {
+        return [NSArray arrayWithObject:matched];
+    }
+
+    /* Some legacy titles pass AppleLanguages here instead of the bundle's
+     * supported localizations. Newer Foundation can consequently select an
+     * unsupported device language, leaving titles stuck outside their
+     * shipped fallback. */
     NSArray<NSString *> *bundlePreferred =
         [guestBundle preferredLocalizations];
     return [bundlePreferred count] != 0 ? bundlePreferred : preferred;

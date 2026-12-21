@@ -4,6 +4,7 @@
 #import <dispatch/dispatch.h>
 #import <objc/runtime.h>
 
+#include <math.h>
 #include <stdint.h>
 
 /*
@@ -40,6 +41,15 @@ static NSUInteger LC32MovieCurrentLoadState(MPMoviePlayerController *player) {
     IMP imp = [player methodForSelector:sel];
     if(!imp) return 0;
     return ((NSUInteger (*)(id, SEL))imp)(player, sel);
+}
+
+static NSTimeInterval LC32MovieCurrentPlaybackTime(
+        MPMoviePlayerController *player) {
+    SEL sel = @selector(currentPlaybackTime);
+    if(![player respondsToSelector:sel]) return 0.0;
+    IMP imp = [player methodForSelector:sel];
+    if(!imp) return 0.0;
+    return ((NSTimeInterval (*)(id, SEL))imp)(player, sel);
 }
 
 @interface LC32MoviePlaybackState : NSObject {
@@ -259,6 +269,28 @@ static void LC32InstallSwizzle(Class cls, SEL origSel, SEL swizSel,
     }
 }
 
+static void LC32PostMovieWatchdogFinishBurst(
+        MPMoviePlayerController *player,
+        LC32MoviePlaybackState *state,
+        uint64_t generation) {
+    if(![state markTriggeredForGeneration:generation]) return;
+
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    [center postNotificationName:LC32MovieLoadStateDidChangeNotification
+                          object:player];
+    if([state currentGeneration] != generation) return;
+    [center postNotificationName:LC32MovieReadyForDisplayDidChangeNotification
+                          object:player];
+    if([state currentGeneration] != generation) return;
+    [center postNotificationName:LC32MovieContentPreloadDidFinishNotification
+                          object:player];
+    if([state currentGeneration] != generation) return;
+    [center postNotificationName:MPMoviePlayerPlaybackDidFinishNotification
+                          object:player
+                        userInfo:@{MPMoviePlayerPlaybackDidFinishReasonUserInfoKey:
+                            @(MPMovieFinishReasonPlaybackEnded)}];
+}
+
 - (void)lc32_play {
     LC32MoviePlaybackState *state = LC32GetMoviePlaybackState(self, YES);
     const uint64_t generation = [state beginPlaySessionForPlayer:self];
@@ -266,6 +298,10 @@ static void LC32InstallSwizzle(Class cls, SEL origSel, SEL swizSel,
     if(LC32OrigPlay) {
         LC32OrigPlay(self, @selector(play));
     }
+
+    const NSTimeInterval rawInitialTime = LC32MovieCurrentPlaybackTime(self);
+    const NSTimeInterval initialTime =
+        isfinite(rawInitialTime) ? rawInitialTime : 0.0;
 
     if(![state shouldFireForGeneration:generation]) return;
 
@@ -278,26 +314,35 @@ static void LC32InstallSwizzle(Class cls, SEL origSel, SEL swizSel,
             if((loadState & (LC32MovieLoadStatePlayable |
                              LC32MovieLoadStatePlaythroughOK)) != 0 ||
                self.playbackState == MPMoviePlaybackStatePlaying) {
-                [state markReadyOrPlayable];
+                const NSTimeInterval currentTime =
+                    LC32MovieCurrentPlaybackTime(self);
+                if(isfinite(currentTime) &&
+                   currentTime > initialTime + 0.05) {
+                    [state markReadyOrPlayable];
+                    return;
+                }
+
+                /* Playable or Playing while currentPlaybackTime has not moved
+                 * past frame 0: re-check once after +1.5s (4.0s total) and
+                 * finish the movie if it is still stalled. */
+                dispatch_after(
+                    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                        if(![state shouldFireForGeneration:generation]) return;
+                        const NSTimeInterval laterTime =
+                            LC32MovieCurrentPlaybackTime(self);
+                        if(isfinite(laterTime) &&
+                           laterTime > initialTime + 0.05) {
+                            [state markReadyOrPlayable];
+                            return;
+                        }
+                        LC32PostMovieWatchdogFinishBurst(
+                            self, state, generation);
+                    });
                 return;
             }
 
-            if(![state markTriggeredForGeneration:generation]) return;
-
-            NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
-            [center postNotificationName:LC32MovieLoadStateDidChangeNotification
-                                  object:self];
-            if([state currentGeneration] != generation) return;
-            [center postNotificationName:LC32MovieReadyForDisplayDidChangeNotification
-                                  object:self];
-            if([state currentGeneration] != generation) return;
-            [center postNotificationName:LC32MovieContentPreloadDidFinishNotification
-                                  object:self];
-            if([state currentGeneration] != generation) return;
-            [center postNotificationName:MPMoviePlayerPlaybackDidFinishNotification
-                                  object:self
-                                userInfo:@{MPMoviePlayerPlaybackDidFinishReasonUserInfoKey:
-                                    @(MPMovieFinishReasonPlaybackEnded)}];
+            LC32PostMovieWatchdogFinishBurst(self, state, generation);
         });
 }
 

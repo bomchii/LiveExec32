@@ -1,4 +1,11 @@
 #import <GameKit/GameKit.h>
+#import <dispatch/dispatch.h>
+#import <objc/runtime.h>
+#if !__has_feature(objc_arc)
+#include <Block.h>
+#endif
+
+static const void *kLC32AuthenticateHandlerKey = &kLC32AuthenticateHandlerKey;
 
 /*
  * Native GameKit is available to the host, but forwarding a guest block to
@@ -10,7 +17,26 @@
 @implementation GKLocalPlayer (LC32BlockCompatibility)
 
 - (void)setAuthenticateHandler:(void (^)(UIViewController *, NSError *))handler {
-    (void)handler;
+#if __has_feature(objc_arc)
+    void (^copied)(UIViewController *, NSError *) =
+        handler ? [handler copy] : nil;
+#else
+    void (^copied)(UIViewController *, NSError *) =
+        handler ? Block_copy(handler) : nil;
+#endif
+    objc_setAssociatedObject(self, kLC32AuthenticateHandlerKey,
+        copied, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    if(copied) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSError *error = [NSError errorWithDomain:@"GKErrorDomain"
+                                                 code:2
+                                             userInfo:nil];
+            copied(nil, error);
+        });
+#if !__has_feature(objc_arc)
+        Block_release(copied);
+#endif
+    }
 }
 
 - (BOOL)isAuthenticated {

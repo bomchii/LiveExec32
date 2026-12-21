@@ -475,7 +475,7 @@ static unsigned LC32KnownStructFloatCount(LC32KnownStruct type) {
     }
     if(self.objectOutPointerSignature) {
         return [NSString stringWithFormat:
-            @"if(guest_arg%1$d) *guest_arg%1$d = host_arg%1$d ? LC32HostToGuestObject(host_arg%1$d) : nil;",
+            @"if(guest_arg%1$d && host_arg%1$d) *guest_arg%1$d = LC32HostToGuestObject(host_arg%1$d);",
             self.index];
     }
     if(LC32EncodingIsOpaqueCFObjectPointer(self.signature)) {
