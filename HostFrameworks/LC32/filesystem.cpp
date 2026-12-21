@@ -1,6 +1,10 @@
 #include <array>
 #include <cstring>
+#include <dirent.h>
 #include <errno.h>
+#include <stdlib.h>
+#include <strings.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "dynarmic.h"
 #include "darwin_file_syscalls.h"
@@ -110,6 +114,128 @@ bool NormalizeGuestAbsolutePath(const char *input, char output[PATH_MAX]) {
     return true;
 }
 
+bool IsSafeCaseInsensitiveRoot(const std::string &root) {
+    if(root.empty() || root == "/" || root == "/dev" || root == "/System" ||
+            root == "/var" || root == "/private/var") {
+        return false;
+    }
+    if(root.rfind("/dev/", 0) == 0 || root.rfind("/System/", 0) == 0) {
+        return false;
+    }
+    return true;
+}
+
+std::string ResolveCaseInsensitiveHostPath(
+        const std::string &hostPath, const std::string &allowedRoot) {
+    if(hostPath.empty() || !IsSafeCaseInsensitiveRoot(allowedRoot)) {
+        return hostPath;
+    }
+
+    std::string root = allowedRoot;
+    while(root.size() > 1 && root.back() == '/') {
+        root.pop_back();
+    }
+    if(hostPath.size() <= root.size() ||
+            hostPath.compare(0, root.size(), root) != 0 ||
+            hostPath[root.size()] != '/') {
+        return hostPath;
+    }
+
+    const int savedErrno = errno;
+    struct stat st = {};
+    if(lstat(hostPath.c_str(), &st) == 0 || errno != ENOENT) {
+        errno = savedErrno;
+        return hostPath;
+    }
+
+    if(lstat(root.c_str(), &st) != 0) {
+        errno = savedErrno;
+        return hostPath;
+    }
+
+    const bool trailingSlash = hostPath.back() == '/';
+    std::string remainder = hostPath.substr(root.size() + 1);
+    std::vector<std::string> components;
+    size_t cursor = 0;
+    while(cursor < remainder.size()) {
+        while(cursor < remainder.size() && remainder[cursor] == '/') {
+            ++cursor;
+        }
+        const size_t start = cursor;
+        while(cursor < remainder.size() && remainder[cursor] != '/') {
+            ++cursor;
+        }
+        if(cursor > start) {
+            components.emplace_back(remainder, start, cursor - start);
+        }
+    }
+    if(components.empty()) {
+        errno = savedErrno;
+        return hostPath;
+    }
+
+    std::string current = root;
+    bool changedAnyComponent = false;
+    for(size_t i = 0; i < components.size(); ++i) {
+        const std::string &component = components[i];
+        std::string exactCandidate = current + "/" + component;
+        if(lstat(exactCandidate.c_str(), &st) == 0) {
+            current = std::move(exactCandidate);
+            continue;
+        }
+        if(errno != ENOENT) {
+            errno = savedErrno;
+            return hostPath;
+        }
+
+        DIR *dir = opendir(current.c_str());
+        if(dir == nullptr) {
+            for(size_t j = i; j < components.size(); ++j) {
+                current += "/";
+                current += components[j];
+            }
+            break;
+        }
+
+        std::string matchedName;
+        while(struct dirent *entry = readdir(dir)) {
+            if(strcmp(entry->d_name, ".") == 0 ||
+                    strcmp(entry->d_name, "..") == 0) {
+                continue;
+            }
+            if(strcasecmp(entry->d_name, component.c_str()) == 0) {
+                matchedName = entry->d_name;
+                break;
+            }
+        }
+        closedir(dir);
+
+        if(!matchedName.empty()) {
+            current += "/";
+            current += matchedName;
+            changedAnyComponent = true;
+            continue;
+        }
+
+        // Preserve non-existent trailing components so O_CREAT creates inside
+        // the case-matched parent directory.
+        for(size_t j = i; j < components.size(); ++j) {
+            current += "/";
+            current += components[j];
+        }
+        break;
+    }
+
+    if(trailingSlash && !current.empty() && current.back() != '/') {
+        current += "/";
+    }
+    errno = savedErrno;
+    if(!changedAnyComponent || current.size() >= PATH_MAX) {
+        return hostPath;
+    }
+    return current;
+}
+
 } // anonymous namespace
 
 // Returns true if a target path starts with base
@@ -207,8 +333,45 @@ bool LC32Filesystem::pathGuestToHost(const char *input, char *output) {
     } else if(!NormalizeGuestAbsolutePath(input, normalizedPath)) {
         return false;
     }
-    return pathLeftToRight(
-        guestmpVec, hostmpVec, normalizedPath, output);
+    if(!pathLeftToRight(
+            guestmpVec, hostmpVec, normalizedPath, output)) {
+        return false;
+    }
+
+    const int savedErrno = errno;
+    struct stat st = {};
+    if(lstat(output, &st) != 0 && errno == ENOENT) {
+        const std::string hostPath(output);
+        std::string bestRoot;
+        for(size_t i = 0; i < hostmpVec.size() && i < guestmpVec.size(); ++i) {
+            const std::string &candidateRoot = hostmpVec[i];
+            if(IsSafeCaseInsensitiveRoot(candidateRoot) &&
+                    hostPath.size() > candidateRoot.size() &&
+                    isSubpath(hostPath, candidateRoot) &&
+                    candidateRoot.size() > bestRoot.size()) {
+                bestRoot = candidateRoot;
+            }
+        }
+        const char *guestHomeEnv = getenv("LC32_GUEST_HOME");
+        if(guestHomeEnv != nullptr && guestHomeEnv[0] == '/') {
+            const std::string guestHomeRoot(guestHomeEnv);
+            if(IsSafeCaseInsensitiveRoot(guestHomeRoot) &&
+                    hostPath.size() > guestHomeRoot.size() &&
+                    isSubpath(hostPath, guestHomeRoot) &&
+                    guestHomeRoot.size() > bestRoot.size()) {
+                bestRoot = guestHomeRoot;
+            }
+        }
+        if(!bestRoot.empty()) {
+            const std::string resolved =
+                ResolveCaseInsensitiveHostPath(hostPath, bestRoot);
+            if(resolved != hostPath && resolved.size() < PATH_MAX) {
+                memcpy(output, resolved.c_str(), resolved.size() + 1);
+            }
+        }
+    }
+    errno = savedErrno;
+    return true;
 }
 
 bool LC32Filesystem::pathGuestToHost(u32 inputAddr, char *output) {

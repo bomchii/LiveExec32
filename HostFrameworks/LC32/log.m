@@ -69,6 +69,9 @@ __attribute__((constructor)) void logToFileIfNeeded() {
     dup2(pfd[1], fileno(stderr));
 
     /* create the logging thread */
+    const char *silenceEnv = getenv("LC32_SILENCE_LOGS");
+    const BOOL silenceLogs =
+        silenceEnv != NULL && strcmp(silenceEnv, "1") == 0;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         ssize_t rsize;
         char buf[2048];
@@ -76,9 +79,19 @@ __attribute__((constructor)) void logToFileIfNeeded() {
             if (rsize < 2048) {
                 buf[rsize] = '\0';
             }
+            if (silenceLogs) {
+                const BOOL isCrashMarker =
+                    strcasestr(buf, "crash") != NULL ||
+                    strcasestr(buf, "fatal") != NULL ||
+                    strcasestr(buf, "abort") != NULL ||
+                    strstr(buf, "Guest error") != NULL ||
+                    strstr(buf, "Exception") != NULL;
+                if (!isCrashMarker) {
+                    continue;
+                }
+            }
             asl_log(NULL, NULL, ASL_LEVEL_ERR, "%s", buf);
             [file writeData:[NSData dataWithBytes:buf length:rsize]];
-            [file synchronizeFile];
         }
         [file closeFile];
     });

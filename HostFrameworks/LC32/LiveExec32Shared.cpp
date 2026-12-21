@@ -495,6 +495,11 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
         target = 0;
         LC32_DEBUG_PRINTF("LC32: mapping non-PIE executable at preferred addresses\n");
     }
+    if(!isDyld && header->filetype == MH_DYLIB) {
+        header->filetype = MH_EXECUTE;
+        fprintf(stderr,
+            "LC32: patched main executable Mach-O filetype MH_DYLIB -> MH_EXECUTE in memory\n");
+    }
     
     uintptr_t cur = (uintptr_t)header + sizeof(mach_header);
     load_command *lc;
@@ -962,6 +967,8 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
         return 1;
     }
 
+    signal(SIGPIPE, SIG_IGN);
+
     const std::string configuredGuestHome =
         LC32GuestBootstrap::SelectConfiguredHomeDirectory(
             getenv("LC32_GUEST_HOME"), getenv("LC_HOME_PATH"),
@@ -1045,6 +1052,21 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
         sharedHandle.fs->addMountpoint(guestHome, guestHome);
     }
     setenv("LC32_GUEST_HOME", guestHome.c_str(), 1);
+    if(!guestHome.empty() && guestHome != "/" &&
+            (!configuredGuestHome.empty() || guestHome != "/var/mobile" ||
+             getuid() == 0)) {
+        auto ensureDirectory = [](const std::string &dirPath) {
+            if(mkdir(dirPath.c_str(), 0755) != 0 && errno != EEXIST) {
+                LC32_DEBUG_PRINTF("LC32: mkdir(%s) failed: %s\n",
+                    dirPath.c_str(), strerror(errno));
+            }
+        };
+        ensureDirectory(guestHome + "/Documents");
+        ensureDirectory(guestHome + "/Library");
+        ensureDirectory(guestHome + "/Library/Preferences");
+        ensureDirectory(guestHome + "/Library/Caches");
+        ensureDirectory(guestHome + "/tmp");
+    }
 
     /* Publish the executable only after its load commands have populated the
      * SDK version. UIKit uses presence of this environment value as the
@@ -1054,8 +1076,72 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     u32 execAddr = Dynarmic_map_file(false, 0x11000000, execPath);
     // Bundle discovery also needs the legacy HOME alias in LiveContainer,
     // independently of the host SDK or UIKit's native compatibility mode.
-    const int legacyLayoutError = LC32GuestBootstrap::EnsureLegacyBundleLayout(
+    int legacyLayoutError = LC32GuestBootstrap::EnsureLegacyBundleLayout(
         configuredGuestHome, execPath, guestExecutableSDKVersion);
+    if(legacyLayoutError == EEXIST && !configuredGuestHome.empty()) {
+        const std::string executablePath(execPath);
+        const std::size_t slash = executablePath.find_last_of('/');
+        if(slash != std::string::npos && slash != 0) {
+            const std::string bundlePath = executablePath.substr(0, slash);
+            const std::string executableName = executablePath.substr(slash + 1);
+            struct stat bundleStat = {};
+            if(bundlePath.size() > 4 &&
+                    bundlePath.compare(bundlePath.size() - 4, 4, ".app") == 0 &&
+                    !executableName.empty() &&
+                    stat(bundlePath.c_str(), &bundleStat) == 0) {
+                auto unlinkIfStaleSymlink = [&](const std::string &aliasPath,
+                        bool skipManagedTarget) {
+                    struct stat linkStat = {};
+                    if(lstat(aliasPath.c_str(), &linkStat) != 0 ||
+                            !S_ISLNK(linkStat.st_mode)) {
+                        return false;
+                    }
+                    if(skipManagedTarget) {
+                        char target[sizeof(
+                            LC32GuestBootstrap::LegacyBundleManagedTarget)];
+                        const ssize_t len = readlink(
+                            aliasPath.c_str(), target, sizeof(target));
+                        if(len == sizeof(
+                                LC32GuestBootstrap::LegacyBundleManagedTarget) - 1 &&
+                                memcmp(target,
+                                    LC32GuestBootstrap::LegacyBundleManagedTarget,
+                                    static_cast<size_t>(len)) == 0) {
+                            return false;
+                        }
+                    }
+                    struct stat targetStat = {};
+                    if(stat(aliasPath.c_str(), &targetStat) == 0 &&
+                            targetStat.st_dev == bundleStat.st_dev &&
+                            targetStat.st_ino == bundleStat.st_ino) {
+                        return false;
+                    }
+                    return unlink(aliasPath.c_str()) == 0;
+                };
+                const bool removedOuter = unlinkIfStaleSymlink(
+                    configuredGuestHome + "/" +
+                        LC32GuestBootstrap::LegacyBundleAliasName,
+                    true);
+                const std::string namedAlias =
+                    configuredGuestHome + "/" + executableName + ".app";
+                const bool removedNamed = unlinkIfStaleSymlink(
+                    namedAlias, false);
+                if(removedOuter || removedNamed) {
+                    legacyLayoutError =
+                        LC32GuestBootstrap::EnsureLegacyBundleLayout(
+                            configuredGuestHome, execPath,
+                            guestExecutableSDKVersion);
+                    if(legacyLayoutError == EEXIST && removedNamed) {
+                        if(symlink(bundlePath.c_str(),
+                                namedAlias.c_str()) == 0) {
+                            legacyLayoutError = 0;
+                        } else {
+                            legacyLayoutError = errno;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if(legacyLayoutError != 0) {
         fprintf(stderr, "LC32: could not expose the legacy app bundle in HOME: %s\n",
             strerror(legacyLayoutError));
@@ -1083,7 +1169,23 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     sharedHandle.ucb->MemoryWrite8(commpage + 0x35, 1); // physical CPU
     sharedHandle.ucb->MemoryWrite8(commpage + 0x36, 1); // logical CPU
     sharedHandle.ucb->MemoryWrite8(commpage + 0x37, DYN_PAGE_BITS); // kernel page shift
-    sharedHandle.ucb->MemoryWrite32(commpage + 0x38, 0x40000000u); // max memory size, 1GB
+    uint32_t memoryLimitBytes = 0x40000000u; // default 1 GiB
+    if(const char *memLimitEnv = getenv("LC32_MEMORY_LIMIT_MB")) {
+        if(memLimitEnv[0] != '\0') {
+            char *end = nullptr;
+            unsigned long long limitMB = strtoull(memLimitEnv, &end, 10);
+            if(end != memLimitEnv && *end == '\0') {
+                if(limitMB < 256ULL) {
+                    limitMB = 256ULL;
+                } else if(limitMB > 2048ULL) {
+                    limitMB = 2048ULL;
+                }
+                memoryLimitBytes =
+                    static_cast<uint32_t>(limitMB * 1024ULL * 1024ULL);
+            }
+        }
+    }
+    sharedHandle.ucb->MemoryWrite32(commpage + 0x38, memoryLimitBytes); // max memory size
     // TODO: mach time stuff
     //sharedHandle.ucb->MemoryWrite64(commpage + 0x40, 0x4141414141414141); // FIXME
     //sharedHandle.ucb->MemoryWrite64(commpage + 0x80, 0x41414141); // FIXME
