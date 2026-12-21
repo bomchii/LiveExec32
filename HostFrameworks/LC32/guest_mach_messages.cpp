@@ -310,3 +310,18 @@ bool HandleGuestSimpleMachMessage(
     }
     return true;
 }
+
+bool HandleGuestBootstrapMachMessage(
+        mach_msg_header_t *message, mach_msg_size_t sendSize,
+        mach_msg_size_t receiveSize, mach_msg_bits_t requestBits,
+        mach_msg_return_t *result) {
+    (void)sendSize;
+    (void)requestBits;
+    if(!message || !result) return false;
+    // bootstrap_look_up / look_up2 / look_up3 / check_in occupy MIG IDs 402-406.
+    if(message->msgh_id < 402 || message->msgh_id > 406) return false;
+    constexpr kern_return_t kBootstrapUnknownService = 1102;
+    ReplyWriter reply(message, receiveSize, result);
+    reply.error(kBootstrapUnknownService);
+    return true;
+}

@@ -4,6 +4,67 @@
 #include "crash_exception.h"
 #include <sys/resource.h>
 
+#ifndef SYS_recvmsg_nocancel
+#define SYS_recvmsg_nocancel 401
+#endif
+#ifndef SYS_msync_nocancel
+#define SYS_msync_nocancel 405
+#endif
+#ifndef SYS_statfs
+#define SYS_statfs 157
+#endif
+#ifndef SYS_fstatfs
+#define SYS_fstatfs 158
+#endif
+#ifndef SYS_stat
+#define SYS_stat 188
+#endif
+#ifndef SYS_fstat
+#define SYS_fstat 189
+#endif
+#ifndef SYS_lstat
+#define SYS_lstat 190
+#endif
+#ifndef SYS_getdirentries
+#define SYS_getdirentries 196
+#endif
+#ifndef SYS_open_dprotected_np
+#define SYS_open_dprotected_np 216
+#endif
+#ifndef SYS_fsgetpath
+#define SYS_fsgetpath 427
+#endif
+#ifndef SYS_guarded_close_np
+#define SYS_guarded_close_np 441
+#endif
+#ifndef SYS_guarded_open_np
+#define SYS_guarded_open_np 442
+#endif
+#ifndef SYS_openat
+#define SYS_openat 463
+#endif
+#ifndef SYS_openat_nocancel
+#define SYS_openat_nocancel 464
+#endif
+#ifndef SYS_renameat
+#define SYS_renameat 465
+#endif
+#ifndef SYS_faccessat
+#define SYS_faccessat 466
+#endif
+#ifndef SYS_fstatat64
+#define SYS_fstatat64 470
+#endif
+#ifndef SYS_unlinkat
+#define SYS_unlinkat 472
+#endif
+#ifndef SYS_mkdirat
+#define SYS_mkdirat 475
+#endif
+#ifndef SYS_guarded_open_dprotected_np
+#define SYS_guarded_open_dprotected_np 484
+#endif
+
 namespace {
 static kern_return_t WaitForGuestSemaphore(
         semaphore_t semaphore, const mach_timespec_t *timeout = nullptr) {
@@ -892,12 +953,26 @@ public:
     }
 
     void ExceptionRaised(u32 pc, Dynarmic::A32::Exception exception) override {
+        switch (exception) {
+        case Dynarmic::A32::Exception::Yield:
+        case Dynarmic::A32::Exception::WaitForEvent:
+        case Dynarmic::A32::Exception::WaitForInterrupt:
+        case Dynarmic::A32::Exception::SendEvent:
+        case Dynarmic::A32::Exception::SendEventLocal:
+            if (pc != 0xDEADDEADu) {
+                return;
+            }
+            break;
+        default:
+            break;
+        }
         const bool isBkpt =
             exception == Dynarmic::A32::Exception::Breakpoint;
         if (isBkpt && ConsumeGuestSoftwareTracepoint(pc, cpu)) {
             return;
         }
         if ((exception == Dynarmic::A32::Exception::UndefinedInstruction ||
+             exception == Dynarmic::A32::Exception::UnpredictableInstruction ||
              exception == Dynarmic::A32::Exception::DecodeError) &&
             TryEmulateUnimplementedNeon(pc, cpsr->isThumb(), cpu)) {
             return;
@@ -1790,6 +1865,7 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                     case SYS_mmap:
                     case SYS_proc_info:
                     case SYS_bsdthread_register:
+                    case SYS_guarded_open_dprotected_np:
                         spilledWords = 1;
                         break;
                     case SYS_kevent_qos:
@@ -1876,6 +1952,68 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                         : SYS_open_nocancel,
                     cpu->Regs()[0], cpu->Regs()[1],
                     cpu->Regs()[2]);
+                break;
+            case SYS_open_dprotected_np: // 216
+                cpu->Regs()[0] = guest_open_dprotected_np(
+                    cpu->Regs()[0],
+                    static_cast<int>(cpu->Regs()[1]),
+                    static_cast<int>(cpu->Regs()[2]),
+                    static_cast<int>(cpu->Regs()[3]),
+                    static_cast<int>(cpu->Regs()[4]));
+                break;
+            case SYS_guarded_open_np: // 442
+                cpu->Regs()[0] = guest_guarded_open_np(
+                    cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2],
+                    static_cast<int>(cpu->Regs()[3]),
+                    static_cast<int>(cpu->Regs()[4]));
+                break;
+            case SYS_guarded_open_dprotected_np: // 484
+                cpu->Regs()[0] = guest_guarded_open_dprotected_np(
+                    cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2],
+                    static_cast<int>(cpu->Regs()[3]),
+                    static_cast<int>(cpu->Regs()[4]),
+                    static_cast<int>(cpu->Regs()[5]),
+                    static_cast<int>(cpu->Regs()[6]));
+                break;
+            case SYS_guarded_close_np: // 441
+                cpu->Regs()[0] = guest_guarded_close_np(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1]);
+                break;
+            case SYS_openat: // 463
+            case SYS_openat_nocancel: // 464
+                cpu->Regs()[0] = guest_openat(
+                    NativeGuestThreadsEnabled()
+                        ? SYS_open : SYS_open_nocancel,
+                    static_cast<int>(cpu->Regs()[0]),
+                    cpu->Regs()[1],
+                    static_cast<int>(cpu->Regs()[2]),
+                    static_cast<int>(cpu->Regs()[3]));
+                break;
+            case SYS_renameat: // 465
+                cpu->Regs()[0] = guest_renameat(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
+                    static_cast<int>(cpu->Regs()[2]), cpu->Regs()[3]);
+                break;
+            case SYS_faccessat: // 466
+                cpu->Regs()[0] = guest_faccessat(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
+                    static_cast<int>(cpu->Regs()[2]),
+                    static_cast<int>(cpu->Regs()[3]));
+                break;
+            case SYS_fstatat64: // 470
+                cpu->Regs()[0] = guest_fstatat64(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
+                    cpu->Regs()[2], static_cast<int>(cpu->Regs()[3]));
+                break;
+            case SYS_unlinkat: // 472
+                cpu->Regs()[0] = guest_unlinkat(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
+                    static_cast<int>(cpu->Regs()[2]));
+                break;
+            case SYS_mkdirat: // 475
+                cpu->Regs()[0] = guest_mkdirat(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
+                    static_cast<mode_t>(cpu->Regs()[2]));
                 break;
             case SYS_close: // 6
             case SYS_close_nocancel: // 399
@@ -1978,6 +2116,16 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 break;
             case SYS_madvise:
                 cpu->Regs()[0] = 0;
+                break;
+            case SYS_msync: // 65
+            case SYS_msync_nocancel: // 405
+                cpu->Regs()[0] = guest_msync(
+                    cpu->Regs()[0], cpu->Regs()[1],
+                    static_cast<int>(cpu->Regs()[2]));
+                break;
+            case SYS_getrusage: // 117
+                cpu->Regs()[0] = guest_getrusage(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1]);
                 break;
             case SYS_fcntl:
             case SYS_fcntl_nocancel:
@@ -2087,6 +2235,15 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
             case SYS_sendmsg_nocancel: // 402
                 cpu->Regs()[0] = static_cast<u32>(guest_sendmsg(
                     NR, static_cast<int>(cpu->Regs()[0]),
+                    cpu->Regs()[1],
+                    static_cast<int>(cpu->Regs()[2])));
+                break;
+            case SYS_recvmsg: // 27
+            case SYS_recvmsg_nocancel: // 401
+                cpu->Regs()[0] = static_cast<u32>(guest_recvmsg(
+                    NativeGuestThreadsEnabled()
+                        ? SYS_recvmsg : SYS_recvmsg_nocancel,
+                    static_cast<int>(cpu->Regs()[0]),
                     cpu->Regs()[1],
                     static_cast<int>(cpu->Regs()[2])));
                 break;
@@ -2421,8 +2578,24 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
             case SYS_lstat64:
                 cpu->Regs()[0] = guest_lstat(cpu->Regs()[0], cpu->Regs()[1]);
                 break;
+            case SYS_stat: // 188
+                cpu->Regs()[0] = guest_stat(cpu->Regs()[0], cpu->Regs()[1]);
+                break;
+            case SYS_fstat: // 189
+                cpu->Regs()[0] = guest_fstat_legacy(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1]);
+                break;
+            case SYS_lstat: // 190
+                cpu->Regs()[0] = guest_lstat_legacy(
+                    cpu->Regs()[0], cpu->Regs()[1]);
+                break;
             case SYS_getdirentries64:
                 cpu->Regs()[0] = guest_getdirentries64(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
+                    cpu->Regs()[2], cpu->Regs()[3]);
+                break;
+            case SYS_getdirentries: // 196
+                cpu->Regs()[0] = guest_getdirentries(
                     static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
                     cpu->Regs()[2], cpu->Regs()[3]);
                 break;
@@ -2431,6 +2604,17 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 break;
             case SYS_fstatfs64:
                 cpu->Regs()[0] = guest_fstatfs64(cpu->Regs()[0], cpu->Regs()[1]);
+                break;
+            case SYS_statfs: // 157
+                cpu->Regs()[0] = guest_statfs(cpu->Regs()[0], cpu->Regs()[1]);
+                break;
+            case SYS_fstatfs: // 158
+                cpu->Regs()[0] = guest_fstatfs(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1]);
+                break;
+            case SYS_fsgetpath: // 427
+                cpu->Regs()[0] =
+                    return_with_carry_direct(ENOTSUP, true);
                 break;
             case SYS___pthread_chdir:
                 cpu->Regs()[0] = guest_pthread_chdir(cpu->Regs()[0]);

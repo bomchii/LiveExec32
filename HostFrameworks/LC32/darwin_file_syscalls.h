@@ -52,3 +52,11 @@ int guest_aio_read(u32 guest_control_block);
 int guest_aio_error(u32 guest_control_block);
 int guest_aio_return(u32 guest_control_block);
 void ClearGuestAioOperations();
+
+int guest_openat(int syscall_number, int dirfd, u32 guest_path,
+                 int oflag, int mode);
+int guest_renameat(int fromfd, u32 guest_from, int tofd, u32 guest_to);
+int guest_faccessat(int dirfd, u32 guest_path, int mode, int flag);
+int guest_fstatat64(int dirfd, u32 guest_path, u32 guest_buffer, int flag);
+int guest_unlinkat(int dirfd, u32 guest_path, int flag);
+int guest_mkdirat(int dirfd, u32 guest_path, mode_t mode);

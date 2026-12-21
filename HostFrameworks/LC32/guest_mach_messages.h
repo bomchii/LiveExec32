@@ -15,3 +15,10 @@ bool HandleGuestExceptionPortMessage(
     mach_msg_header_t *message, mach_msg_size_t sendSize,
     mach_msg_size_t receiveSize, mach_msg_bits_t requestBits,
     mach_msg_return_t *result);
+
+/* Reject bootstrap service lookups/check-ins (MIG IDs 402-406) with
+ * BOOTSTRAP_UNKNOWN_SERVICE (1102) so guest frameworks fall back cleanly. */
+bool HandleGuestBootstrapMachMessage(
+    mach_msg_header_t *message, mach_msg_size_t sendSize,
+    mach_msg_size_t receiveSize, mach_msg_bits_t requestBits,
+    mach_msg_return_t *result);

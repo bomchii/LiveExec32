@@ -925,3 +925,129 @@ void ClearGuestAioOperations() {
     std::lock_guard<std::mutex> lock(guestAioOperationsMutex);
     guestAioOperations.clear();
 }
+
+namespace {
+
+int ResolveGuestDirFdPath(int dirfd, u32 guest_path, char host_path[PATH_MAX]) {
+    char copied_path[PATH_MAX];
+    const int copy_error = LC32CopyGuestCString(guest_path, copied_path);
+    if (copy_error != 0) {
+        return copy_error;
+    }
+    if (copied_path[0] == '\0') {
+        return ENOENT;
+    }
+    if (copied_path[0] == '/' || dirfd == AT_FDCWD) {
+        errno = 0;
+        if (!sharedHandle.fs->pathGuestToHost(copied_path, host_path)) {
+            return errno != 0 ? errno : EINVAL;
+        }
+        return 0;
+    }
+    if (dirfd < 0) {
+        return EBADF;
+    }
+
+    char dir_host_path[PATH_MAX] = {};
+    if (fcntl(dirfd, F_GETPATH, dir_host_path) == -1) {
+        return errno != 0 ? errno : EBADF;
+    }
+    char dir_guest_path[PATH_MAX] = {};
+    errno = 0;
+    if (!sharedHandle.fs->pathHostToGuest(dir_host_path, dir_guest_path)) {
+        return errno != 0 ? errno : EPERM;
+    }
+    char combined_guest_path[PATH_MAX] = {};
+    const size_t dir_len = strlen(dir_guest_path);
+    const int written = snprintf(
+        combined_guest_path, sizeof(combined_guest_path),
+        (dir_len > 0 && dir_guest_path[dir_len - 1] == '/') ? "%s%s" : "%s/%s",
+        dir_guest_path, copied_path);
+    if (written < 0 || static_cast<size_t>(written) >= sizeof(combined_guest_path)) {
+        return ENAMETOOLONG;
+    }
+    errno = 0;
+    if (!sharedHandle.fs->pathGuestToHost(combined_guest_path, host_path)) {
+        return errno != 0 ? errno : EINVAL;
+    }
+    return 0;
+}
+
+} // namespace
+
+int guest_openat(int syscall_number, int dirfd, u32 guest_path,
+                 int oflag, int mode) {
+    char host_path[PATH_MAX];
+    const int path_error = ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+    if (path_error != 0) {
+        return return_with_carry_direct(path_error, true);
+    }
+    return debugger_aware_host_wait(
+        [&] {
+            return syscallRetCarry(
+                syscall_number, host_path, oflag, mode,
+                0, 0, 0, 0);
+        },
+        return_with_carry_direct(EINTR, true));
+}
+
+int guest_renameat(int fromfd, u32 guest_from, int tofd, u32 guest_to) {
+    char host_from[PATH_MAX];
+    char host_to[PATH_MAX];
+    int error = ResolveGuestDirFdPath(fromfd, guest_from, host_from);
+    if (error == 0) {
+        error = ResolveGuestDirFdPath(tofd, guest_to, host_to);
+    }
+    if (error != 0) {
+        return return_with_carry_direct(error, true);
+    }
+    return syscallRetCarry(SYS_rename, host_from, host_to, 0, 0, 0, 0, 0);
+}
+
+int guest_faccessat(int dirfd, u32 guest_path, int mode, int flag) {
+    char host_path[PATH_MAX];
+    const int error = ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+    if (error != 0) {
+        return return_with_carry_direct(error, true);
+    }
+    return syscallRetCarry(
+        SYS_faccessat, AT_FDCWD, host_path, mode, flag, 0, 0, 0);
+}
+
+int guest_fstatat64(int dirfd, u32 guest_path, u32 guest_buffer, int flag) {
+    char host_path[PATH_MAX];
+    const int error = ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+    if (error != 0) {
+        return return_with_carry_direct(error, true);
+    }
+    struct stat host_buf = {};
+    const int result = ::fstatat(AT_FDCWD, host_path, &host_buf, flag);
+    if (result == 0) {
+        struct stat_32 guest_buf = {};
+        guest_stat_copy(&host_buf, &guest_buf);
+        if (!write_guest_memory_with_permissions(
+                guest_buffer, &guest_buf, sizeof(guest_buf), PROT_WRITE)) {
+            return return_with_carry_direct(EFAULT, true);
+        }
+    }
+    return return_with_carry(result, result != 0);
+}
+
+int guest_unlinkat(int dirfd, u32 guest_path, int flag) {
+    char host_path[PATH_MAX];
+    const int error = ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+    if (error != 0) {
+        return return_with_carry_direct(error, true);
+    }
+    return syscallRetCarry(
+        SYS_unlinkat, AT_FDCWD, host_path, flag, 0, 0, 0, 0);
+}
+
+int guest_mkdirat(int dirfd, u32 guest_path, mode_t mode) {
+    char host_path[PATH_MAX];
+    const int error = ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+    if (error != 0) {
+        return return_with_carry_direct(error, true);
+    }
+    return syscallRetCarry(SYS_mkdir, host_path, mode, 0, 0, 0, 0, 0);
+}

@@ -1,5 +1,10 @@
 #include "dynarmic_internal.h"
+#include "dynarmic_syscalls.h"
 #include "guest_timers.h"
+
+#ifndef ARM_VFP_STATE
+#define ARM_VFP_STATE 2
+#endif
 
 NativeThreadStateSlot mainNativeThreadState;
 std::recursive_mutex guestThreadMutex;
@@ -1361,10 +1366,15 @@ kern_return_t CopyGuestThreadState(
         mach_msg_type_number_t capacity, u32 *state,
         mach_msg_type_number_t *count) {
     constexpr mach_msg_type_number_t ArmThreadStateWordCount = 17;
+    constexpr mach_msg_type_number_t ArmVfpStateWordCount = 65;
+    const bool isGpr =
+        flavor == ARM_THREAD_STATE || flavor == ARM_THREAD_STATE32;
+    const bool isVfp = flavor == ARM_VFP_STATE;
+    const mach_msg_type_number_t requiredWords =
+        isVfp ? ArmVfpStateWordCount : ArmThreadStateWordCount;
     if (!MACH_PORT_VALID(target) || state == nullptr || count == nullptr ||
-            (flavor != ARM_THREAD_STATE &&
-             flavor != ARM_THREAD_STATE32) ||
-            capacity < ArmThreadStateWordCount) {
+            (!isGpr && !isVfp) ||
+            capacity < requiredWords) {
         return KERN_INVALID_ARGUMENT;
     }
 
@@ -1484,11 +1494,152 @@ kern_return_t CopyGuestThreadState(
         return KERN_INVALID_ARGUMENT;
     }
 
-    static_assert(std::tuple_size<decltype(snapshot.regs)>::value == 16,
-        "ARM32 context must contain r0-r15");
-    memcpy(state, snapshot.regs.data(), sizeof(snapshot.regs));
-    state[16] = snapshot.cpsr;
-    *count = ArmThreadStateWordCount;
+    if (isVfp) {
+        static_assert(std::tuple_size<decltype(snapshot.extRegs)>::value == 64,
+            "ARM32 VFP context must contain 64 32-bit extension words");
+        memcpy(state, snapshot.extRegs.data(), sizeof(snapshot.extRegs));
+        state[64] = snapshot.fpscr;
+        *count = ArmVfpStateWordCount;
+    } else {
+        static_assert(std::tuple_size<decltype(snapshot.regs)>::value == 16,
+            "ARM32 context must contain r0-r15");
+        memcpy(state, snapshot.regs.data(), sizeof(snapshot.regs));
+        state[16] = snapshot.cpsr;
+        *count = ArmThreadStateWordCount;
+    }
+    return KERN_SUCCESS;
+}
+
+kern_return_t SetGuestThreadState(
+        mach_port_t target, thread_state_flavor_t flavor,
+        const u32 *state, mach_msg_type_number_t count) {
+    constexpr mach_msg_type_number_t ArmThreadStateWordCount = 17;
+    constexpr mach_msg_type_number_t ArmVfpStateWordCount = 65;
+    const bool isGpr =
+        flavor == ARM_THREAD_STATE || flavor == ARM_THREAD_STATE32;
+    const bool isVfp = flavor == ARM_VFP_STATE;
+    const mach_msg_type_number_t requiredWords =
+        isVfp ? ArmVfpStateWordCount : ArmThreadStateWordCount;
+    if (!MACH_PORT_VALID(target) || state == nullptr ||
+            (!isGpr && !isVfp) ||
+            count < requiredWords) {
+        return KERN_INVALID_ARGUMENT;
+    }
+
+    const auto applyToContext = [&](context32 &context) {
+        if (isVfp) {
+            static_assert(std::tuple_size<decltype(context.extRegs)>::value == 64,
+                "ARM32 VFP context must contain 64 32-bit extension words");
+            memcpy(context.extRegs.data(), state, sizeof(context.extRegs));
+            context.fpscr = state[64];
+        } else {
+            static_assert(std::tuple_size<decltype(context.regs)>::value == 16,
+                "ARM32 context must contain r0-r15");
+            memcpy(context.regs.data(), state, sizeof(context.regs));
+            context.cpsr = state[16];
+        }
+    };
+
+    EnsureGuestThreadRegistry();
+    {
+        std::lock_guard<std::recursive_mutex> lock(guestWorkqueueMutex);
+        if (guestWorkqueueUpcallActive &&
+                guestWorkqueueWaitingContextValid &&
+                target == guestWorkqueueThreadPort &&
+                (!NativeGuestThreadsEnabled() || guestWorkqueueOverlayCurrent)) {
+            context32 context = {};
+            SaveGuestContext(context);
+            applyToContext(context);
+            LoadGuestContext(context);
+            return KERN_SUCCESS;
+        }
+    }
+
+    const mach_port_t cooperativeMainPort =
+        !NativeGuestThreadsEnabled()
+        ? pthread_mach_thread_np(pthread_self())
+        : MACH_PORT_NULL;
+    NativeThreadStateSlot *nativeSlot = nullptr;
+    Dynarmic::A32::Jit *nativeJit = nullptr;
+    NativeGuestJit *pinnedRuntime = nullptr;
+    bool targetFound = false;
+
+    {
+        std::lock_guard<std::recursive_mutex> lock(guestThreadMutex);
+        for (GuestThreadContext &thread : guestThreads) {
+            if (!thread.alive) {
+                continue;
+            }
+            const bool targetMatches =
+                thread.threadPort == target ||
+                (thread.debuggerId == 1 &&
+                 !MACH_PORT_VALID(thread.threadPort) &&
+                 target == cooperativeMainPort);
+            if (!targetMatches) {
+                continue;
+            }
+            targetFound = true;
+
+            {
+                std::lock_guard<std::recursive_mutex> wqLock(guestWorkqueueMutex);
+                if (guestWorkqueueUpcallActive &&
+                        guestWorkqueueWaitingContextValid &&
+                        guestWorkqueueWaitingThreadId == thread.debuggerId) {
+                    applyToContext(guestWorkqueueWaitingContext);
+                    return KERN_SUCCESS;
+                }
+            }
+            if (thread.debuggerId == CurrentGuestThreadId()) {
+                context32 context = {};
+                SaveGuestContext(context);
+                applyToContext(context);
+                LoadGuestContext(context);
+                return KERN_SUCCESS;
+            }
+            if (NativeGuestThreadsEnabled()) {
+                if (thread.debuggerId == 1) {
+                    nativeSlot = &mainNativeThreadState;
+                    nativeJit = sharedHandle.cb != nullptr
+                        ? DynarmicCallbacks32Jit(sharedHandle.cb)
+                        : nullptr;
+                } else if (thread.nativeJit != nullptr &&
+                        PinNativeGuestJitForThreadState(thread.nativeJit)) {
+                    pinnedRuntime = thread.nativeJit;
+                    nativeSlot = &pinnedRuntime->threadState;
+                    nativeJit = pinnedRuntime->jit;
+                }
+                break;
+            }
+            if (thread.savedValid) {
+                applyToContext(thread.saved);
+            }
+            return KERN_SUCCESS;
+        }
+    }
+
+    if (!targetFound) {
+        return KERN_INVALID_ARGUMENT;
+    }
+
+    if (nativeSlot != nullptr && nativeJit != nullptr) {
+        // Respect lock order: registerAccessMutex -> mutex.
+        std::lock_guard<std::mutex> regLock(nativeSlot->registerAccessMutex);
+        std::lock_guard<std::mutex> stateLock(nativeSlot->mutex);
+        if (!nativeSlot->ownerExited &&
+                nativeSlot->suspendCount != 0 &&
+                nativeSlot->suspendAcknowledged &&
+                nativeSlot->snapshotValid) {
+            applyToContext(nativeSlot->snapshot);
+            if (isVfp) {
+                nativeJit->ExtRegs() = nativeSlot->snapshot.extRegs;
+                nativeJit->SetFpscr(nativeSlot->snapshot.fpscr);
+            } else {
+                nativeJit->Regs() = nativeSlot->snapshot.regs;
+                nativeJit->SetCpsr(nativeSlot->snapshot.cpsr);
+            }
+        }
+    }
+    UnpinNativeGuestJitForThreadState(pinnedRuntime);
     return KERN_SUCCESS;
 }
 

@@ -7,8 +7,22 @@
 #include <poll.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <sys/resource.h>
 #include <sys/sockio.h>
 #include <termios.h>
+
+#ifndef NET_RT_IFLIST
+#define NET_RT_IFLIST 3
+#endif
+#ifndef NET_RT_IFLIST2
+#define NET_RT_IFLIST2 6
+#endif
+#ifndef ARM_VFP_STATE
+#define ARM_VFP_STATE 2
+#endif
+#ifndef SM_PRIVATE
+#define SM_PRIVATE 3
+#endif
 
 /* Darwin keeps some record-lock fcntl commands as SPI, so public SDKs may
  * omit their names even though the syscall ABI remains available. */
@@ -337,6 +351,45 @@ static bool HandleGuestSysctlByName(
             &value, sizeof(value), guest_oldp, guest_oldlenp);
         return true;
     }
+    if (strcmp(name, "hw.pagesize") == 0 ||
+            strcmp(name, "vm.pagesize") == 0) {
+        const int32_t value = static_cast<int32_t>(DYN_PAGE_SIZE);
+        *outResult = WriteGuestSysctlValue(
+            &value, sizeof(value), guest_oldp, guest_oldlenp);
+        return true;
+    }
+    if (strncmp(name, "hw.optional.", 12) == 0) {
+        const char *feature = name + 12;
+        if (strcmp(feature, "floatingpoint") == 0 ||
+                strcmp(feature, "vfp") == 0 ||
+                strcmp(feature, "vfpv3") == 0 ||
+                strcmp(feature, "neon") == 0 ||
+                strcmp(feature, "neon_fp16") == 0 ||
+                strcmp(feature, "neon_hpfp") == 0 ||
+                strcmp(feature, "armv7") == 0 ||
+                strcmp(feature, "thumb2") == 0) {
+            const int32_t value = 1;
+            *outResult = WriteGuestSysctlValue(
+                &value, sizeof(value), guest_oldp, guest_oldlenp);
+            return true;
+        }
+        if (strcmp(feature, "arm64") == 0 ||
+                strcmp(feature, "neon_aes") == 0 ||
+                strcmp(feature, "neon_pmull") == 0 ||
+                strcmp(feature, "neon_sha1") == 0 ||
+                strcmp(feature, "neon_sha2") == 0) {
+            const int32_t value = 0;
+            *outResult = WriteGuestSysctlValue(
+                &value, sizeof(value), guest_oldp, guest_oldlenp);
+            return true;
+        }
+    }
+    if (strcmp(name, "kern.hostname") == 0) {
+        const char value[] = "iPhone";
+        *outResult = WriteGuestSysctlValue(
+            value, sizeof(value), guest_oldp, guest_oldlenp);
+        return true;
+    }
     if (strcmp(name, "hw.model") == 0) {
         const char *value = LC32IsHostIPad() ? "P101AP" : "N42AP";
         *outResult = WriteGuestSysctlValue(
@@ -409,10 +462,12 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
             if(host_name[1] == KERN_BOOTTIME) mappedName = "kern.boottime";
             else if(host_name[1] == KERN_OSRELEASE) mappedName = "kern.osrelease";
             else if(host_name[1] == KERN_OSVERSION) mappedName = "kern.osversion";
+            else if(host_name[1] == KERN_HOSTNAME) mappedName = "kern.hostname";
         } else if(host_name[0] == CTL_HW) {
             if(host_name[1] == HW_MACHINE) mappedName = "hw.machine";
             else if(host_name[1] == HW_MODEL) mappedName = "hw.model";
             else if(host_name[1] == HW_NCPU) mappedName = "hw.ncpu";
+            else if(host_name[1] == HW_PAGESIZE) mappedName = "hw.pagesize";
 #ifdef HW_AVAILCPU
             else if(host_name[1] == HW_AVAILCPU) mappedName = "hw.activecpu";
 #endif
@@ -431,6 +486,24 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
                 return spoofResult;
             }
         }
+    }
+
+    // Never leak 64-bit host if_msghdr structs from PF_ROUTE into ARM32 buffers.
+    if(namelen >= 5 && host_name[0] == CTL_NET &&
+            host_name[1] == PF_ROUTE &&
+            host_name[2] == 0 && host_name[3] == 0 &&
+            (host_name[4] == NET_RT_IFLIST ||
+             host_name[4] == NET_RT_IFLIST2) &&
+            !guest_newp && newlen == 0) {
+        if(guest_oldlenp) {
+            u32 zeroLength = 0;
+            if(Dynarmic_mem_1write(
+                    guest_oldlenp, sizeof(zeroLength),
+                    reinterpret_cast<char *>(&zeroLength)) != 0) {
+                return return_with_carry_direct(EFAULT, true);
+            }
+        }
+        return return_with_carry_direct(0, false);
     }
 
     /*
@@ -571,18 +644,222 @@ int guest___sysctlbyname(u32 guest_name, u_int namelen, u32 guest_oldp,
     return result;
 }
 
-int guest_getattrlist(u32 guest_path, u32 guest_attrList, u32 guest_attrBuf, size_t attrBufSize, unsigned long options) {
+namespace {
+
+struct AttrCmnFieldInfo {
+    uint32_t bit;
+    size_t hostSize;
+    bool isTimespec;
+    bool isAttrRef;
+};
+
+constexpr uint32_t kAttrCmnReturnedAttrsBit = 0x80000000u;
+constexpr uint32_t kAttrCmnTimespecMask =
+    ATTR_CMN_CRTIME | ATTR_CMN_MODTIME | ATTR_CMN_CHGTIME |
+    ATTR_CMN_ACCTIME | ATTR_CMN_BKUPTIME |
+    0x10000000u; // ATTR_CMN_ADDEDTIME
+
+constexpr AttrCmnFieldInfo kAttrCmnFields[] = {
+    {0x00000001u, 8,  false, true},  // ATTR_CMN_NAME
+    {0x00000002u, 4,  false, false}, // ATTR_CMN_DEVID
+    {0x00000004u, 8,  false, false}, // ATTR_CMN_FSID
+    {0x00000008u, 4,  false, false}, // ATTR_CMN_OBJTYPE
+    {0x00000010u, 4,  false, false}, // ATTR_CMN_OBJTAG
+    {0x00000020u, 8,  false, false}, // ATTR_CMN_OBJID
+    {0x00000040u, 8,  false, false}, // ATTR_CMN_OBJPERMANENTID
+    {0x00000080u, 8,  false, false}, // ATTR_CMN_PAROBJID
+    {0x00000100u, 4,  false, false}, // ATTR_CMN_SCRIPT
+    {0x00000200u, 16, true,  false}, // ATTR_CMN_CRTIME
+    {0x00000400u, 16, true,  false}, // ATTR_CMN_MODTIME
+    {0x00000800u, 16, true,  false}, // ATTR_CMN_CHGTIME
+    {0x00001000u, 16, true,  false}, // ATTR_CMN_ACCTIME
+    {0x00002000u, 16, true,  false}, // ATTR_CMN_BKUPTIME
+    {0x00004000u, 32, false, false}, // ATTR_CMN_FNDRINFO
+    {0x00008000u, 4,  false, false}, // ATTR_CMN_OWNERID
+    {0x00010000u, 4,  false, false}, // ATTR_CMN_GRPID
+    {0x00020000u, 4,  false, false}, // ATTR_CMN_ACCESSMASK
+    {0x00040000u, 4,  false, false}, // ATTR_CMN_FLAGS
+    {0x00080000u, 4,  false, false}, // ATTR_CMN_GEN_COUNT
+    {0x00100000u, 4,  false, false}, // ATTR_CMN_DOCUMENT_ID
+    {0x00200000u, 4,  false, false}, // ATTR_CMN_USERACCESS
+    {0x00400000u, 8,  false, true},  // ATTR_CMN_EXTENDED_SECURITY
+    {0x00800000u, 16, false, false}, // ATTR_CMN_UUID
+    {0x01000000u, 16, false, false}, // ATTR_CMN_GRPUUID
+    {0x02000000u, 8,  false, false}, // ATTR_CMN_FILEID
+    {0x04000000u, 8,  false, false}, // ATTR_CMN_PARENTID
+    {0x08000000u, 8,  false, true},  // ATTR_CMN_FULLPATH
+    {0x10000000u, 16, true,  false}, // ATTR_CMN_ADDEDTIME
+    {0x40000000u, 4,  false, false}, // ATTR_CMN_DATA_PROTECT_FLAGS
+};
+
+size_t CountCommonTimespecs(uint32_t commonattr) {
+    uint32_t mask = commonattr & kAttrCmnTimespecMask;
+    size_t count = 0;
+    while (mask != 0) {
+        mask &= mask - 1u;
+        ++count;
+    }
+    return count;
+}
+
+} // namespace
+
+int guest_getattrlist(u32 guest_path, u32 guest_attrList, u32 guest_attrBuf,
+                      size_t attrBufSize, unsigned long options) {
     char host_path[PATH_MAX];
     const int path_error = LC32GuestPathToHost(guest_path, host_path);
-    if(path_error != 0) {
+    if (path_error != 0) {
         return return_with_carry_direct(path_error, true);
     }
-    struct attrlist host_attrList;
-    Dynarmic_mem_1read(guest_attrList, sizeof(struct attrlist), (char *)&host_attrList);
-    char *host_attrBuf = (char *)malloc(attrBufSize);
-    int result = syscallRetCarry(SYS_getattrlist, host_path, &host_attrList, host_attrBuf, attrBufSize, options, 0,0);
-    Dynarmic_mem_1write(guest_attrBuf, attrBufSize, host_attrBuf);
-    free(host_attrBuf);
+    if (guest_attrList == 0 || (attrBufSize != 0 && guest_attrBuf == 0)) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+    struct attrlist host_attrList = {};
+    if (!read_guest_memory_with_permissions(
+            guest_attrList, &host_attrList, sizeof(host_attrList), PROT_READ)) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+    if (attrBufSize > LC32MaximumSysctlStagingBytes) {
+        return return_with_carry_direct(ENOMEM, true);
+    }
+
+    const size_t maxExtraBytes =
+        CountCommonTimespecs(host_attrList.commonattr) *
+        (sizeof(struct timespec) - sizeof(timespec_32));
+    const size_t hostAllocSize = std::min<size_t>(
+        attrBufSize + maxExtraBytes, LC32MaximumSysctlStagingBytes);
+    std::vector<char> host_attrBuf;
+    try {
+        host_attrBuf.assign(std::max<size_t>(hostAllocSize, 1), 0);
+    } catch (const std::bad_alloc &) {
+        return return_with_carry_direct(ENOMEM, true);
+    }
+
+    const int result = syscallRetCarry(
+        SYS_getattrlist, host_path, &host_attrList,
+        host_attrBuf.data(), hostAllocSize, options, 0, 0);
+    if (threadHandle.cpsr->hasCarry() || result != 0) {
+        return result;
+    }
+    if (attrBufSize == 0) {
+        return result;
+    }
+
+    uint32_t hostReturnedLen = 0;
+    if (hostAllocSize >= sizeof(hostReturnedLen)) {
+        memcpy(&hostReturnedLen, host_attrBuf.data(), sizeof(hostReturnedLen));
+    }
+    const size_t hostValidBytes = std::min<size_t>(
+        hostReturnedLen > 0 ? hostReturnedLen : hostAllocSize, hostAllocSize);
+
+    if (maxExtraBytes == 0 || hostValidBytes < sizeof(uint32_t)) {
+        const size_t copyLen = std::min(hostValidBytes, attrBufSize);
+        if (copyLen != 0 && !write_guest_memory_with_permissions(
+                guest_attrBuf, host_attrBuf.data(), copyLen, PROT_WRITE)) {
+            return return_with_carry_direct(EFAULT, true);
+        }
+        return result;
+    }
+
+    uint32_t activeCommon = host_attrList.commonattr;
+    size_t hostCursor = sizeof(uint32_t);
+    size_t guestCursor = sizeof(uint32_t);
+    std::vector<char> guestAttrBuf(attrBufSize, 0);
+
+    const bool hasReturnedAttrs =
+        (host_attrList.commonattr & kAttrCmnReturnedAttrsBit) != 0;
+    if (hasReturnedAttrs) {
+        if (hostValidBytes < hostCursor + sizeof(attribute_set_t)) {
+            return return_with_carry_direct(EIO, true);
+        }
+        attribute_set_t returned = {};
+        memcpy(&returned, host_attrBuf.data() + hostCursor, sizeof(returned));
+        activeCommon = returned.commonattr;
+        if (guestCursor + sizeof(returned) <= guestAttrBuf.size()) {
+            memcpy(guestAttrBuf.data() + guestCursor, &returned,
+                   sizeof(returned));
+        }
+        hostCursor += sizeof(returned);
+        guestCursor += sizeof(returned);
+    }
+
+    const size_t actualTimespecCount = CountCommonTimespecs(activeCommon);
+    const size_t delta = actualTimespecCount *
+        (sizeof(struct timespec) - sizeof(timespec_32));
+    if (delta == 0) {
+        const size_t copyLen = std::min(hostValidBytes, attrBufSize);
+        if (copyLen != 0 && !write_guest_memory_with_permissions(
+                guest_attrBuf, host_attrBuf.data(), copyLen, PROT_WRITE)) {
+            return return_with_carry_direct(EFAULT, true);
+        }
+        return result;
+    }
+
+    for (const AttrCmnFieldInfo &field : kAttrCmnFields) {
+        if ((activeCommon & field.bit) == 0) {
+            continue;
+        }
+        if (hostCursor + field.hostSize > hostValidBytes) {
+            break;
+        }
+        if (field.isTimespec) {
+            struct timespec ts = {};
+            memcpy(&ts, host_attrBuf.data() + hostCursor, sizeof(ts));
+            timespec_32 ts32 = {
+                static_cast<int>(ts.tv_sec),
+                static_cast<int>(ts.tv_nsec),
+            };
+            if (guestCursor + sizeof(ts32) <= guestAttrBuf.size()) {
+                memcpy(guestAttrBuf.data() + guestCursor, &ts32, sizeof(ts32));
+            }
+            hostCursor += sizeof(ts);
+            guestCursor += sizeof(ts32);
+        } else if (field.isAttrRef) {
+            struct attrreference ref = {};
+            memcpy(&ref, host_attrBuf.data() + hostCursor, sizeof(ref));
+            if (ref.attr_length != 0) {
+                const int64_t adjusted =
+                    static_cast<int64_t>(ref.attr_dataoffset) +
+                    static_cast<int64_t>(hostCursor - guestCursor) -
+                    static_cast<int64_t>(delta);
+                ref.attr_dataoffset = static_cast<int32_t>(adjusted);
+            }
+            if (guestCursor + sizeof(ref) <= guestAttrBuf.size()) {
+                memcpy(guestAttrBuf.data() + guestCursor, &ref, sizeof(ref));
+            }
+            hostCursor += sizeof(ref);
+            guestCursor += sizeof(ref);
+        } else {
+            if (guestCursor + field.hostSize <= guestAttrBuf.size()) {
+                memcpy(guestAttrBuf.data() + guestCursor,
+                       host_attrBuf.data() + hostCursor, field.hostSize);
+            }
+            hostCursor += field.hostSize;
+            guestCursor += field.hostSize;
+        }
+    }
+
+    // Copy any trailing non-common fixed attributes and variable-length data.
+    if (hostCursor < hostValidBytes && guestCursor < guestAttrBuf.size()) {
+        const size_t remainingHost = hostValidBytes - hostCursor;
+        const size_t remainingGuest = guestAttrBuf.size() - guestCursor;
+        const size_t copyRemaining = std::min(remainingHost, remainingGuest);
+        memcpy(guestAttrBuf.data() + guestCursor,
+               host_attrBuf.data() + hostCursor, copyRemaining);
+        guestCursor += copyRemaining;
+    }
+
+    const uint32_t guestTotalLen = static_cast<uint32_t>(
+        hostValidBytes >= delta ? (hostValidBytes - delta) : guestCursor);
+    if (guestAttrBuf.size() >= sizeof(guestTotalLen)) {
+        memcpy(guestAttrBuf.data(), &guestTotalLen, sizeof(guestTotalLen));
+    }
+
+    const size_t writeLen = std::min<size_t>(guestTotalLen, attrBufSize);
+    if (writeLen != 0 && !write_guest_memory_with_permissions(
+            guest_attrBuf, guestAttrBuf.data(), writeLen, PROT_WRITE)) {
+        return return_with_carry_direct(EFAULT, true);
+    }
     return result;
 }
 
@@ -2150,25 +2427,34 @@ guest_mach_msg_trap(u32 guest_msg,
                 host_header->msgh_request_port, request->flavor,
                 request->old_stateCnt);
             const bool validStateRequest =
-                (request->flavor == ARM_THREAD_STATE ||
-                 request->flavor == ARM_THREAD_STATE32) &&
-                request->old_stateCnt >= 17 &&
+                ((request->flavor == ARM_THREAD_STATE ||
+                  request->flavor == ARM_THREAD_STATE32) &&
+                 request->old_stateCnt >= 17) ||
+                (request->flavor == ARM_VFP_STATE &&
+                 request->old_stateCnt >= 65);
+            const bool validStateCount =
+                validStateRequest &&
                 request->old_stateCnt <=
-                        sizeof(reply->old_state) /
-                            sizeof(reply->old_state[0]);
-            if (validStateRequest &&
-                    rcv_size < MinimumSuccessReplySize) {
-                host_header->msgh_size = MinimumSuccessReplySize;
+                    sizeof(reply->old_state) /
+                        sizeof(reply->old_state[0]);
+            const mach_msg_size_t minReplySize =
+                request->flavor == ARM_VFP_STATE
+                    ? static_cast<mach_msg_size_t>(
+                        offsetof(ThreadGetStateReply32, old_state) +
+                        65 * sizeof(reply->old_state[0]))
+                    : MinimumSuccessReplySize;
+            if (validStateCount && rcv_size < minReplySize) {
+                host_header->msgh_size = minReplySize;
                 result = MACH_RCV_TOO_LARGE;
                 break;
             }
-            if (!validStateRequest &&
+            if (!validStateCount &&
                     rcv_size < sizeof(mig_reply_error_t)) {
                 host_header->msgh_size = sizeof(mig_reply_error_t);
                 result = MACH_RCV_TOO_LARGE;
                 break;
             }
-            if (validStateRequest) {
+            if (validStateCount) {
                 stateCount = request->old_stateCnt;
                 kr = CopyGuestThreadState(
                     host_header->msgh_request_port,
@@ -2200,6 +2486,471 @@ guest_mach_msg_trap(u32 guest_msg,
             reply->RetCode = KERN_SUCCESS;
             reply->old_stateCnt = stateCount;
             host_header->msgh_size = replySize;
+            break;
+        }
+        case 3604: { // thread_set_state
+            struct __attribute__((packed, aligned(4)))
+                ThreadSetStateHeader32 {
+                mach_msg_header_t Head;
+                NDR_record_t NDR;
+                thread_state_flavor_t flavor;
+                mach_msg_type_number_t new_stateCnt;
+            };
+            static_assert(sizeof(ThreadSetStateHeader32) == 40,
+                "unexpected 32-bit thread_set_state header layout");
+            if (rcv_size < sizeof(mig_reply_error_t)) {
+                host_header->msgh_size = sizeof(mig_reply_error_t);
+                result = MACH_RCV_TOO_LARGE;
+                break;
+            }
+            kern_return_t kr = MIG_BAD_ARGUMENTS;
+            if (send_size >= sizeof(ThreadSetStateHeader32) &&
+                    (request_bits & MACH_MSGH_BITS_COMPLEX) == 0) {
+                ThreadSetStateHeader32 req = {};
+                memcpy(&req, host_msg, sizeof(req));
+                if (req.new_stateCnt <= 144 &&
+                        send_size == sizeof(ThreadSetStateHeader32) +
+                            req.new_stateCnt * sizeof(u32) &&
+                        memcmp(&req.NDR, &NDR_record, sizeof(NDR_record)) == 0) {
+                    const u32 *stateWords = reinterpret_cast<const u32 *>(
+                        host_msg + sizeof(ThreadSetStateHeader32));
+                    kr = SetGuestThreadState(
+                        req.Head.msgh_request_port, req.flavor,
+                        stateWords, req.new_stateCnt);
+                }
+            }
+            auto *reply = reinterpret_cast<mig_reply_error_t *>(host_header);
+            reply->NDR = NDR_record;
+            reply->RetCode = kr;
+            host_header->msgh_size = sizeof(*reply);
+            break;
+        }
+        case 3805: // vm_region
+        case 3821: { // vm_region_64
+            const bool is64 = host_header->msgh_id == 3821;
+            struct __attribute__((packed, aligned(4))) VmRegionReq32 {
+                mach_msg_header_t Head;
+                NDR_record_t NDR;
+                u32 address;
+                vm_region_flavor_t flavor;
+                mach_msg_type_number_t infoCnt;
+            };
+            struct __attribute__((packed, aligned(4))) VmRegionBasicInfo32 {
+                vm_prot_t protection;
+                vm_prot_t max_protection;
+                vm_inherit_t inheritance;
+                boolean_t shared;
+                boolean_t reserved;
+                u32 offset;
+                vm_behavior_t behavior;
+                uint16_t user_wired_count;
+                uint16_t pad;
+            };
+            struct __attribute__((packed, aligned(4))) VmRegionBasicInfo64 {
+                vm_prot_t protection;
+                vm_prot_t max_protection;
+                vm_inherit_t inheritance;
+                boolean_t shared;
+                boolean_t reserved;
+                uint64_t offset;
+                vm_behavior_t behavior;
+                uint16_t user_wired_count;
+                uint16_t pad;
+            };
+            struct __attribute__((packed, aligned(4))) VmRegionReplyHeader32 {
+                mach_msg_header_t Head;
+                mach_msg_body_t Body;
+                mach_msg_port_descriptor_t object_name;
+                NDR_record_t NDR;
+                kern_return_t RetCode;
+                u32 address;
+                u32 size;
+                mach_msg_type_number_t infoCnt;
+            };
+            static_assert(sizeof(VmRegionReq32) == 44);
+            static_assert(sizeof(VmRegionBasicInfo32) == 32);
+            static_assert(sizeof(VmRegionBasicInfo64) == 36);
+            static_assert(sizeof(VmRegionReplyHeader32) == 64);
+
+            const auto writeErr = [&](kern_return_t err) {
+                if (rcv_size < sizeof(mig_reply_error_t)) {
+                    host_header->msgh_size = sizeof(mig_reply_error_t);
+                    result = MACH_RCV_TOO_LARGE;
+                    return;
+                }
+                auto *error = reinterpret_cast<mig_reply_error_t *>(host_header);
+                host_header->msgh_size = sizeof(*error);
+                error->NDR = NDR_record;
+                error->RetCode = err;
+            };
+
+            if (send_size != sizeof(VmRegionReq32) ||
+                    (request_bits & MACH_MSGH_BITS_COMPLEX) != 0) {
+                writeErr(MIG_BAD_ARGUMENTS);
+                break;
+            }
+            VmRegionReq32 req = {};
+            memcpy(&req, host_msg, sizeof(req));
+            if (req.Head.msgh_request_port != mach_task_self()) {
+                writeErr(KERN_INVALID_ARGUMENT);
+                break;
+            }
+
+            const u32 infoWords = is64 ? 9u : 8u;
+            const u32 outWords = std::min<u32>(req.infoCnt, infoWords);
+            const mach_msg_size_t replySize =
+                static_cast<mach_msg_size_t>(
+                    sizeof(VmRegionReplyHeader32) + outWords * sizeof(u32));
+            if (rcv_size < replySize) {
+                host_header->msgh_size = replySize;
+                result = MACH_RCV_TOO_LARGE;
+                break;
+            }
+
+            u32 regionStart = 0;
+            u32 regionSize = 0;
+            vm_prot_t regionProt = VM_PROT_NONE;
+            {
+                std::lock_guard<std::recursive_mutex> lock(guestVmMutex);
+                khash_t(memory) *memory = sharedHandle.memory;
+                if (memory == nullptr) {
+                    writeErr(KERN_INVALID_ADDRESS);
+                    break;
+                }
+                const u64 alignedQuery = req.address & ~u64(DYN_PAGE_MASK);
+                bool found = false;
+                u64 bestPage = UINT64_MAX;
+                int bestPerms = 0;
+                for (khiter_t it = kh_begin(memory); it != kh_end(memory); ++it) {
+                    if (!kh_exist(memory, it)) continue;
+                    const t_memory_page page = kh_value(memory, it);
+                    if (page == nullptr || page->addr == nullptr) continue;
+                    const u64 addr = kh_key(memory, it);
+                    if (addr >= alignedQuery && addr < bestPage) {
+                        bestPage = addr;
+                        bestPerms = page->perms;
+                        found = true;
+                        if (addr == alignedQuery) break;
+                    }
+                }
+                if (!found || bestPage > UINT32_MAX) {
+                    writeErr(KERN_INVALID_ADDRESS);
+                    break;
+                }
+                u64 start = bestPage;
+                if (start == alignedQuery) {
+                    while (start >= DYN_PAGE_SIZE) {
+                        const u64 prev = start - DYN_PAGE_SIZE;
+                        const khiter_t it = kh_get(memory, memory, prev);
+                        if (it == kh_end(memory)) break;
+                        const t_memory_page page = kh_value(memory, it);
+                        if (page == nullptr || page->addr == nullptr ||
+                                page->perms != bestPerms) {
+                            break;
+                        }
+                        start = prev;
+                    }
+                }
+                u64 end = bestPage + DYN_PAGE_SIZE;
+                while (end < (UINT64_C(1) << 32)) {
+                    const khiter_t it = kh_get(memory, memory, end);
+                    if (it == kh_end(memory)) break;
+                    const t_memory_page page = kh_value(memory, it);
+                    if (page == nullptr || page->addr == nullptr ||
+                            page->perms != bestPerms) {
+                        break;
+                    }
+                    end += DYN_PAGE_SIZE;
+                }
+                regionStart = static_cast<u32>(start);
+                regionSize = static_cast<u32>(end - start);
+                regionProt = bestPerms & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+            }
+
+            auto *reply = reinterpret_cast<VmRegionReplyHeader32 *>(host_msg);
+            host_header->msgh_bits |= MACH_MSGH_BITS_COMPLEX;
+            host_header->msgh_size = replySize;
+            reply->Body.msgh_descriptor_count = 1;
+            reply->object_name = {};
+            reply->object_name.name = MACH_PORT_NULL;
+            reply->object_name.disposition = MACH_MSG_TYPE_MOVE_SEND;
+            reply->object_name.type = MACH_MSG_PORT_DESCRIPTOR;
+            reply->NDR = NDR_record;
+            reply->RetCode = KERN_SUCCESS;
+            reply->address = regionStart;
+            reply->size = regionSize;
+            reply->infoCnt = outWords;
+            if (is64) {
+                VmRegionBasicInfo64 info = {};
+                info.protection = regionProt;
+                info.max_protection = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
+                info.inheritance = VM_INHERIT_DEFAULT;
+                info.behavior = VM_BEHAVIOR_DEFAULT;
+                memcpy(reply + 1, &info, outWords * sizeof(u32));
+            } else {
+                VmRegionBasicInfo32 info = {};
+                info.protection = regionProt;
+                info.max_protection = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
+                info.inheritance = VM_INHERIT_DEFAULT;
+                info.behavior = VM_BEHAVIOR_DEFAULT;
+                memcpy(reply + 1, &info, outWords * sizeof(u32));
+            }
+            break;
+        }
+        case 3816: // vm_region_recurse
+        case 3822: { // vm_region_recurse_64
+            const bool is64 = host_header->msgh_id == 3822;
+            struct __attribute__((packed, aligned(4))) VmRegionRecurseReq32 {
+                mach_msg_header_t Head;
+                NDR_record_t NDR;
+                u32 address;
+                natural_t nesting_depth;
+                mach_msg_type_number_t infoCnt;
+            };
+            struct __attribute__((packed, aligned(4))) VmRegionRecurseReplyHeader32 {
+                mach_msg_header_t Head;
+                NDR_record_t NDR;
+                kern_return_t RetCode;
+                u32 address;
+                u32 size;
+                natural_t nesting_depth;
+                mach_msg_type_number_t infoCnt;
+            };
+            struct __attribute__((packed, aligned(4))) VmRegionSubmapInfo32 {
+                vm_prot_t protection;
+                vm_prot_t max_protection;
+                vm_inherit_t inheritance;
+                u32 offset;
+                uint32_t user_tag;
+                uint32_t pages_resident;
+                uint32_t pages_shared_now_private;
+                uint32_t pages_swapped_out;
+                uint32_t pages_dirtied;
+                uint32_t ref_count;
+                uint16_t shadow_depth;
+                uint8_t external_pager;
+                uint8_t share_mode;
+                boolean_t is_submap;
+                vm_behavior_t behavior;
+                uint32_t object_id;
+                uint16_t user_wired_count;
+                uint16_t pad;
+                uint32_t pages_reusable;
+            };
+            struct __attribute__((packed, aligned(4))) VmRegionSubmapInfo64 {
+                vm_prot_t protection;
+                vm_prot_t max_protection;
+                vm_inherit_t inheritance;
+                uint64_t offset;
+                uint32_t user_tag;
+                uint32_t pages_resident;
+                uint32_t pages_shared_now_private;
+                uint32_t pages_swapped_out;
+                uint32_t pages_dirtied;
+                uint32_t ref_count;
+                uint16_t shadow_depth;
+                uint8_t external_pager;
+                uint8_t share_mode;
+                boolean_t is_submap;
+                vm_behavior_t behavior;
+                uint32_t object_id;
+                uint16_t user_wired_count;
+                uint16_t pad;
+                uint32_t pages_reusable;
+                uint64_t object_id_full;
+            };
+            struct __attribute__((packed, aligned(4))) VmRegionSubmapShortInfo32 {
+                vm_prot_t protection;
+                vm_prot_t max_protection;
+                vm_inherit_t inheritance;
+                u32 offset;
+                uint32_t user_tag;
+                uint32_t ref_count;
+                uint16_t shadow_depth;
+                uint8_t external_pager;
+                uint8_t share_mode;
+                boolean_t is_submap;
+                vm_behavior_t behavior;
+                uint32_t object_id;
+                uint16_t user_wired_count;
+                uint16_t pad;
+            };
+            struct __attribute__((packed, aligned(4))) VmRegionSubmapShortInfo64 {
+                vm_prot_t protection;
+                vm_prot_t max_protection;
+                vm_inherit_t inheritance;
+                uint64_t offset;
+                uint32_t user_tag;
+                uint32_t ref_count;
+                uint16_t shadow_depth;
+                uint8_t external_pager;
+                uint8_t share_mode;
+                boolean_t is_submap;
+                vm_behavior_t behavior;
+                uint32_t object_id;
+                uint16_t user_wired_count;
+                uint16_t pad;
+            };
+            static_assert(sizeof(VmRegionRecurseReq32) == 44);
+            static_assert(sizeof(VmRegionRecurseReplyHeader32) == 52);
+            static_assert(sizeof(VmRegionSubmapInfo32) == 64);
+            static_assert(sizeof(VmRegionSubmapInfo64) == 76);
+            static_assert(sizeof(VmRegionSubmapShortInfo32) == 44);
+            static_assert(sizeof(VmRegionSubmapShortInfo64) == 48);
+
+            const auto writeErr = [&](kern_return_t err) {
+                if (rcv_size < sizeof(mig_reply_error_t)) {
+                    host_header->msgh_size = sizeof(mig_reply_error_t);
+                    result = MACH_RCV_TOO_LARGE;
+                    return;
+                }
+                auto *error = reinterpret_cast<mig_reply_error_t *>(host_header);
+                host_header->msgh_size = sizeof(*error);
+                error->NDR = NDR_record;
+                error->RetCode = err;
+            };
+
+            if (send_size != sizeof(VmRegionRecurseReq32) ||
+                    (request_bits & MACH_MSGH_BITS_COMPLEX) != 0) {
+                writeErr(MIG_BAD_ARGUMENTS);
+                break;
+            }
+            VmRegionRecurseReq32 req = {};
+            memcpy(&req, host_msg, sizeof(req));
+            if (req.Head.msgh_request_port != mach_task_self()) {
+                writeErr(KERN_INVALID_ARGUMENT);
+                break;
+            }
+
+            const u32 shortWords = is64 ? 12u : 11u;
+            const u32 fullWords = is64 ? 19u : 16u;
+            const bool useShort = req.infoCnt <= shortWords;
+            const u32 outWords = std::min<u32>(req.infoCnt, useShort ? shortWords : fullWords);
+            const mach_msg_size_t replySize =
+                static_cast<mach_msg_size_t>(
+                    sizeof(VmRegionRecurseReplyHeader32) + outWords * sizeof(u32));
+            if (rcv_size < replySize) {
+                host_header->msgh_size = replySize;
+                result = MACH_RCV_TOO_LARGE;
+                break;
+            }
+
+            u32 regionStart = 0;
+            u32 regionSize = 0;
+            vm_prot_t regionProt = VM_PROT_NONE;
+            {
+                std::lock_guard<std::recursive_mutex> lock(guestVmMutex);
+                khash_t(memory) *memory = sharedHandle.memory;
+                if (memory == nullptr) {
+                    writeErr(KERN_INVALID_ADDRESS);
+                    break;
+                }
+                const u64 alignedQuery = req.address & ~u64(DYN_PAGE_MASK);
+                bool found = false;
+                u64 bestPage = UINT64_MAX;
+                int bestPerms = 0;
+                for (khiter_t it = kh_begin(memory); it != kh_end(memory); ++it) {
+                    if (!kh_exist(memory, it)) continue;
+                    const t_memory_page page = kh_value(memory, it);
+                    if (page == nullptr || page->addr == nullptr) continue;
+                    const u64 addr = kh_key(memory, it);
+                    if (addr >= alignedQuery && addr < bestPage) {
+                        bestPage = addr;
+                        bestPerms = page->perms;
+                        found = true;
+                        if (addr == alignedQuery) break;
+                    }
+                }
+                if (!found || bestPage > UINT32_MAX) {
+                    writeErr(KERN_INVALID_ADDRESS);
+                    break;
+                }
+                u64 start = bestPage;
+                if (start == alignedQuery) {
+                    while (start >= DYN_PAGE_SIZE) {
+                        const u64 prev = start - DYN_PAGE_SIZE;
+                        const khiter_t it = kh_get(memory, memory, prev);
+                        if (it == kh_end(memory)) break;
+                        const t_memory_page page = kh_value(memory, it);
+                        if (page == nullptr || page->addr == nullptr ||
+                                page->perms != bestPerms) {
+                            break;
+                        }
+                        start = prev;
+                    }
+                }
+                u64 end = bestPage + DYN_PAGE_SIZE;
+                while (end < (UINT64_C(1) << 32)) {
+                    const khiter_t it = kh_get(memory, memory, end);
+                    if (it == kh_end(memory)) break;
+                    const t_memory_page page = kh_value(memory, it);
+                    if (page == nullptr || page->addr == nullptr ||
+                            page->perms != bestPerms) {
+                        break;
+                    }
+                    end += DYN_PAGE_SIZE;
+                }
+                regionStart = static_cast<u32>(start);
+                regionSize = static_cast<u32>(end - start);
+                regionProt = bestPerms & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+            }
+
+            const uint32_t pageCount = regionSize / static_cast<uint32_t>(DYN_PAGE_SIZE);
+            auto *reply = reinterpret_cast<VmRegionRecurseReplyHeader32 *>(host_msg);
+            host_header->msgh_size = replySize;
+            reply->NDR = NDR_record;
+            reply->RetCode = KERN_SUCCESS;
+            reply->address = regionStart;
+            reply->size = regionSize;
+            reply->nesting_depth = req.nesting_depth;
+            reply->infoCnt = outWords;
+            if (is64) {
+                if (useShort) {
+                    VmRegionSubmapShortInfo64 info = {};
+                    info.protection = regionProt;
+                    info.max_protection = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
+                    info.inheritance = VM_INHERIT_DEFAULT;
+                    info.ref_count = 1;
+                    info.share_mode = SM_PRIVATE;
+                    info.is_submap = FALSE;
+                    info.behavior = VM_BEHAVIOR_DEFAULT;
+                    memcpy(reply + 1, &info, outWords * sizeof(u32));
+                } else {
+                    VmRegionSubmapInfo64 info = {};
+                    info.protection = regionProt;
+                    info.max_protection = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
+                    info.inheritance = VM_INHERIT_DEFAULT;
+                    info.pages_resident = pageCount;
+                    info.ref_count = 1;
+                    info.share_mode = SM_PRIVATE;
+                    info.is_submap = FALSE;
+                    info.behavior = VM_BEHAVIOR_DEFAULT;
+                    memcpy(reply + 1, &info, outWords * sizeof(u32));
+                }
+            } else {
+                if (useShort) {
+                    VmRegionSubmapShortInfo32 info = {};
+                    info.protection = regionProt;
+                    info.max_protection = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
+                    info.inheritance = VM_INHERIT_DEFAULT;
+                    info.ref_count = 1;
+                    info.share_mode = SM_PRIVATE;
+                    info.is_submap = FALSE;
+                    info.behavior = VM_BEHAVIOR_DEFAULT;
+                    memcpy(reply + 1, &info, outWords * sizeof(u32));
+                } else {
+                    VmRegionSubmapInfo32 info = {};
+                    info.protection = regionProt;
+                    info.max_protection = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
+                    info.inheritance = VM_INHERIT_DEFAULT;
+                    info.pages_resident = pageCount;
+                    info.ref_count = 1;
+                    info.share_mode = SM_PRIVATE;
+                    info.is_submap = FALSE;
+                    info.behavior = VM_BEHAVIOR_DEFAULT;
+                    memcpy(reply + 1, &info, outWords * sizeof(u32));
+                }
+            }
             break;
         }
         case 3612: { // thread_info
@@ -2613,6 +3364,8 @@ guest_mach_msg_trap(u32 guest_msg,
             return result;
         }
         default:
+            if(HandleGuestBootstrapMachMessage(host_header, send_size, rcv_size,
+                    request_bits, &result)) break;
             if(HandleGuestExceptionPortMessage(host_header, send_size, rcv_size,
                     request_bits, &result)) break;
             if(HandleGuestSimpleMachMessage(host_header, send_size, rcv_size,
@@ -2744,29 +3497,385 @@ int guest_lstat(u32 guest_path, u32 guest_buf) {
     return return_with_carry(result, result != 0);
 }
 
+static void SanitizeGuestStatfs64(struct statfs &buf) {
+    // Sanitize host container/sandbox paths in mount strings.
+    char guestMountPath[PATH_MAX] = {};
+    if (strcmp(buf.f_mntonname, "/") != 0) {
+        if (sharedHandle.fs != nullptr &&
+                sharedHandle.fs->pathHostToGuest(buf.f_mntonname, guestMountPath) &&
+                guestMountPath[0] != '\0') {
+            strlcpy(buf.f_mntonname, guestMountPath, sizeof(buf.f_mntonname));
+        } else {
+            strlcpy(buf.f_mntonname, "/private/var/mobile", sizeof(buf.f_mntonname));
+        }
+    }
+    if (strstr(buf.f_mntfromname, "Container") != nullptr ||
+            strstr(buf.f_mntfromname, "container") != nullptr ||
+            buf.f_mntfromname[0] == '\0') {
+        strlcpy(buf.f_mntfromname, "/dev/disk0s1s2", sizeof(buf.f_mntfromname));
+    }
+
+    // Clamp block counts so 32-bit byte calculations never overflow.
+    const uint64_t bsize = buf.f_bsize > 0 ? buf.f_bsize : 4096ULL;
+    const uint64_t maxBlocks = std::max<uint64_t>(1ULL, 0x7fffffffULL / bsize);
+    if (buf.f_blocks > maxBlocks) buf.f_blocks = maxBlocks;
+    if (buf.f_bfree > buf.f_blocks) buf.f_bfree = buf.f_blocks;
+    if (buf.f_bavail > buf.f_bfree) buf.f_bavail = buf.f_bfree;
+}
+
+struct __attribute__((aligned(4))) User32Stat {
+    dev_t st_dev;
+    uint32_t st_ino;
+    mode_t st_mode;
+    nlink_t st_nlink;
+    uid_t st_uid;
+    gid_t st_gid;
+    dev_t st_rdev;
+    timespec_32 st_atimespec;
+    timespec_32 st_mtimespec;
+    timespec_32 st_ctimespec;
+    int64_t st_size;
+    int64_t st_blocks;
+    blksize_t st_blksize;
+    uint32_t st_flags;
+    uint32_t st_gen;
+    int32_t st_lspare;
+    int64_t st_qspare[2];
+};
+static_assert(offsetof(User32Stat, st_ino) == 4);
+static_assert(offsetof(User32Stat, st_size) == 48);
+static_assert(sizeof(User32Stat) == 96);
+
+static void CopyHostStatToLegacy32(const struct stat &src, User32Stat &dst) {
+    dst = {};
+    dst.st_dev = src.st_dev;
+    dst.st_ino = static_cast<uint32_t>(src.st_ino);
+    dst.st_mode = src.st_mode;
+    dst.st_nlink = src.st_nlink;
+    dst.st_uid = src.st_uid;
+    dst.st_gid = src.st_gid;
+    dst.st_rdev = src.st_rdev;
+    dst.st_atimespec = {static_cast<int>(src.st_atimespec.tv_sec),
+                        static_cast<int>(src.st_atimespec.tv_nsec)};
+    dst.st_mtimespec = {static_cast<int>(src.st_mtimespec.tv_sec),
+                        static_cast<int>(src.st_mtimespec.tv_nsec)};
+    dst.st_ctimespec = {static_cast<int>(src.st_ctimespec.tv_sec),
+                        static_cast<int>(src.st_ctimespec.tv_nsec)};
+    dst.st_size = src.st_size;
+    dst.st_blocks = src.st_blocks;
+    dst.st_blksize = src.st_blksize;
+    dst.st_flags = src.st_flags;
+    dst.st_gen = src.st_gen;
+}
+
+int guest_stat(u32 guest_path, u32 guest_buf) {
+    char host_path[PATH_MAX];
+    const int path_error = LC32GuestPathToHost(guest_path, host_path);
+    if (path_error != 0) {
+        return return_with_carry_direct(path_error, true);
+    }
+    struct stat host_buf = {};
+    const int result = stat(host_path, &host_buf);
+    if (result == 0) {
+        User32Stat guest_stat_buf = {};
+        CopyHostStatToLegacy32(host_buf, guest_stat_buf);
+        if (!write_guest_memory_with_permissions(
+                guest_buf, &guest_stat_buf, sizeof(guest_stat_buf), PROT_WRITE)) {
+            return return_with_carry_direct(EFAULT, true);
+        }
+    }
+    return return_with_carry(result, result != 0);
+}
+
+int guest_fstat_legacy(int fildes, u32 guest_buf) {
+    struct stat host_buf = {};
+    const int result = fstat(fildes, &host_buf);
+    if (result == 0) {
+        User32Stat guest_stat_buf = {};
+        CopyHostStatToLegacy32(host_buf, guest_stat_buf);
+        if (!write_guest_memory_with_permissions(
+                guest_buf, &guest_stat_buf, sizeof(guest_stat_buf), PROT_WRITE)) {
+            return return_with_carry_direct(EFAULT, true);
+        }
+    }
+    return return_with_carry(result, result != 0);
+}
+
+int guest_lstat_legacy(u32 guest_path, u32 guest_buf) {
+    char host_path[PATH_MAX];
+    const int path_error = LC32GuestPathToHost(guest_path, host_path);
+    if (path_error != 0) {
+        return return_with_carry_direct(path_error, true);
+    }
+    struct stat host_buf = {};
+    const int result = lstat(host_path, &host_buf);
+    if (result == 0) {
+        User32Stat guest_stat_buf = {};
+        CopyHostStatToLegacy32(host_buf, guest_stat_buf);
+        if (!write_guest_memory_with_permissions(
+                guest_buf, &guest_stat_buf, sizeof(guest_stat_buf), PROT_WRITE)) {
+            return return_with_carry_direct(EFAULT, true);
+        }
+    }
+    return return_with_carry(result, result != 0);
+}
+
+struct Statfs32 {
+    int16_t f_otype;
+    int16_t f_oflags;
+    int32_t f_bsize;
+    int32_t f_iosize;
+    int32_t f_blocks;
+    int32_t f_bfree;
+    int32_t f_bavail;
+    int32_t f_files;
+    int32_t f_ffree;
+    fsid_t f_fsid;
+    uid_t f_owner;
+    int16_t f_reserved1;
+    int16_t f_type;
+    int32_t f_flags;
+    int32_t f_reserved2[2];
+    char f_fstypename[16];
+    char f_mntonname[90];
+    char f_mntfromname[90];
+    char f_reserved3;
+    int32_t f_reserved4[4];
+};
+static_assert(offsetof(Statfs32, f_reserved4) == 260);
+static_assert(sizeof(Statfs32) == 276);
+
+static void CopyStatfs64ToLegacy32(const struct statfs &src, Statfs32 &dst) {
+    dst = {};
+    dst.f_otype = static_cast<int16_t>(src.f_type);
+    dst.f_oflags = static_cast<int16_t>(src.f_flags);
+    dst.f_bsize = static_cast<int32_t>(src.f_bsize);
+    dst.f_iosize = src.f_iosize;
+    dst.f_blocks = static_cast<int32_t>(std::min<uint64_t>(src.f_blocks, INT32_MAX));
+    dst.f_bfree = static_cast<int32_t>(std::min<uint64_t>(src.f_bfree, INT32_MAX));
+    dst.f_bavail = static_cast<int32_t>(std::min<uint64_t>(src.f_bavail, INT32_MAX));
+    dst.f_files = static_cast<int32_t>(std::min<uint64_t>(src.f_files, INT32_MAX));
+    dst.f_ffree = static_cast<int32_t>(std::min<uint64_t>(src.f_ffree, INT32_MAX));
+    dst.f_fsid = src.f_fsid;
+    dst.f_owner = src.f_owner;
+    dst.f_type = static_cast<int16_t>(src.f_type);
+    dst.f_flags = static_cast<int32_t>(src.f_flags);
+    strlcpy(dst.f_fstypename, src.f_fstypename, sizeof(dst.f_fstypename));
+    strlcpy(dst.f_mntonname, src.f_mntonname, sizeof(dst.f_mntonname));
+    strlcpy(dst.f_mntfromname, src.f_mntfromname, sizeof(dst.f_mntfromname));
+}
+
+int guest_getdirentries(int fd, u32 guest_buf, u32 nbytes, u32 guest_basep) {
+    constexpr size_t maximumBufferSize = 128U * 1024U * 1024U;
+    const size_t bufferSize = std::min(static_cast<size_t>(nbytes), maximumBufferSize);
+    if (bufferSize != 0 && guest_buf == 0) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+
+    std::vector<char> hostBuffer;
+    std::vector<char> guestBuffer;
+    try {
+        hostBuffer.resize(bufferSize);
+        guestBuffer.resize(bufferSize);
+    } catch (const std::bad_alloc &) {
+        return return_with_carry_direct(ENOMEM, true);
+    }
+
+    off_t hostPosition = 0;
+    const int result = syscallRetCarry(
+        SYS_getdirentries64, fd,
+        hostBuffer.empty() ? nullptr : hostBuffer.data(),
+        bufferSize, &hostPosition, 0, 0, 0);
+    if (threadHandle.cpsr->hasCarry()) {
+        return result;
+    }
+    if (result < 0 || static_cast<size_t>(result) > bufferSize) {
+        return return_with_carry_direct(EIO, true);
+    }
+
+    struct __attribute__((packed, aligned(4))) LegacyDirentHeader32 {
+        uint32_t d_ino;
+        uint16_t d_reclen;
+        uint8_t d_type;
+        uint8_t d_namlen;
+    };
+    static_assert(sizeof(LegacyDirentHeader32) == 8);
+
+    size_t inOff = 0;
+    size_t outOff = 0;
+    const size_t totalIn = static_cast<size_t>(result);
+    while (inOff + offsetof(struct dirent, d_name) <= totalIn) {
+        struct dirent entryHeader = {};
+        memcpy(&entryHeader, hostBuffer.data() + inOff,
+               offsetof(struct dirent, d_name));
+        if (entryHeader.d_reclen == 0 || inOff + entryHeader.d_reclen > totalIn) {
+            break;
+        }
+        const uint8_t namlen = static_cast<uint8_t>(
+            std::min<uint16_t>(entryHeader.d_namlen, 255));
+        const size_t recLen32 = (sizeof(LegacyDirentHeader32) + namlen + 1 + 3) & ~size_t(3);
+        if (outOff + recLen32 > bufferSize) {
+            break;
+        }
+        LegacyDirentHeader32 outHeader = {
+            static_cast<uint32_t>(entryHeader.d_ino),
+            static_cast<uint16_t>(recLen32),
+            entryHeader.d_type,
+            namlen,
+        };
+        memset(guestBuffer.data() + outOff, 0, recLen32);
+        memcpy(guestBuffer.data() + outOff, &outHeader, sizeof(outHeader));
+        const size_t nameStart = inOff + offsetof(struct dirent, d_name);
+        if (nameStart + namlen <= totalIn) {
+            memcpy(guestBuffer.data() + outOff + sizeof(outHeader),
+                   hostBuffer.data() + nameStart, namlen);
+        }
+        outOff += recLen32;
+        inOff += entryHeader.d_reclen;
+    }
+
+    if (outOff != 0 && !write_guest_memory_with_permissions(
+            guest_buf, guestBuffer.data(), outOff, PROT_WRITE)) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+    if (guest_basep != 0) {
+        const int32_t basep32 = static_cast<int32_t>(hostPosition);
+        if (!write_guest_memory_with_permissions(
+                guest_basep, &basep32, sizeof(basep32), PROT_WRITE)) {
+            return return_with_carry_direct(EFAULT, true);
+        }
+    }
+    return return_with_carry_direct(static_cast<int>(outOff), false);
+}
+
 int guest_statfs64(u32 guest_path, u32 guest_buf) {
     char host_path[PATH_MAX];
     const int path_error = LC32GuestPathToHost(guest_path, host_path);
     if(path_error != 0) {
         return return_with_carry_direct(path_error, true);
     }
-    struct statfs host_buf;
+    struct statfs host_buf = {};
     int result = syscallRetCarry(
         SYS_statfs64, host_path, &host_buf, 0,0,0,0,0);
-    if(result == 0) {
+    if(!threadHandle.cpsr->hasCarry() && result == 0) {
+        SanitizeGuestStatfs64(host_buf);
         Dynarmic_mem_1write(guest_buf, sizeof(struct statfs), (char *)&host_buf);
     }
     return result;
 }
 
 int guest_fstatfs64(int fildes, u32 guest_buf) {
-    struct statfs host_buf;
+    struct statfs host_buf = {};
     int result = syscallRetCarry(
         SYS_fstatfs64, fildes, &host_buf, 0,0,0,0,0);
-    if(result == 0) {
+    if(!threadHandle.cpsr->hasCarry() && result == 0) {
+        SanitizeGuestStatfs64(host_buf);
         Dynarmic_mem_1write(guest_buf, sizeof(struct statfs), (char *)&host_buf);
     }
     return result;
+}
+
+int guest_statfs(u32 guest_path, u32 guest_buf) {
+    char host_path[PATH_MAX];
+    const int path_error = LC32GuestPathToHost(guest_path, host_path);
+    if (path_error != 0) {
+        return return_with_carry_direct(path_error, true);
+    }
+    struct statfs host_buf = {};
+    int result = syscallRetCarry(SYS_statfs64, host_path, &host_buf, 0, 0, 0, 0, 0);
+    if (!threadHandle.cpsr->hasCarry() && result == 0) {
+        SanitizeGuestStatfs64(host_buf);
+        Statfs32 guest_statfs_buf = {};
+        CopyStatfs64ToLegacy32(host_buf, guest_statfs_buf);
+        if (!write_guest_memory_with_permissions(
+                guest_buf, &guest_statfs_buf, sizeof(guest_statfs_buf), PROT_WRITE)) {
+            return return_with_carry_direct(EFAULT, true);
+        }
+    }
+    return result;
+}
+
+int guest_fstatfs(int fildes, u32 guest_buf) {
+    struct statfs host_buf = {};
+    int result = syscallRetCarry(SYS_fstatfs64, fildes, &host_buf, 0, 0, 0, 0, 0);
+    if (!threadHandle.cpsr->hasCarry() && result == 0) {
+        SanitizeGuestStatfs64(host_buf);
+        Statfs32 guest_statfs_buf = {};
+        CopyStatfs64ToLegacy32(host_buf, guest_statfs_buf);
+        if (!write_guest_memory_with_permissions(
+                guest_buf, &guest_statfs_buf, sizeof(guest_statfs_buf), PROT_WRITE)) {
+            return return_with_carry_direct(EFAULT, true);
+        }
+    }
+    return result;
+}
+
+int guest_msync(u32 guest_addr, size_t len, int flags) {
+    (void)flags;
+    if (!GuestAddressRangeIsValid32(guest_addr, len)) {
+        return return_with_carry_direct(ENOMEM, true);
+    }
+    if (len == 0) {
+        return return_with_carry_direct(0, false);
+    }
+    if ((guest_addr & DYN_PAGE_MASK) != 0) {
+        return return_with_carry_direct(EINVAL, true);
+    }
+    return return_with_carry_direct(0, false);
+}
+
+int guest_getrusage(int who, u32 guest_rusage) {
+    if (guest_rusage == 0) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+    struct rusage host_usage = {};
+    if (::getrusage(who, &host_usage) == -1) {
+        return return_with_carry_direct(errno != 0 ? errno : EINVAL, true);
+    }
+    struct Rusage32 {
+        timeval_32 ru_utime;
+        timeval_32 ru_stime;
+        int32_t ru_maxrss;
+        int32_t ru_ixrss;
+        int32_t ru_idrss;
+        int32_t ru_isrss;
+        int32_t ru_minflt;
+        int32_t ru_majflt;
+        int32_t ru_nswap;
+        int32_t ru_inblock;
+        int32_t ru_oublock;
+        int32_t ru_msgsnd;
+        int32_t ru_msgrcv;
+        int32_t ru_nsignals;
+        int32_t ru_nvcsw;
+        int32_t ru_nivcsw;
+    };
+    static_assert(sizeof(Rusage32) == 72, "ARM32 struct rusage must be 72 bytes");
+    Rusage32 out = {
+        {static_cast<int32_t>(host_usage.ru_utime.tv_sec),
+         static_cast<int32_t>(host_usage.ru_utime.tv_usec)},
+        {static_cast<int32_t>(host_usage.ru_stime.tv_sec),
+         static_cast<int32_t>(host_usage.ru_stime.tv_usec)},
+        static_cast<int32_t>(host_usage.ru_maxrss),
+        static_cast<int32_t>(host_usage.ru_ixrss),
+        static_cast<int32_t>(host_usage.ru_idrss),
+        static_cast<int32_t>(host_usage.ru_isrss),
+        static_cast<int32_t>(host_usage.ru_minflt),
+        static_cast<int32_t>(host_usage.ru_majflt),
+        static_cast<int32_t>(host_usage.ru_nswap),
+        static_cast<int32_t>(host_usage.ru_inblock),
+        static_cast<int32_t>(host_usage.ru_oublock),
+        static_cast<int32_t>(host_usage.ru_msgsnd),
+        static_cast<int32_t>(host_usage.ru_msgrcv),
+        static_cast<int32_t>(host_usage.ru_nsignals),
+        static_cast<int32_t>(host_usage.ru_nvcsw),
+        static_cast<int32_t>(host_usage.ru_nivcsw),
+    };
+    if (!write_guest_memory_with_permissions(
+            guest_rusage, &out, sizeof(out), PROT_WRITE)) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+    return return_with_carry_direct(0, false);
 }
 
 u32 guest_bsdthread_thread_start;
@@ -4252,6 +5361,197 @@ ssize_t guest_sendmsg(int NR, int socket,
     return result;
 }
 
+ssize_t guest_recvmsg(int NR, int socket,
+        u32 guest_message_address, int flags) {
+    GuestMsghdr32 guest_message = {};
+    if (guest_message_address == 0 ||
+            !read_guest_memory_with_permissions(
+                guest_message_address, &guest_message,
+                sizeof(guest_message), PROT_READ)) {
+        return static_cast<ssize_t>(
+            return_with_carry_direct(EFAULT, true));
+    }
+
+    constexpr int32_t maximum_iov_count = 1024;
+    if (guest_message.iovCount < 0 ||
+            guest_message.iovCount > maximum_iov_count) {
+        return static_cast<ssize_t>(
+            return_with_carry_direct(EMSGSIZE, true));
+    }
+
+    std::vector<GuestIovec32> guest_iov;
+    std::vector<iovec> host_iov;
+    std::vector<std::vector<char>> host_payloads;
+    try {
+        guest_iov.resize(static_cast<size_t>(guest_message.iovCount));
+        host_iov.resize(static_cast<size_t>(guest_message.iovCount));
+        host_payloads.resize(static_cast<size_t>(guest_message.iovCount));
+    } catch (const std::exception &) {
+        return static_cast<ssize_t>(
+            return_with_carry_direct(ENOMEM, true));
+    }
+    if (!guest_iov.empty() &&
+            (guest_message.iov == 0 ||
+             !read_guest_memory_with_permissions(
+                 guest_message.iov, guest_iov.data(),
+                 guest_iov.size() * sizeof(GuestIovec32), PROT_READ))) {
+        return static_cast<ssize_t>(
+            return_with_carry_direct(EFAULT, true));
+    }
+
+    u64 total_payload_length = 0;
+    for (size_t index = 0; index < guest_iov.size(); ++index) {
+        const GuestIovec32 &guest = guest_iov[index];
+        total_payload_length += guest.length;
+        if (total_payload_length > static_cast<u64>(INT32_MAX)) {
+            return static_cast<ssize_t>(
+                return_with_carry_direct(EINVAL, true));
+        }
+        if (guest.length != 0 &&
+                (guest.base == 0 ||
+                 !guest_memory_range_has_permissions(
+                     guest.base, guest.length, PROT_WRITE))) {
+            return static_cast<ssize_t>(
+                return_with_carry_direct(EFAULT, true));
+        }
+        try {
+            host_payloads[index].resize(guest.length);
+        } catch (const std::exception &) {
+            return static_cast<ssize_t>(
+                return_with_carry_direct(ENOMEM, true));
+        }
+        host_iov[index].iov_base = guest.length != 0
+            ? host_payloads[index].data() : nullptr;
+        host_iov[index].iov_len = guest.length;
+    }
+
+    std::array<char, SOCK_MAXADDRLEN> host_name = {};
+    const bool wants_name = guest_message.name != 0;
+    const u32 guest_name_capacity = guest_message.nameLength;
+
+    constexpr u32 maximum_control_length = 1U << 20;
+    const bool wants_control =
+        guest_message.control != 0 && guest_message.controlLength != 0;
+    if (wants_control && guest_message.controlLength > maximum_control_length) {
+        return static_cast<ssize_t>(
+            return_with_carry_direct(EMSGSIZE, true));
+    }
+    std::vector<char> host_control;
+    if (wants_control) {
+        try {
+            host_control.resize(guest_message.controlLength);
+        } catch (const std::exception &) {
+            return static_cast<ssize_t>(
+                return_with_carry_direct(ENOMEM, true));
+        }
+    }
+
+    msghdr host_message = {};
+    host_message.msg_name = wants_name ? host_name.data() : nullptr;
+    host_message.msg_namelen = wants_name ? SOCK_MAXADDRLEN : 0;
+    host_message.msg_iov = !host_iov.empty() ? host_iov.data() : nullptr;
+    host_message.msg_iovlen = guest_message.iovCount;
+    host_message.msg_control = wants_control ? host_control.data() : nullptr;
+    host_message.msg_controllen =
+        static_cast<socklen_t>(host_control.size());
+    host_message.msg_flags = 0;
+
+    const bool workqueue_may_block = NativeGuestWorkqueueIsCurrent();
+    if (workqueue_may_block) {
+        NativeGuestWorkqueueHostBlockEnter();
+    }
+    const ssize_t result = debugger_aware_host_wait(
+        [&] {
+            return static_cast<ssize_t>(syscallRetCarry(
+                NativeGuestThreadsEnabled() ? SYS_recvmsg : NR,
+                socket, &host_message, flags, 0, 0, 0, 0));
+        },
+        static_cast<ssize_t>(return_with_carry_direct(EINTR, true)));
+    if (workqueue_may_block) {
+        NativeGuestWorkqueueHostBlockExit();
+    }
+    if (threadHandle.cpsr->hasCarry() || result < 0) {
+        return result;
+    }
+
+    size_t remaining = static_cast<size_t>(result);
+    for (size_t index = 0;
+            index < guest_iov.size() && remaining != 0; ++index) {
+        const size_t copy_len = std::min(remaining, host_payloads[index].size());
+        if (copy_len != 0 && !write_guest_memory_with_permissions(
+                guest_iov[index].base, host_payloads[index].data(),
+                copy_len, PROT_WRITE)) {
+            return static_cast<ssize_t>(
+                return_with_carry_direct(EFAULT, true));
+        }
+        remaining -= copy_len;
+    }
+
+    if (wants_name) {
+        const socklen_t actual_name_len = host_message.msg_namelen;
+        size_t stored_len = std::min<size_t>(actual_name_len, host_name.size());
+        std::array<char, SOCK_MAXADDRLEN> guest_name_storage = host_name;
+        u32 returned_name_len = actual_name_len;
+
+        constexpr size_t path_offset = offsetof(sockaddr_un, sun_path);
+        if (actual_name_len <= host_name.size() &&
+                stored_len >= sizeof(__sockaddr_header) &&
+                reinterpret_cast<const sockaddr *>(
+                    host_name.data())->sa_family == AF_UNIX &&
+                stored_len > path_offset &&
+                host_name[path_offset] == '/') {
+            std::array<char, SOCK_MAXADDRLEN - path_offset + 1> host_path = {};
+            memcpy(host_path.data(), host_name.data() + path_offset,
+                   stored_len - path_offset);
+            char guest_path[PATH_MAX] = {};
+            if (sharedHandle.fs->pathHostToGuest(host_path.data(), guest_path)) {
+                const size_t guest_path_len = strlen(guest_path);
+                if (guest_path_len <= SOCK_MAXADDRLEN - path_offset) {
+                    guest_name_storage.fill(0);
+                    memcpy(guest_name_storage.data(), host_name.data(),
+                           path_offset);
+                    memcpy(guest_name_storage.data() + path_offset,
+                           guest_path, guest_path_len);
+                    returned_name_len = static_cast<u32>(
+                        path_offset + guest_path_len);
+                    stored_len = returned_name_len;
+                    guest_name_storage[0] = static_cast<char>(returned_name_len);
+                }
+            }
+        }
+        const size_t copy_name_len = std::min<size_t>(
+            guest_name_capacity, stored_len);
+        if (copy_name_len != 0 && !write_guest_memory_with_permissions(
+                guest_message.name, guest_name_storage.data(),
+                copy_name_len, PROT_WRITE)) {
+            return static_cast<ssize_t>(
+                return_with_carry_direct(EFAULT, true));
+        }
+        guest_message.nameLength = returned_name_len;
+    }
+
+    if (wants_control) {
+        const size_t copy_ctrl_len = std::min<size_t>(
+            host_message.msg_controllen, host_control.size());
+        if (copy_ctrl_len != 0 && !write_guest_memory_with_permissions(
+                guest_message.control, host_control.data(),
+                copy_ctrl_len, PROT_WRITE)) {
+            return static_cast<ssize_t>(
+                return_with_carry_direct(EFAULT, true));
+        }
+        guest_message.controlLength = static_cast<u32>(copy_ctrl_len);
+    }
+
+    guest_message.flags = host_message.msg_flags;
+    if (!write_guest_memory_with_permissions(
+            guest_message_address, &guest_message,
+            sizeof(guest_message), PROT_WRITE)) {
+        return static_cast<ssize_t>(
+            return_with_carry_direct(EFAULT, true));
+    }
+    return return_with_carry_direct(static_cast<int>(result), false);
+}
+
 int guest_select(int NR, int descriptor_count,
         u32 guest_read_set, u32 guest_write_set,
         u32 guest_except_set, u32 guest_timeout) {
@@ -4526,6 +5826,61 @@ int guest_open(int NR, u32 guest_path, int oflag, int mode) {
         RegisterGuestAesFileDescriptor(result);
     }
     return result;
+}
+
+int guest_open_dprotected_np(u32 guest_path, int oflag, int dpclass,
+                             int dpflags, int mode) {
+    (void)dpclass;
+    (void)dpflags;
+    return guest_open(
+        NativeGuestThreadsEnabled() ? SYS_open : SYS_open_nocancel,
+        guest_path, oflag, (oflag & O_CREAT) != 0 ? mode : 0);
+}
+
+int guest_guarded_open_np(u32 guest_path, u32 guest_guard, u32 guardflags,
+                          int oflag, int mode) {
+    (void)guardflags;
+    if (guest_guard != 0) {
+        uint64_t guardValue = 0;
+        if (!read_guest_memory_with_permissions(
+                guest_guard, &guardValue, sizeof(guardValue), PROT_READ)) {
+            return return_with_carry_direct(EFAULT, true);
+        }
+    }
+    return guest_open(
+        NativeGuestThreadsEnabled() ? SYS_open : SYS_open_nocancel,
+        guest_path, oflag, (oflag & O_CREAT) != 0 ? mode : 0);
+}
+
+int guest_guarded_open_dprotected_np(u32 guest_path, u32 guest_guard,
+                                     u32 guardflags, int oflag, int dpclass,
+                                     int dpflags, int mode) {
+    (void)guardflags;
+    (void)dpclass;
+    (void)dpflags;
+    if (guest_guard != 0) {
+        uint64_t guardValue = 0;
+        if (!read_guest_memory_with_permissions(
+                guest_guard, &guardValue, sizeof(guardValue), PROT_READ)) {
+            return return_with_carry_direct(EFAULT, true);
+        }
+    }
+    return guest_open(
+        NativeGuestThreadsEnabled() ? SYS_open : SYS_open_nocancel,
+        guest_path, oflag, (oflag & O_CREAT) != 0 ? mode : 0);
+}
+
+int guest_guarded_close_np(int fildes, u32 guest_guard) {
+    if (guest_guard != 0) {
+        uint64_t guardValue = 0;
+        if (!read_guest_memory_with_permissions(
+                guest_guard, &guardValue, sizeof(guardValue), PROT_READ)) {
+            return return_with_carry_direct(EFAULT, true);
+        }
+    }
+    return guest_close(
+        NativeGuestThreadsEnabled() ? SYS_close : SYS_close_nocancel,
+        fildes);
 }
 
 static int guest_chdir_with_syscall(int syscall_number, u32 guest_path) {

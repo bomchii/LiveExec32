@@ -31,11 +31,21 @@ mach_msg_return_t guest_mach_msg_trap(
 
 int guest_getdirentries64(int fd, u32 guest_buffer, u32 nbytes,
                           u32 guest_basep);
+int guest_getdirentries(int fd, u32 guest_buffer, u32 nbytes,
+                        u32 guest_basep);
 int guest_stat64(u32 guest_path, u32 guest_buffer);
 int guest_fstat(int fildes, u32 guest_buffer);
 int guest_lstat(u32 guest_path, u32 guest_buffer);
+int guest_stat(u32 guest_path, u32 guest_buffer);
+int guest_fstat_legacy(int fildes, u32 guest_buffer);
+int guest_lstat_legacy(u32 guest_path, u32 guest_buffer);
 int guest_statfs64(u32 guest_path, u32 guest_buffer);
 int guest_fstatfs64(int fildes, u32 guest_buffer);
+int guest_statfs(u32 guest_path, u32 guest_buffer);
+int guest_fstatfs(int fildes, u32 guest_buffer);
+void guest_stat_copy(struct stat *host_buf, struct stat_32 *host_buf_32);
+int guest_msync(u32 guest_addr, size_t len, int flags);
+int guest_getrusage(int who, u32 guest_rusage);
 
 int guest_bsdthread_register(u32 guest_thread_start,
                              u32 guest_workqueue_thread_start,
@@ -81,6 +91,9 @@ ssize_t guest_sendto(int syscall_number, int socket, u32 guest_buffer,
 LC32_DYNARMIC_HIDDEN ssize_t guest_sendmsg(
     int syscall_number, int socket,
     u32 guest_message_address, int flags);
+LC32_DYNARMIC_HIDDEN ssize_t guest_recvmsg(
+    int syscall_number, int socket,
+    u32 guest_message_address, int flags);
 int guest_select(int syscall_number, int descriptor_count,
                  u32 guest_read_set, u32 guest_write_set,
                  u32 guest_exception_set, u32 guest_timeout);
@@ -99,6 +112,14 @@ LC32_DYNARMIC_HIDDEN int guest_dup(int fildes);
 LC32_DYNARMIC_HIDDEN int guest_dup2(
     int source, int destination);
 int guest_open(int syscall_number, u32 guest_path, int oflag, int mode);
+int guest_open_dprotected_np(u32 guest_path, int oflag, int dpclass,
+                             int dpflags, int mode);
+int guest_guarded_open_np(u32 guest_path, u32 guest_guard, u32 guardflags,
+                          int oflag, int mode);
+int guest_guarded_open_dprotected_np(u32 guest_path, u32 guest_guard,
+                                     u32 guardflags, int oflag, int dpclass,
+                                     int dpflags, int mode);
+int guest_guarded_close_np(int fildes, u32 guest_guard);
 int guest_chdir(u32 guest_path);
 int guest_fchdir(int fildes);
 int guest_pthread_chdir(u32 guest_path);
@@ -154,3 +175,6 @@ int guest_abort_with_payload(u32 reason_namespace, u64 reason_code,
                              u32 guest_reason_string, u64 reason_flags);
 int guest_mremap_encrypted(u32 start, u32 length, u32 cryptid,
                            u32 cpu_type, u32 cpu_subtype);
+kern_return_t SetGuestThreadState(
+    mach_port_t target, thread_state_flavor_t flavor,
+    const u32 *state, mach_msg_type_number_t count);
