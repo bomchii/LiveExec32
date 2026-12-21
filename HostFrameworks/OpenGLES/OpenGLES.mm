@@ -792,6 +792,11 @@ bool PixelBytesPerPixel(GLenum format, GLenum type, size_t &bytesPerPixel,
 #ifdef GL_RGBA_INTEGER
         case GL_RGBA_INTEGER:
 #endif
+#ifdef GL_BGRA_EXT
+        case GL_BGRA_EXT:
+#else
+        case 0x80E1:
+#endif
             components = 4;
             break;
 #ifdef GL_DEPTH_STENCIL
