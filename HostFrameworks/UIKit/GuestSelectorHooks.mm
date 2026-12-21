@@ -58,6 +58,10 @@
     // Modern alert windows must attach to their scene on the main thread.
     // Schedule only guest show requests; native UIKit calls remain untouched.
     void (^show)(void) = ^{
+        if(self.numberOfButtons == 0) {
+            // Prevent non-dismissible legacy alerts from deadlocking the user.
+            [self addButtonWithTitle:@"OK"];
+        }
         const SEL original = @selector(show);
         ((void (*)(id, SEL))LC32NativeHostMethod(self, original))(self, original);
     };

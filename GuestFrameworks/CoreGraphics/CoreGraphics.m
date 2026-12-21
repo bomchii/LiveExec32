@@ -810,10 +810,7 @@ bool CGFontGetGlyphBBoxes(CGFontRef font, const CGGlyph *glyphs,
 CGImageRef CGImageCreateWithJPEGDataProvider(
         CGDataProviderRef source, const CGFloat *decode,
         bool shouldInterpolate, CGColorRenderingIntent intent) {
-    /* CoreGraphics does not expose the decode-array length.  Until it can be
-     * derived reliably, reject rather than let a native decoder dereference
-     * an ARM32 address. */
-    if(!source || decode) return NULL;
+    if(!source) return NULL;
     return (CGImageRef)LC32_CG_CALL(
         LC32CoreGraphicsOpImageCreateWithJPEGDataProvider,
         LC32_CG_HOST(source), LC32_CG_U32((uintptr_t)decode),
@@ -823,7 +820,7 @@ CGImageRef CGImageCreateWithJPEGDataProvider(
 CGImageRef CGImageCreateWithPNGDataProvider(
         CGDataProviderRef source, const CGFloat *decode,
         bool shouldInterpolate, CGColorRenderingIntent intent) {
-    if(!source || decode) return NULL;
+    if(!source) return NULL;
     return (CGImageRef)LC32_CG_CALL(
         LC32CoreGraphicsOpImageCreateWithPNGDataProvider,
         LC32_CG_HOST(source), LC32_CG_U32((uintptr_t)decode),

@@ -1,6 +1,7 @@
 #import <LC32/LC32.h>
 #import <CoreGraphics/CoreGraphics+LC32.h>
 #import <UIKit/UIKit+LC32.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 #include "LC32LegacyCanvas.h"
@@ -535,6 +536,85 @@ static void LC32DisableLegacyAdMobNetworking(void) {
         { "MCSession", "start", NO },
         { "MCSessionTracking", "start", NO },
         { "MCCrashReportController", "start", NO },
+        { "LocalyticsSession", "startSession:", NO },
+        { "LocalyticsSession", "tagEvent:", NO },
+        { "LocalyticsSession", "tagEvent:attributes:", NO },
+        { "LocalyticsSession", "upload", NO },
+        { "LocalyticsSession", "resume", NO },
+        { "LocalyticsSession", "close", NO },
+        { "Localytics", "integrate:", YES },
+        { "Localytics", "integrate:launchOptions:", YES },
+        { "Localytics", "tagEvent:", YES },
+        { "Localytics", "tagEvent:attributes:", YES },
+        { "Localytics", "upload", YES },
+        { "Localytics", "openSession", YES },
+        { "Localytics", "closeSession", YES },
+        { "MPAdView", "loadAd", NO },
+        { "MPAdView", "forceRefreshAd", NO },
+        { "MPAdView", "startAutomaticallyRefreshingContents", NO },
+        { "MPInterstitialAdController", "loadAd", NO },
+        { "MPInterstitialAdController", "showFromViewController:", NO },
+        { "MoPub", "initializeSdkWithConfiguration:completion:", YES },
+        { "MoPub", "start", YES },
+        { "AdColony", "configureWithAppID:zoneIDs:delegate:logging:", YES },
+        { "AdColony", "playVideoAdForZone:withDelegate:", YES },
+        { "AdColony", "takeoverReturnedVideoAdForZone:", YES },
+        { "RevMobAds", "startSessionWithAppID:", YES },
+        { "RevMobAds", "startSessionWithAppID:andDelegate:", YES },
+        { "RevMobAds", "showFullscreen", NO },
+        { "RevMobAds", "showBanner", NO },
+        { "RevMobAds", "showPopup", NO },
+        { "RevMobFullscreen", "loadAd", NO },
+        { "RevMobFullscreen", "showAd", NO },
+        { "RevMobBanner", "loadAd", NO },
+        { "RevMobBanner", "showAd", NO },
+        { "MMAdView", "getAd", NO },
+        { "MMAdView", "start", NO },
+        { "MMSDK", "initialize", YES },
+        { "MillennialMedia", "initialize", YES },
+        { "MillennialMedia", "start", YES },
+        { "ALSdk", "initializeSdk", YES },
+        { "ALSdk", "initializeSdkWithCompletionHandler:", YES },
+        { "ALInterstitialAd", "show", YES },
+        { "ALInterstitialAd", "showOver:", NO },
+        { "AppLovin", "initializeSdk", YES },
+        { "HeyzapAds", "startWithPublisherID:", YES },
+        { "HeyzapAds", "startWithPublisherID:andOptions:", YES },
+        { "HZInterstitialAd", "fetch", YES },
+        { "HZInterstitialAd", "show", YES },
+        { "HZInterstitialAd", "showFromViewController:", YES },
+        { "TestFlight", "takeOff:", YES },
+        { "TestFlight", "passCheckpoint:", YES },
+        { "TestFlight", "submitFeedback:", YES },
+        { "Crashlytics", "startWithAPIKey:", YES },
+        { "Crashlytics", "startWithAPIKey:delegate:", YES },
+        { "Fabric", "with:", YES },
+        { "GANTracker", "startTrackerWithAccountID:dispatchPeriod:delegate:", NO },
+        { "GANTracker", "trackEvent:action:label:value:withError:", NO },
+        { "GANTracker", "trackPageview:withError:", NO },
+        { "GANTracker", "dispatch", NO },
+        { "GAI", "trackerWithTrackingId:", NO },
+        { "GAI", "dispatch", NO },
+        { "SLSession", "start", NO },
+        { "SLSession", "authenticate", NO },
+        { "Scoreloop", "start", YES },
+        { "CrystalSession", "initCrystalWithAppID:version:theme:secretKey:", YES },
+        { "CrystalSession", "activateCrystalUI", YES },
+        { "CrystalSession", "postLeaderboardResult:forLeaderboardId:lowestValFirst:", YES },
+        { "PHAPIRequest", "send", NO },
+        { "PHAPIRequest", "cancel", NO },
+        { "Mobclix", "startWithApplicationId:delegate:", YES },
+        { "Mobclix", "updateLocation", YES },
+        { "Mobclix", "sync", YES },
+        { "MobclixAdView", "getAd", NO },
+        { "MobclixAdView", "resumeAdAutoRefresh", NO },
+        { "MCAdView", "getAd", NO },
+        { "MCAdView", "loadAd", NO },
+        { "MCAdView", "resumeAdAutoRefresh", NO },
+        { "MCBrowserViewController", "loadURL:", NO },
+        { "MCBrowserViewController", "show", NO },
+        { "MobclixFullScreenAdViewController", "requestAd", NO },
+        { "MobclixFullScreenAdViewController", "displayAdFromViewController:", NO },
     };
 
     const size_t targetCount =
@@ -992,6 +1072,34 @@ static void LC32UIApplicationTerminate(id self, SEL _cmd) {
     });
 }
 
+- (NSString *)model {
+#if LC32_UIKIT_COMPATIBILITY
+    if(LC32RequiresLegacyIPadCanvas()) {
+        return @"iPad";
+    }
+#endif
+
+    static uint64_t hostSelector __attribute__((aligned(8)));
+    const uint64_t selector = LC32CachedHostSelector(
+        &hostSelector, _cmd, NO);
+    return LC32InvokeHostObjectSelector(
+        self.host_self, selector, (uint64_t)0);
+}
+
+- (NSString *)localizedModel {
+#if LC32_UIKIT_COMPATIBILITY
+    if(LC32RequiresLegacyIPadCanvas()) {
+        return @"iPad";
+    }
+#endif
+
+    static uint64_t hostSelector __attribute__((aligned(8)));
+    const uint64_t selector = LC32CachedHostSelector(
+        &hostSelector, _cmd, NO);
+    return LC32InvokeHostObjectSelector(
+        self.host_self, selector, (uint64_t)0);
+}
+
 - (UIUserInterfaceIdiom)userInterfaceIdiom {
 #if LC32_UIKIT_COMPATIBILITY
     if(LC32RequiresLegacyIPadCanvas()) {
@@ -1108,6 +1216,298 @@ static void LC32UIApplicationTerminate(id self, SEL _cmd) {
                            animationID.host_self,
                            (uint64_t)(uint32_t)(uintptr_t)context,
                            (uint64_t)0);
+}
+
+@end
+
+@interface LC32SyntheticAcceleration : NSObject
+@property (nonatomic, assign) NSTimeInterval timestamp;
+@property (nonatomic, assign) double x;
+@property (nonatomic, assign) double y;
+@property (nonatomic, assign) double z;
+@end
+
+@implementation LC32SyntheticAcceleration
+@end
+
+@interface LC32SyntheticAccelerometerState : NSObject
+@property (nonatomic, weak) id delegate;
+@property (nonatomic, assign) NSTimeInterval updateInterval;
+@property (nonatomic, strong) NSTimer *timer;
+@property (nonatomic, weak) id owner;
+- (void)rescheduleTimer;
+- (void)stopTimer;
+- (void)fireTick:(NSTimer *)timer;
+@end
+
+@implementation LC32SyntheticAccelerometerState
+
+- (instancetype)init {
+    self = [super init];
+    if(self) {
+        _updateInterval = 1.0 / 30.0;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [_timer invalidate];
+}
+
+- (void)stopTimer {
+    [self.timer invalidate];
+    self.timer = nil;
+}
+
+- (void)rescheduleTimer {
+    dispatch_block_t update = ^{
+        [self stopTimer];
+        if(!self.delegate) return;
+        NSTimeInterval interval = self.updateInterval;
+        if(interval <= 0.0) interval = 1.0 / 30.0;
+        if(interval < 0.01) interval = 0.01;
+        if(interval > 1.0) interval = 1.0;
+        NSTimer *timer = [NSTimer timerWithTimeInterval:interval
+                                                 target:self
+                                               selector:@selector(fireTick:)
+                                               userInfo:nil
+                                                repeats:YES];
+        self.timer = timer;
+        [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+    };
+    if(NSThread.isMainThread) {
+        update();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), update);
+    }
+}
+
+- (void)fireTick:(NSTimer *)timer {
+    (void)timer;
+    id delegate = self.delegate;
+    id owner = self.owner;
+    if(!delegate || !owner) {
+        [self stopTimer];
+        return;
+    }
+    SEL callback = sel_registerName("accelerometer:didAccelerate:");
+    if(![delegate respondsToSelector:callback]) return;
+
+    double gx = 0.0;
+    double gy = -1.0;
+    double gz = 0.0;
+    UIInterfaceOrientation orientation = UIInterfaceOrientationPortrait;
+    UIApplication *app = UIApplication.sharedApplication;
+    if(app) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        orientation = app.statusBarOrientation;
+#pragma clang diagnostic pop
+    }
+    switch(orientation) {
+        case UIInterfaceOrientationPortraitUpsideDown:
+            gx = 0.0; gy = 1.0;
+            break;
+        case UIInterfaceOrientationLandscapeLeft:
+            gx = 1.0; gy = 0.0;
+            break;
+        case UIInterfaceOrientationLandscapeRight:
+            gx = -1.0; gy = 0.0;
+            break;
+        case UIInterfaceOrientationPortrait:
+        default:
+            gx = 0.0; gy = -1.0;
+            break;
+    }
+
+    LC32SyntheticAcceleration *sample = [[LC32SyntheticAcceleration alloc] init];
+    sample.timestamp = CFAbsoluteTimeGetCurrent();
+    sample.x = gx;
+    sample.y = gy;
+    sample.z = gz;
+    ((void (*)(id, SEL, id, id))objc_msgSend)(
+        delegate, callback, owner, sample);
+}
+
+@end
+
+static BOOL LC32ForceSyntheticAccelerometer(void) {
+    const char *env = getenv("LC32_SYNTHETIC_ACCELEROMETER");
+    return env && env[0] != '\0' && strcmp(env, "0") != 0;
+}
+
+static BOOL LC32SyntheticAccelerometerDisabled(void) {
+    const char *env = getenv("LC32_SYNTHETIC_ACCELEROMETER");
+    return env && strcmp(env, "0") == 0;
+}
+
+static LC32SyntheticAccelerometerState *LC32SharedSyntheticAccelerometerState(void) {
+    static LC32SyntheticAccelerometerState *state;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        state = [[LC32SyntheticAccelerometerState alloc] init];
+    });
+    return state;
+}
+
+static id (*LC32OrigAccelerometerShared)(id, SEL);
+static id (*LC32OrigAccelerometerDelegate)(id, SEL);
+static void (*LC32OrigAccelerometerSetDelegate)(id, SEL, id);
+static NSTimeInterval (*LC32OrigAccelerometerUpdateInterval)(id, SEL);
+static void (*LC32OrigAccelerometerSetUpdateInterval)(id, SEL, NSTimeInterval);
+static BOOL LC32UsingSyntheticAccelerometer;
+
+static id LC32AccelSharedHook(id self, SEL _cmd) {
+    if(LC32ForceSyntheticAccelerometer()) {
+        LC32UsingSyntheticAccelerometer = YES;
+        LC32SyntheticAccelerometerState *state =
+            LC32SharedSyntheticAccelerometerState();
+        if(!state.owner) {
+            id instance = [[self alloc] init];
+            state.owner = instance;
+            return instance;
+        }
+        return state.owner;
+    }
+    id result = LC32OrigAccelerometerShared
+        ? LC32OrigAccelerometerShared(self, _cmd) : nil;
+    if(!result && !LC32SyntheticAccelerometerDisabled()) {
+        LC32UsingSyntheticAccelerometer = YES;
+        LC32SyntheticAccelerometerState *state =
+            LC32SharedSyntheticAccelerometerState();
+        if(!state.owner) {
+            id instance = [[self alloc] init];
+            state.owner = instance;
+            return instance;
+        }
+        return state.owner;
+    }
+    return result;
+}
+
+static id LC32AccelDelegateHook(id self, SEL _cmd) {
+    if(LC32UsingSyntheticAccelerometer) {
+        return LC32SharedSyntheticAccelerometerState().delegate;
+    }
+    return LC32OrigAccelerometerDelegate
+        ? LC32OrigAccelerometerDelegate(self, _cmd) : nil;
+}
+
+static void LC32AccelSetDelegateHook(id self, SEL _cmd, id delegate) {
+    if(LC32UsingSyntheticAccelerometer || LC32ForceSyntheticAccelerometer()) {
+        LC32UsingSyntheticAccelerometer = YES;
+        LC32SyntheticAccelerometerState *state =
+            LC32SharedSyntheticAccelerometerState();
+        state.owner = self;
+        state.delegate = delegate;
+        if(delegate) {
+            [state rescheduleTimer];
+        } else {
+            [state stopTimer];
+        }
+        return;
+    }
+    if(LC32OrigAccelerometerSetDelegate) {
+        LC32OrigAccelerometerSetDelegate(self, _cmd, delegate);
+    }
+}
+
+static NSTimeInterval LC32AccelUpdateIntervalHook(id self, SEL _cmd) {
+    if(LC32UsingSyntheticAccelerometer) {
+        return LC32SharedSyntheticAccelerometerState().updateInterval;
+    }
+    return LC32OrigAccelerometerUpdateInterval
+        ? LC32OrigAccelerometerUpdateInterval(self, _cmd) : (1.0 / 30.0);
+}
+
+static void LC32AccelSetUpdateIntervalHook(id self, SEL _cmd, NSTimeInterval interval) {
+    if(LC32UsingSyntheticAccelerometer || LC32ForceSyntheticAccelerometer()) {
+        LC32UsingSyntheticAccelerometer = YES;
+        LC32SyntheticAccelerometerState *state =
+            LC32SharedSyntheticAccelerometerState();
+        state.owner = self;
+        state.updateInterval = interval;
+        if(state.delegate) {
+            [state rescheduleTimer];
+        }
+        return;
+    }
+    if(LC32OrigAccelerometerSetUpdateInterval) {
+        LC32OrigAccelerometerSetUpdateInterval(self, _cmd, interval);
+    }
+}
+
+@interface LC32SyntheticAccelerometerInstaller : NSObject
+@end
+
+@implementation LC32SyntheticAccelerometerInstaller
+
++ (void)load {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class accelClass = objc_getClass("UIAccelerometer");
+        if(!accelClass) return;
+
+        Class metaClass = object_getClass(accelClass);
+        SEL sharedSel = sel_registerName("sharedAccelerometer");
+        Method sharedMethod = class_getClassMethod(accelClass, sharedSel);
+        if(sharedMethod) {
+            LC32OrigAccelerometerShared =
+                (id (*)(id, SEL))method_getImplementation(sharedMethod);
+            method_setImplementation(sharedMethod, (IMP)LC32AccelSharedHook);
+        } else if(metaClass) {
+            class_addMethod(metaClass, sharedSel,
+                (IMP)LC32AccelSharedHook, "@@:");
+        }
+
+        SEL delegateSel = sel_registerName("delegate");
+        Method delegateMethod = class_getInstanceMethod(accelClass, delegateSel);
+        if(delegateMethod) {
+            LC32OrigAccelerometerDelegate =
+                (id (*)(id, SEL))method_getImplementation(delegateMethod);
+            method_setImplementation(delegateMethod, (IMP)LC32AccelDelegateHook);
+        } else {
+            class_addMethod(accelClass, delegateSel,
+                (IMP)LC32AccelDelegateHook, "@@:");
+        }
+
+        SEL setDelegateSel = sel_registerName("setDelegate:");
+        Method setDelegateMethod = class_getInstanceMethod(accelClass, setDelegateSel);
+        if(setDelegateMethod) {
+            LC32OrigAccelerometerSetDelegate =
+                (void (*)(id, SEL, id))method_getImplementation(setDelegateMethod);
+            method_setImplementation(setDelegateMethod, (IMP)LC32AccelSetDelegateHook);
+        } else {
+            class_addMethod(accelClass, setDelegateSel,
+                (IMP)LC32AccelSetDelegateHook, "v@:@");
+        }
+
+        SEL intervalSel = sel_registerName("updateInterval");
+        Method intervalMethod = class_getInstanceMethod(accelClass, intervalSel);
+        if(intervalMethod) {
+            LC32OrigAccelerometerUpdateInterval =
+                (NSTimeInterval (*)(id, SEL))method_getImplementation(intervalMethod);
+            method_setImplementation(intervalMethod, (IMP)LC32AccelUpdateIntervalHook);
+        } else {
+            class_addMethod(accelClass, intervalSel,
+                (IMP)LC32AccelUpdateIntervalHook, "d@:");
+        }
+
+        SEL setIntervalSel = sel_registerName("setUpdateInterval:");
+        Method setIntervalMethod = class_getInstanceMethod(accelClass, setIntervalSel);
+        if(setIntervalMethod) {
+            LC32OrigAccelerometerSetUpdateInterval =
+                (void (*)(id, SEL, NSTimeInterval))method_getImplementation(setIntervalMethod);
+            method_setImplementation(setIntervalMethod, (IMP)LC32AccelSetUpdateIntervalHook);
+        } else {
+            class_addMethod(accelClass, setIntervalSel,
+                (IMP)LC32AccelSetUpdateIntervalHook, "v@:d");
+        }
+
+        if(LC32ForceSyntheticAccelerometer()) {
+            LC32UsingSyntheticAccelerometer = YES;
+        }
+    });
 }
 
 @end

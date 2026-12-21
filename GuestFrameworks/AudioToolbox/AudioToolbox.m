@@ -1897,42 +1897,87 @@ OSStatus AudioQueueOfflineRender(AudioQueueRef inAQ,
         LC32_AUDIO_U32((uintptr_t)ioBuffer), LC32_AUDIO_U32(inNumberFrames));
 }
 
-// TODO: remaining AudioServices forwarding
+static uint32_t LC32NextSystemSoundID = 0x7F000000u;
+
+static BOOL LC32IsFallbackSystemSoundID(SystemSoundID soundID) {
+    return (uint32_t)soundID >= 0x7F000000u;
+}
+
+static SystemSoundID LC32AllocateFallbackSystemSoundID(void) {
+    return (SystemSoundID)__atomic_fetch_add(
+        &LC32NextSystemSoundID, 1u, __ATOMIC_RELAXED);
+}
+
+static void LC32AudioServicesInvokeCompletion(
+        uint32_t callbackAddress, SystemSoundID soundID, void *clientData) {
+    if(!callbackAddress) return;
+    AudioServicesSystemSoundCompletionProc callback =
+        (AudioServicesSystemSoundCompletionProc)(uintptr_t)callbackAddress;
+    callback(soundID, clientData);
+}
 
 OSStatus AudioServicesAddSystemSoundCompletion(
         SystemSoundID inSystemSoundID, CFRunLoopRef inRunLoop,
         CFStringRef inRunLoopMode,
         AudioServicesSystemSoundCompletionProc inCompletionRoutine,
         void *inClientData) {
-    (void)inSystemSoundID;
-    (void)inRunLoop;
-    (void)inRunLoopMode;
-    (void)inCompletionRoutine;
-    (void)inClientData;
-    return noErr;
+    if(!inCompletionRoutine) return kAudio_ParamError;
+    if(LC32IsFallbackSystemSoundID(inSystemSoundID)) return noErr;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioServicesAddSystemSoundCompletion,
+        LC32_AUDIO_U32(inSystemSoundID),
+        inRunLoop ? [(id)inRunLoop host_self] : 0,
+        inRunLoopMode ? [(id)inRunLoopMode host_self] : 0,
+        LC32_AUDIO_U32((uintptr_t)inCompletionRoutine),
+        LC32_AUDIO_U32((uintptr_t)&LC32AudioServicesInvokeCompletion),
+        LC32_AUDIO_U32((uintptr_t)inClientData));
 }
 
 void AudioServicesRemoveSystemSoundCompletion(SystemSoundID inSystemSoundID) {
-    (void)inSystemSoundID;
+    if(LC32IsFallbackSystemSoundID(inSystemSoundID)) return;
+    (void)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioServicesRemoveSystemSoundCompletion,
+        LC32_AUDIO_U32(inSystemSoundID));
 }
 
-static uint32_t LC32NextSystemSoundID = 0x1000;
-
 OSStatus AudioServicesCreateSystemSoundID(CFURLRef inFileURL, SystemSoundID *outSystemSoundID) {
-    (void)inFileURL;
-    if(outSystemSoundID) {
-        *outSystemSoundID = (SystemSoundID)__atomic_fetch_add(
-            &LC32NextSystemSoundID, 1u, __ATOMIC_RELAXED);
+    if(!outSystemSoundID) return kAudio_ParamError;
+    *outSystemSoundID = 0;
+    if(!inFileURL) {
+        *outSystemSoundID = LC32AllocateFallbackSystemSoundID();
+        return noErr;
     }
-    return noErr;
+    pthread_once(&LC32AudioToolboxDispatcherOnce,
+        LC32AudioToolboxResolveDispatcher);
+    if(!LC32AudioToolboxDispatcherAddress) {
+        *outSystemSoundID = LC32AllocateFallbackSystemSoundID();
+        return noErr;
+    }
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioServicesCreateSystemSoundID,
+        [(id)inFileURL host_self],
+        LC32_AUDIO_U32((uintptr_t)outSystemSoundID));
 }
 
 OSStatus AudioServicesDisposeSystemSoundID(SystemSoundID inSystemSoundID) {
-    return 0;
+    if(LC32IsFallbackSystemSoundID(inSystemSoundID)) return noErr;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioServicesDisposeSystemSoundID,
+        LC32_AUDIO_U32(inSystemSoundID));
 }
 
 void AudioServicesPlaySystemSound(SystemSoundID inSystemSoundID) {
-    
+    if(LC32IsFallbackSystemSoundID(inSystemSoundID)) return;
+    (void)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioServicesPlaySystemSound,
+        LC32_AUDIO_U32(inSystemSoundID));
+}
+
+void AudioServicesPlayAlertSound(SystemSoundID inSystemSoundID) {
+    if(LC32IsFallbackSystemSoundID(inSystemSoundID)) return;
+    (void)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioServicesPlayAlertSound,
+        LC32_AUDIO_U32(inSystemSoundID));
 }
 
 OSStatus AudioQueueAddPropertyListener(AudioQueueRef inAQ, AudioQueuePropertyID inID, AudioQueuePropertyListenerProc inProc, void * inUserData) {
@@ -1945,8 +1990,95 @@ OSStatus AudioQueueAddPropertyListener(AudioQueueRef inAQ, AudioQueuePropertyID 
         LC32_AUDIO_U32((uintptr_t)inUserData));
 }
 
-OSStatus AudioServicesSetProperty(AudioServicesPropertyID inPropertyID, UInt32 inSpecifierSize, const void * inSpecifier, UInt32 inPropertyDataSize, const void * inPropertyData) {
-    return 0;
+static BOOL LC32AudioServicesSpecifierIsFallback(
+        UInt32 inSpecifierSize, const void *inSpecifier) {
+    if(inSpecifierSize != sizeof(SystemSoundID) || !inSpecifier) return NO;
+    SystemSoundID soundID = 0;
+    memcpy(&soundID, inSpecifier, sizeof(soundID));
+    return LC32IsFallbackSystemSoundID(soundID);
+}
+
+OSStatus AudioServicesGetPropertyInfo(AudioServicesPropertyID inPropertyID,
+                                      UInt32 inSpecifierSize,
+                                      const void *inSpecifier,
+                                      UInt32 *outPropertyDataSize,
+                                      Boolean *outWritable) {
+    if(inSpecifierSize && !inSpecifier) return kAudio_ParamError;
+    if(LC32AudioServicesSpecifierIsFallback(inSpecifierSize, inSpecifier)) {
+        if(inPropertyID == kAudioServicesPropertyIsUISound ||
+           inPropertyID == kAudioServicesPropertyCompletePlaybackIfAppDies) {
+            if(outPropertyDataSize) *outPropertyDataSize = sizeof(UInt32);
+            if(outWritable) *outWritable = true;
+            return noErr;
+        }
+        return kAudioServicesUnsupportedPropertyError;
+    }
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioServicesGetPropertyInfo,
+        LC32_AUDIO_U32(inPropertyID),
+        LC32_AUDIO_U32(inSpecifierSize),
+        LC32_AUDIO_U32((uintptr_t)inSpecifier),
+        LC32_AUDIO_U32((uintptr_t)outPropertyDataSize),
+        LC32_AUDIO_U32((uintptr_t)outWritable));
+}
+
+OSStatus AudioServicesGetProperty(AudioServicesPropertyID inPropertyID,
+                                  UInt32 inSpecifierSize,
+                                  const void *inSpecifier,
+                                  UInt32 *ioPropertyDataSize,
+                                  void *outPropertyData) {
+    if(!ioPropertyDataSize || (inSpecifierSize && !inSpecifier)) {
+        return kAudio_ParamError;
+    }
+    if(LC32AudioServicesSpecifierIsFallback(inSpecifierSize, inSpecifier)) {
+        if(inPropertyID != kAudioServicesPropertyIsUISound &&
+           inPropertyID != kAudioServicesPropertyCompletePlaybackIfAppDies) {
+            return kAudioServicesUnsupportedPropertyError;
+        }
+        const UInt32 needed = sizeof(UInt32);
+        if(*ioPropertyDataSize < needed) {
+            *ioPropertyDataSize = needed;
+            return kAudioServicesBadPropertySizeError;
+        }
+        if(!outPropertyData) return kAudio_ParamError;
+        const UInt32 value =
+            (inPropertyID == kAudioServicesPropertyIsUISound) ? 1u : 0u;
+        memcpy(outPropertyData, &value, sizeof(value));
+        *ioPropertyDataSize = needed;
+        return noErr;
+    }
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioServicesGetProperty,
+        LC32_AUDIO_U32(inPropertyID),
+        LC32_AUDIO_U32(inSpecifierSize),
+        LC32_AUDIO_U32((uintptr_t)inSpecifier),
+        LC32_AUDIO_U32((uintptr_t)ioPropertyDataSize),
+        LC32_AUDIO_U32((uintptr_t)outPropertyData));
+}
+
+OSStatus AudioServicesSetProperty(AudioServicesPropertyID inPropertyID,
+                                  UInt32 inSpecifierSize,
+                                  const void *inSpecifier,
+                                  UInt32 inPropertyDataSize,
+                                  const void *inPropertyData) {
+    if((inSpecifierSize && !inSpecifier) ||
+       (inPropertyDataSize && !inPropertyData)) {
+        return kAudio_ParamError;
+    }
+    if(LC32AudioServicesSpecifierIsFallback(inSpecifierSize, inSpecifier)) {
+        if(inPropertyID == kAudioServicesPropertyIsUISound ||
+           inPropertyID == kAudioServicesPropertyCompletePlaybackIfAppDies) {
+            return noErr;
+        }
+        return kAudioServicesUnsupportedPropertyError;
+    }
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioServicesSetProperty,
+        LC32_AUDIO_U32(inPropertyID),
+        LC32_AUDIO_U32(inSpecifierSize),
+        LC32_AUDIO_U32((uintptr_t)inSpecifier),
+        LC32_AUDIO_U32(inPropertyDataSize),
+        LC32_AUDIO_U32((uintptr_t)inPropertyData));
 }
 
 OSStatus AudioQueueAllocateBuffer(AudioQueueRef inAQ, UInt32 inBufferByteSize, AudioQueueBufferRef * outBuffer) {
@@ -2364,6 +2496,11 @@ OSStatus AudioSessionSetActive(Boolean active) {
         LC32_AUDIO_U32(active != false));
 }
 
+OSStatus AudioSessionSetActiveWithFlags(Boolean active, UInt32 inFlags) {
+    (void)inFlags;
+    return AudioSessionSetActive(active);
+}
+
 OSStatus AudioSessionSetProperty(AudioSessionPropertyID inID, UInt32 inDataSize, const void * inData) {
     if(inDataSize && !inData) return kAudio_ParamError;
     const OSStatus status = (OSStatus)LC32_AUDIO_CALL(
@@ -2421,6 +2558,15 @@ OSStatus AudioSessionGetProperty(AudioSessionPropertyID property,
         LC32_AUDIO_U32(property),
         LC32_AUDIO_U32((uintptr_t)ioDataSize),
         LC32_AUDIO_U32((uintptr_t)outData));
+}
+
+OSStatus AudioSessionGetPropertySize(AudioSessionPropertyID inID,
+                                     UInt32 *outDataSize) {
+    if(!outDataSize) return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioSessionGetPropertySize,
+        LC32_AUDIO_U32(inID),
+        LC32_AUDIO_U32((uintptr_t)outDataSize));
 }
 
 #pragma mark Audio File Services

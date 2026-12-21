@@ -215,6 +215,23 @@ Security_CFLAGS = -Wno-nonnull
 # Missing bridges must not silently turn into guest-only synthesized storage.
 GameKit_CFLAGS = -Xclang -disable-objc-default-synthesize-properties \
   -Werror=objc-property-implementation
+GameKit_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/GameKit/GKSession.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/GameKit/GKPeerPickerController.m, \
+  $(call framework_sources,GameKit))
+
+# Legacy removed frameworks implemented as guest-only compatibility shims.
+iAd_FRAMEWORKS = LC32 UIKit CoreGraphics Foundation
+iAd_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/iAd/ADBannerView.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/iAd/ADInterstitialAd.m, \
+  $(call framework_sources,iAd))
+
+Twitter_FRAMEWORKS = LC32 UIKit Foundation
+Twitter_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/Twitter/TWTweetComposeViewController.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/Twitter/TWRequest.m, \
+  $(call framework_sources,Twitter))
 
 # These SDK headers require ARC for weak Objective-C properties.
 MapKit_CFLAGS = -fobjc-arc
@@ -300,6 +317,13 @@ ImageIO: | CoreFoundation
 ImageIO.all.framework.variables: | CoreFoundation.all.framework.variables
 IOKit: | CoreFoundation
 IOKit.all.framework.variables: | CoreFoundation.all.framework.variables
+iAd: | UIKit CoreGraphics Foundation
+iAd.all.framework.variables: | \
+  UIKit.all.framework.variables CoreGraphics.all.framework.variables \
+  Foundation.all.framework.variables
+Twitter: | UIKit Foundation
+Twitter.all.framework.variables: | \
+  UIKit.all.framework.variables Foundation.all.framework.variables
 endif
 
 # Exclude linking against CoreFoundation and Foundation for themselves

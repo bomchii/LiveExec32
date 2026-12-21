@@ -105,6 +105,16 @@ typedef enum : uint32_t {
     LC32AudioToolboxOpAudioConverterReset = 64,
     LC32AudioToolboxOpAudioFileGetGlobalInfoSize = 65,
     LC32AudioToolboxOpAudioFileGetGlobalInfo = 66,
+    LC32AudioToolboxOpAudioServicesCreateSystemSoundID = 67,
+    LC32AudioToolboxOpAudioServicesPlaySystemSound = 68,
+    LC32AudioToolboxOpAudioServicesPlayAlertSound = 69,
+    LC32AudioToolboxOpAudioServicesDisposeSystemSoundID = 70,
+    LC32AudioToolboxOpAudioServicesAddSystemSoundCompletion = 71,
+    LC32AudioToolboxOpAudioServicesRemoveSystemSoundCompletion = 72,
+    LC32AudioToolboxOpAudioServicesGetPropertyInfo = 73,
+    LC32AudioToolboxOpAudioServicesGetProperty = 74,
+    LC32AudioToolboxOpAudioServicesSetProperty = 75,
+    LC32AudioToolboxOpAudioSessionGetPropertySize = 76,
 } LC32AudioToolboxOpcode;
 
 #endif

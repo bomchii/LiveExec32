@@ -331,8 +331,12 @@ ALdouble alcMacOSXGetMixerOutputRate(void) {
 
 ALCboolean alcIsExtensionPresent(ALCdevice *device, const ALCchar *extname) {
     (void)device;
-    (void)extname;
-    return ALC_FALSE;
+    if (!extname) {
+        return ALC_FALSE;
+    }
+    return (strcmp(extname, "ALC_EXT_STATIC_BUFFER") == 0 ||
+            strcmp(extname, "ALC_EXT_MAC_OSX") == 0)
+        ? ALC_TRUE : ALC_FALSE;
 }
 
 void *alcGetProcAddress(ALCdevice *device, const ALCchar *funcname) {
@@ -343,9 +347,8 @@ void *alcGetProcAddress(ALCdevice *device, const ALCchar *funcname) {
 LC32_OPENAL_RET2(ALCenum, alcGetEnumValue, ALCdevice *, device, LC32_OPENAL_PTR(device), const ALCchar *, enumname, LC32_OPENAL_PTR(enumname))
 
 const ALCchar *alcGetString(ALCdevice *device, ALCenum param) {
-    /* No ALC extension entry points are bridged yet, so advertise none. */
     if (param == ALC_EXTENSIONS) {
-        return "";
+        return "ALC_EXT_STATIC_BUFFER ALC_EXT_MAC_OSX";
     }
     return LC32OpenALCopyString(LC32_OPENAL_OP_alcGetString,
                                 LC32_OPENAL_PTR(device), LC32_OPENAL_WORD(param), 2,

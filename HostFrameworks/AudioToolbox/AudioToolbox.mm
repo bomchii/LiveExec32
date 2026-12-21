@@ -1505,6 +1505,303 @@ OSStatus DispatchAudioSessionGetProperty(
     return status;
 }
 
+OSStatus DispatchAudioSessionGetPropertySize(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 2) || !SlotU32(call, 1))
+        return kAudio_ParamError;
+
+    const AudioSessionPropertyID property = SlotU32(call, 0);
+    UInt32 propertySize = 0;
+    switch(property) {
+        case kAudioSessionProperty_OtherMixableAudioShouldDuck:
+        case kAudioSessionProperty_OtherAudioIsPlaying:
+        case kAudioSessionProperty_AudioInputAvailable:
+        case kAudioSessionProperty_CurrentHardwareInputNumberChannels:
+        case kAudioSessionProperty_CurrentHardwareOutputNumberChannels:
+            propertySize = sizeof(UInt32);
+            return WriteGuestU32(SlotU32(call, 1), propertySize)
+                ? noErr : kAudio_ParamError;
+        case kAudioSessionProperty_CurrentHardwareOutputVolume:
+        case kAudioSessionProperty_CurrentHardwareIOBufferDuration:
+            propertySize = sizeof(Float32);
+            return WriteGuestU32(SlotU32(call, 1), propertySize)
+                ? noErr : kAudio_ParamError;
+        case kAudioSessionProperty_CurrentHardwareSampleRate:
+            propertySize = sizeof(Float64);
+            return WriteGuestU32(SlotU32(call, 1), propertySize)
+                ? noErr : kAudio_ParamError;
+        default:
+            break;
+    }
+
+    if(IsAudioSessionObjectProperty(property)) {
+        return WriteGuestU32(SlotU32(call, 1), sizeof(u32))
+            ? noErr : kAudio_ParamError;
+    }
+
+    const OSStatus initializationStatus =
+        EnsureNativeAudioSessionInitialized();
+    if(initializationStatus != noErr) return initializationStatus;
+
+    const OSStatus status = AudioSessionGetPropertySize(
+        property, &propertySize);
+    if(status != noErr) return status;
+    return WriteGuestU32(SlotU32(call, 1), propertySize)
+        ? noErr : kAudio_ParamError;
+}
+
+struct SystemSoundCompletionEntry {
+    u32 guestCallback = 0;
+    u32 guestThunk = 0;
+    u32 guestClientData = 0;
+    std::atomic<bool> enabled{true};
+};
+
+std::mutex systemSoundCompletionsMutex;
+std::unordered_map<SystemSoundID, std::shared_ptr<SystemSoundCompletionEntry>>
+    systemSoundCompletions;
+
+void AudioServicesCompletionBridge(SystemSoundID soundID, void *) {
+    std::shared_ptr<SystemSoundCompletionEntry> entry;
+    {
+        std::lock_guard<std::mutex> lock(systemSoundCompletionsMutex);
+        const auto iterator = systemSoundCompletions.find(soundID);
+        if(iterator != systemSoundCompletions.end()) {
+            entry = iterator->second;
+        }
+    }
+    if(!entry || !entry->enabled.load(std::memory_order_acquire)) return;
+    const u32 arguments[] = {
+        entry->guestCallback,
+        static_cast<u32>(soundID),
+        entry->guestClientData,
+    };
+    if(!InvokeGuestAudioQueueFunction(
+            entry->guestThunk, arguments,
+            sizeof(arguments) / sizeof(arguments[0]))) {
+        fprintf(stderr,
+            "LC32: could not deliver AudioServices completion callback 0x%x\n",
+            entry->guestCallback);
+    }
+}
+
+OSStatus DispatchAudioServicesCreateSystemSoundID(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 2) || !SlotU32(call, 1))
+        return kAudio_ParamError;
+    CFURLRef url = SlotHostObject<CFURLRef>(call, 0);
+    if(!url || CFGetTypeID(url) != CFURLGetTypeID())
+        return kAudioServicesSystemSoundUnspecifiedError;
+    NSURL *nsURL = (NSURL *)url;
+    if(nsURL.isFileURL && nsURL.path.length) {
+        nsURL = [NSURL fileURLWithPath:nsURL.path];
+    }
+    SystemSoundID soundID = 0;
+    const OSStatus status =
+        AudioServicesCreateSystemSoundID((CFURLRef)nsURL, &soundID);
+    if(status != noErr) return status;
+    if(!WriteGuestU32(SlotU32(call, 1), static_cast<u32>(soundID))) {
+        AudioServicesDisposeSystemSoundID(soundID);
+        return kAudio_ParamError;
+    }
+    return noErr;
+}
+
+OSStatus DispatchAudioServicesDisposeSystemSoundID(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 1)) return kAudio_ParamError;
+    const SystemSoundID soundID = static_cast<SystemSoundID>(SlotU32(call, 0));
+    std::shared_ptr<SystemSoundCompletionEntry> removed;
+    {
+        std::lock_guard<std::mutex> lock(systemSoundCompletionsMutex);
+        const auto iterator = systemSoundCompletions.find(soundID);
+        if(iterator != systemSoundCompletions.end()) {
+            removed = iterator->second;
+            removed->enabled.store(false, std::memory_order_release);
+            systemSoundCompletions.erase(iterator);
+        }
+    }
+    if(removed) {
+        AudioServicesRemoveSystemSoundCompletion(soundID);
+    }
+    return AudioServicesDisposeSystemSoundID(soundID);
+}
+
+OSStatus DispatchAudioServicesAddSystemSoundCompletion(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 6)) return kAudio_ParamError;
+    const SystemSoundID soundID = static_cast<SystemSoundID>(SlotU32(call, 0));
+    CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 1);
+    CFStringRef runLoopMode = SlotHostObject<CFStringRef>(call, 2);
+    const u32 guestCallback = SlotU32(call, 3);
+    const u32 guestThunk = SlotU32(call, 4);
+    const u32 guestClientData = SlotU32(call, 5);
+    if(!guestCallback || !guestThunk) return kAudio_ParamError;
+    if(runLoop && CFGetTypeID(runLoop) != CFRunLoopGetTypeID())
+        return kAudio_ParamError;
+    if(runLoopMode && CFGetTypeID(runLoopMode) != CFStringGetTypeID())
+        return kAudio_ParamError;
+
+    auto entry = std::make_shared<SystemSoundCompletionEntry>();
+    entry->guestCallback = guestCallback;
+    entry->guestThunk = guestThunk;
+    entry->guestClientData = guestClientData;
+
+    {
+        std::lock_guard<std::mutex> lock(systemSoundCompletionsMutex);
+        const auto existing = systemSoundCompletions.find(soundID);
+        if(existing != systemSoundCompletions.end()) {
+            existing->second->enabled.store(false, std::memory_order_release);
+        }
+        systemSoundCompletions[soundID] = entry;
+    }
+
+    const OSStatus status = AudioServicesAddSystemSoundCompletion(
+        soundID,
+        runLoop ? runLoop : CFRunLoopGetMain(),
+        runLoopMode ? runLoopMode : kCFRunLoopCommonModes,
+        AudioServicesCompletionBridge,
+        nullptr);
+    if(status != noErr) {
+        std::lock_guard<std::mutex> lock(systemSoundCompletionsMutex);
+        const auto current = systemSoundCompletions.find(soundID);
+        if(current != systemSoundCompletions.end() &&
+           current->second == entry) {
+            entry->enabled.store(false, std::memory_order_release);
+            systemSoundCompletions.erase(current);
+        }
+    }
+    return status;
+}
+
+OSStatus DispatchAudioServicesRemoveSystemSoundCompletion(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 1)) return kAudio_ParamError;
+    const SystemSoundID soundID = static_cast<SystemSoundID>(SlotU32(call, 0));
+    {
+        std::lock_guard<std::mutex> lock(systemSoundCompletionsMutex);
+        const auto iterator = systemSoundCompletions.find(soundID);
+        if(iterator != systemSoundCompletions.end()) {
+            iterator->second->enabled.store(false, std::memory_order_release);
+            systemSoundCompletions.erase(iterator);
+        }
+    }
+    AudioServicesRemoveSystemSoundCompletion(soundID);
+    return noErr;
+}
+
+OSStatus DispatchAudioServicesGetPropertyInfo(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 5)) return kAudio_ParamError;
+    const AudioServicesPropertyID property = SlotU32(call, 0);
+    const u32 specifierSize = SlotU32(call, 1);
+    const u32 guestSpecifier = SlotU32(call, 2);
+    const u32 guestOutSize = SlotU32(call, 3);
+    const u32 guestOutWritable = SlotU32(call, 4);
+    if(specifierSize > kMaximumPropertyBytes ||
+       (specifierSize && !guestSpecifier)) {
+        return kAudio_ParamError;
+    }
+
+    std::vector<uint8_t> specifier(specifierSize ? specifierSize : 1);
+    if(specifierSize &&
+       !ReadGuestBytes(guestSpecifier, specifierSize, specifier.data())) {
+        return kAudio_ParamError;
+    }
+
+    UInt32 dataSize = 0;
+    Boolean writable = false;
+    const OSStatus status = AudioServicesGetPropertyInfo(
+        property, specifierSize,
+        specifierSize ? specifier.data() : nullptr,
+        guestOutSize ? &dataSize : nullptr,
+        guestOutWritable ? &writable : nullptr);
+    if(status != noErr) return status;
+    if(guestOutSize && !WriteGuestU32(guestOutSize, dataSize))
+        return kAudio_ParamError;
+    if(guestOutWritable) {
+        const uint8_t value = writable ? 1 : 0;
+        if(!WriteGuestBytes(guestOutWritable, sizeof(value), &value))
+            return kAudio_ParamError;
+    }
+    return noErr;
+}
+
+OSStatus DispatchAudioServicesGetProperty(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 5) || !SlotU32(call, 3))
+        return kAudio_ParamError;
+    const AudioServicesPropertyID property = SlotU32(call, 0);
+    const u32 specifierSize = SlotU32(call, 1);
+    const u32 guestSpecifier = SlotU32(call, 2);
+    const u32 guestIOSize = SlotU32(call, 3);
+    const u32 guestOutData = SlotU32(call, 4);
+    if(specifierSize > kMaximumPropertyBytes ||
+       (specifierSize && !guestSpecifier)) {
+        return kAudio_ParamError;
+    }
+
+    u32 requestedSize = 0;
+    if(!ReadGuestU32(guestIOSize, requestedSize) ||
+       requestedSize > kMaximumPropertyBytes) {
+        return kAudio_ParamError;
+    }
+
+    std::vector<uint8_t> specifier(specifierSize ? specifierSize : 1);
+    if(specifierSize &&
+       !ReadGuestBytes(guestSpecifier, specifierSize, specifier.data())) {
+        return kAudio_ParamError;
+    }
+
+    std::vector<uint8_t> data(requestedSize ? requestedSize : 1);
+    UInt32 returnedSize = requestedSize;
+    const OSStatus status = AudioServicesGetProperty(
+        property, specifierSize,
+        specifierSize ? specifier.data() : nullptr,
+        &returnedSize,
+        requestedSize ? data.data() : nullptr);
+    if(!WriteGuestU32(guestIOSize, returnedSize)) return kAudio_ParamError;
+    if(status == noErr && returnedSize) {
+        if(returnedSize > requestedSize || !guestOutData ||
+           !WriteGuestBytes(guestOutData, returnedSize, data.data())) {
+            return kAudio_ParamError;
+        }
+    }
+    return status;
+}
+
+OSStatus DispatchAudioServicesSetProperty(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 5)) return kAudio_ParamError;
+    const AudioServicesPropertyID property = SlotU32(call, 0);
+    const u32 specifierSize = SlotU32(call, 1);
+    const u32 guestSpecifier = SlotU32(call, 2);
+    const u32 dataSize = SlotU32(call, 3);
+    const u32 guestData = SlotU32(call, 4);
+    if(specifierSize > kMaximumPropertyBytes ||
+       dataSize > kMaximumPropertyBytes ||
+       (specifierSize && !guestSpecifier) ||
+       (dataSize && !guestData)) {
+        return kAudio_ParamError;
+    }
+
+    std::vector<uint8_t> specifier(specifierSize ? specifierSize : 1);
+    if(specifierSize &&
+       !ReadGuestBytes(guestSpecifier, specifierSize, specifier.data())) {
+        return kAudio_ParamError;
+    }
+
+    std::vector<uint8_t> data(dataSize ? dataSize : 1);
+    if(dataSize && !ReadGuestBytes(guestData, dataSize, data.data()))
+        return kAudio_ParamError;
+
+    return AudioServicesSetProperty(
+        property, specifierSize,
+        specifierSize ? specifier.data() : nullptr,
+        dataSize,
+        dataSize ? data.data() : nullptr);
+}
+
 void RemoteIOOutputCallback(void *rawEntry, AudioQueueRef queue,
                             AudioQueueBufferRef nativeBuffer) {
     const uintptr_t rawToken = reinterpret_cast<uintptr_t>(rawEntry);
@@ -4450,6 +4747,42 @@ extern "C" u32 LC32_AudioToolbox_Dispatch(u32 opcode, u32 guestCall, u32) {
             return static_cast<u32>(DispatchRemoteIOOutputSubmit(call));
         case LC32AudioToolboxOpRemoteIOOutputStop:
             return static_cast<u32>(DispatchRemoteIOOutputStop(call));
+        case LC32AudioToolboxOpAudioServicesCreateSystemSoundID:
+            return static_cast<u32>(
+                DispatchAudioServicesCreateSystemSoundID(call));
+        case LC32AudioToolboxOpAudioServicesPlaySystemSound:
+            if(!RequireSlots(call, 1))
+                return static_cast<u32>(kAudio_ParamError);
+            AudioServicesPlaySystemSound(
+                static_cast<SystemSoundID>(SlotU32(call, 0)));
+            return static_cast<u32>(noErr);
+        case LC32AudioToolboxOpAudioServicesPlayAlertSound:
+            if(!RequireSlots(call, 1))
+                return static_cast<u32>(kAudio_ParamError);
+            AudioServicesPlayAlertSound(
+                static_cast<SystemSoundID>(SlotU32(call, 0)));
+            return static_cast<u32>(noErr);
+        case LC32AudioToolboxOpAudioServicesDisposeSystemSoundID:
+            return static_cast<u32>(
+                DispatchAudioServicesDisposeSystemSoundID(call));
+        case LC32AudioToolboxOpAudioServicesAddSystemSoundCompletion:
+            return static_cast<u32>(
+                DispatchAudioServicesAddSystemSoundCompletion(call));
+        case LC32AudioToolboxOpAudioServicesRemoveSystemSoundCompletion:
+            return static_cast<u32>(
+                DispatchAudioServicesRemoveSystemSoundCompletion(call));
+        case LC32AudioToolboxOpAudioServicesGetPropertyInfo:
+            return static_cast<u32>(
+                DispatchAudioServicesGetPropertyInfo(call));
+        case LC32AudioToolboxOpAudioServicesGetProperty:
+            return static_cast<u32>(
+                DispatchAudioServicesGetProperty(call));
+        case LC32AudioToolboxOpAudioServicesSetProperty:
+            return static_cast<u32>(
+                DispatchAudioServicesSetProperty(call));
+        case LC32AudioToolboxOpAudioSessionGetPropertySize:
+            return static_cast<u32>(
+                DispatchAudioSessionGetPropertySize(call));
     }
     return static_cast<u32>(kAudio_ParamError);
 }

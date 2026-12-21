@@ -1037,21 +1037,72 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             if(!RequireCoreGraphicsSlots(call, 4)) return 0;
             CGDataProviderRef provider =
                 SlotHostObject<CGDataProviderRef>(call, 0);
-            /* A CGFloat decode array has no length in this API.  Never pass
-             * the guest address to CoreGraphics; reject it until the required
-             * component count can be established safely. */
-            if(!provider || SlotU32(call, 1) != 0) return 0;
+            if(!provider ||
+               CFGetTypeID(provider) != CGDataProviderGetTypeID()) {
+                return 0;
+            }
 
+            const u32 guestDecode = SlotU32(call, 1);
             const bool shouldInterpolate = SlotU32(call, 2) != 0;
-            const auto intent = static_cast<CGColorRenderingIntent>(
-                SlotU32(call, 3));
-            CGImageRef image =
-                static_cast<LC32CoreGraphicsOpcode>(opcode) ==
-                        LC32CoreGraphicsOpImageCreateWithJPEGDataProvider
+            const u32 intentValue = SlotU32(call, 3);
+            if(intentValue > kCGRenderingIntentSaturation) return 0;
+            const auto intent = static_cast<CGColorRenderingIntent>(intentValue);
+            const bool isJPEG = static_cast<LC32CoreGraphicsOpcode>(opcode) ==
+                LC32CoreGraphicsOpImageCreateWithJPEGDataProvider;
+
+            if(!guestDecode) {
+                CGImageRef image = isJPEG
                     ? CGImageCreateWithJPEGDataProvider(provider, nullptr,
                         shouldInterpolate, intent)
                     : CGImageCreateWithPNGDataProvider(provider, nullptr,
                         shouldInterpolate, intent);
+                if(!image) return 0;
+                return LC32GuestObjectForOwnedHostObject(image);
+            }
+
+            /* Snapshot the provider so we can determine the image color space
+             * component count without double-consuming a sequential provider,
+             * then marshal the guest float decode array to host CGFloat[]. */
+            CFDataRef providerData = CGDataProviderCopyData(provider);
+            if(!providerData) return 0;
+            CGDataProviderRef replayProvider =
+                CGDataProviderCreateWithCFData(providerData);
+            CFRelease(providerData);
+            if(!replayProvider) return 0;
+
+            CGImageRef probe = isJPEG
+                ? CGImageCreateWithJPEGDataProvider(replayProvider, nullptr,
+                    shouldInterpolate, intent)
+                : CGImageCreateWithPNGDataProvider(replayProvider, nullptr,
+                    shouldInterpolate, intent);
+            if(!probe) {
+                CGDataProviderRelease(replayProvider);
+                return 0;
+            }
+
+            CGColorSpaceRef colorSpace = CGImageGetColorSpace(probe);
+            const size_t componentCount = colorSpace
+                ? CGColorSpaceGetNumberOfComponents(colorSpace) : 0;
+            CGImageRelease(probe);
+
+            std::vector<CGFloat> decodeValues;
+            const CGFloat *decode = nullptr;
+            if(!componentCount ||
+               componentCount > kMaximumColorComponents ||
+               componentCount > SIZE_MAX / 2 ||
+               !ReadGuestCGFloatArray(guestDecode,
+                   componentCount * 2, false,
+                   decodeValues, decode)) {
+                CGDataProviderRelease(replayProvider);
+                return 0;
+            }
+
+            CGImageRef image = isJPEG
+                ? CGImageCreateWithJPEGDataProvider(replayProvider, decode,
+                    shouldInterpolate, intent)
+                : CGImageCreateWithPNGDataProvider(replayProvider, decode,
+                    shouldInterpolate, intent);
+            CGDataProviderRelease(replayProvider);
             if(!image) return 0;
             return LC32GuestObjectForOwnedHostObject(image);
         }

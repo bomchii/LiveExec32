@@ -1,5 +1,9 @@
 #import <GameKit/GameKit.h>
 #import <LC32/LC32.h>
+#import <dispatch/dispatch.h>
+#if !__has_feature(objc_arc)
+#include <Block.h>
+#endif
 
 /*
  * Some games built with early Apple LLVM versions set BLOCK_HAS_SIGNATURE on
@@ -37,6 +41,48 @@
 
 - (void)setCategory:(NSString *)category {
     self.identifier = category;
+}
+
+@end
+
+@implementation GKScore (LC32LegacyPropertyCompatibility)
+
+- (NSString *)category {
+    return self.leaderboardIdentifier;
+}
+
+- (void)setCategory:(NSString *)category {
+    self.leaderboardIdentifier = category;
+}
+
+- (void)reportScoreWithCompletionHandler:
+        (void (^)(NSError *error))completionHandler {
+    if(![GKLocalPlayer localPlayer].isAuthenticated) {
+        if(!completionHandler) return;
+#if __has_feature(objc_arc)
+        void (^copied)(NSError *) = [completionHandler copy];
+#else
+        void (^copied)(NSError *) = Block_copy(completionHandler);
+#endif
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSError *error = [NSError errorWithDomain:@"GKErrorDomain"
+                                                 code:2
+                                             userInfo:nil];
+            copied(error);
+#if !__has_feature(objc_arc)
+            Block_release(copied);
+#endif
+        });
+        return;
+    }
+
+    void (^typedHandler)(NSError *) = nil;
+    if(completionHandler) {
+        typedHandler = ^(NSError *error) {
+            completionHandler(error);
+        };
+    }
+    [GKScore reportScores:@[self] withCompletionHandler:typedHandler];
 }
 
 @end
