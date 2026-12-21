@@ -3354,6 +3354,15 @@ extern "C" u32 LC32UIKitGetLegacyStatusBarOrientation(void) {
         [self lc32_makeKeyAndVisible];
         return;
     }
+    if(self.bounds.size.width <= 0 || self.bounds.size.height <= 0 ||
+            CGRectIsEmpty(self.frame)) {
+        const CGRect screenBounds = UIScreen.mainScreen.bounds;
+        if(!CGRectIsEmpty(screenBounds) &&
+                screenBounds.size.width > 0 &&
+                screenBounds.size.height > 0) {
+            self.frame = screenBounds;
+        }
+    }
     LC32AdoptLegacyRootViewController(self);
     [self lc32_makeKeyAndVisible];
     /* UIWindowScene geometry is authoritative only after makeKeyAndVisible.
@@ -3364,6 +3373,36 @@ extern "C" u32 LC32UIKitGetLegacyStatusBarOrientation(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         LC32ScaleLegacyIPadWindow(self);
     });
+}
+
+@end
+
+@interface UIView (LC32HitTestCompatibility)
+- (UIView *)lc32_hitTest:(CGPoint)point withEvent:(UIEvent *)event;
+@end
+
+@implementation UIView (LC32HitTestCompatibility)
+
++ (void)load {
+    if(!LC32UIKitLegacyCompatibilityEnabled()) return;
+    Method original = class_getInstanceMethod(self,
+                                               @selector(hitTest:withEvent:));
+    Method compatibility = class_getInstanceMethod(
+        self, @selector(lc32_hitTest:withEvent:));
+    if(original && compatibility) {
+        method_exchangeImplementations(original, compatibility);
+    }
+}
+
+- (UIView *)lc32_hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    const char *className = class_getName(self.class);
+    if(className && strncmp(className, "LC32", 4) == 0) {
+        return [self lc32_hitTest:point withEvent:event];
+    }
+    if(self.hidden || self.alpha < 0.01 || !self.userInteractionEnabled) {
+        return nil;
+    }
+    return [self lc32_hitTest:point withEvent:event];
 }
 
 @end

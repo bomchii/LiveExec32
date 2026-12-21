@@ -4,6 +4,7 @@
 #import "LC32ClassicPresentation.h"
 #include "../../include/LC32UIKitCompatibilityConfig.h"
 #if LC32_UIKIT_COMPATIBILITY
+#include <algorithm>
 #include <cmath>
 
 @interface UIScreenMode (LC32ScreenMetricsPrivate)
@@ -16,6 +17,8 @@
 
 @interface UIScreen (LC32GuestScreenMetrics)
 - (CGFloat)lc32_guestScreenScale;
+- (CGFloat)lc32_guestScreenNativeScale;
+- (CGRect)lc32_guestScreenNativeBounds;
 - (CGRect)lc32_classicScreenBounds;
 - (CGRect)lc32_classicApplicationFrame;
 @end
@@ -99,6 +102,41 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
         return scale;
     return scale * (appSize.width / nativeSize.width);
 }
+- (CGFloat)lc32_guestScreenNativeScale {
+    LC32ClassicScreenGeometry saved;
+    if(usesLegacyMetrics || LC32GetClassicScreenGeometry(self, &saved))
+        return [self lc32_guestScreenScale];
+    const SEL selector = @selector(nativeScale);
+    return ((CGFloat (*)(id, SEL))LC32NativeHostMethod(self, selector))(self, selector);
+}
+- (CGRect)lc32_guestScreenNativeBounds {
+    const SEL selector = @selector(nativeBounds);
+    auto nativeGetter = (CGRect (*)(id, SEL))LC32NativeHostMethod(self, selector);
+    LC32ClassicScreenGeometry saved;
+    if(LC32GetClassicScreenGeometry(self, &saved)) {
+        const CGFloat mw = saved.modeSize.width;
+        const CGFloat mh = saved.modeSize.height;
+        if(mw > 0 && mh > 0 && std::isfinite(mw) && std::isfinite(mh)) {
+            const CGFloat w = std::min(mw, mh);
+            const CGFloat h = std::max(mw, mh);
+            return CGRectMake(0, 0, w, h);
+        }
+        return nativeGetter(self, selector);
+    }
+    const CGRect nativeBounds = nativeGetter(self, selector);
+    if(!usesLegacyMetrics) return nativeBounds;
+    const CGFloat nativeScale = NativeScale(self);
+    const CGFloat guestScale = [self lc32_guestScreenScale];
+    if(nativeScale > 0 && std::isfinite(nativeScale) &&
+            guestScale > 0 && std::isfinite(guestScale)) {
+        const CGFloat ratio = guestScale / nativeScale;
+        return CGRectMake(nativeBounds.origin.x * ratio,
+            nativeBounds.origin.y * ratio,
+            nativeBounds.size.width * ratio,
+            nativeBounds.size.height * ratio);
+    }
+    return nativeBounds;
+}
 - (CGRect)lc32_classicScreenBounds {
     LC32ClassicScreenGeometry saved;
     if(LC32GetClassicScreenGeometry(self, &saved)) return saved.bounds;
@@ -135,8 +173,17 @@ LC32ClassicScreenGeometry LC32CaptureGuestScreenGeometry(UIScreen *screen) {
     hasApplicationModeSize = class_getInstanceMethod(mode, @selector(_sizeWithLevel:)) != nullptr;
     LC32RegisterHostSelectorHook(mode, @selector(size),
         {@selector(lc32_guestScreenModeSize), nullptr});
-    LC32RegisterHostSelectorHook(objc_getClass("UIScreen"), @selector(scale),
+    Class screenClass = objc_getClass("UIScreen");
+    LC32RegisterHostSelectorHook(screenClass, @selector(scale),
         {@selector(lc32_guestScreenScale), nullptr});
+    if(class_getInstanceMethod(screenClass, @selector(nativeScale)) != nullptr) {
+        LC32RegisterHostSelectorHook(screenClass, @selector(nativeScale),
+            {@selector(lc32_guestScreenNativeScale), nullptr});
+    }
+    if(class_getInstanceMethod(screenClass, @selector(nativeBounds)) != nullptr) {
+        LC32RegisterHostSelectorHook(screenClass, @selector(nativeBounds),
+            {@selector(lc32_guestScreenNativeBounds), nullptr});
+    }
 }
 @end
 #endif

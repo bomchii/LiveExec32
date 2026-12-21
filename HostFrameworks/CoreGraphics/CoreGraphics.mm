@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <vector>
 #include <atomic>
+#include <sys/mman.h>
 
 namespace {
 
@@ -30,6 +31,8 @@ struct BitmapBacking {
     size_t hostBytesPerRow = 0;
     size_t height = 0;
     size_t guestByteCount = 0;
+    size_t mappedGuestByteCount = 0;
+    bool ownsGuestData = false;
     std::unique_ptr<uint8_t[]> bytes;
 };
 
@@ -458,6 +461,11 @@ void ReleaseBitmapBacking(void *releaseInfo, void *) {
         if(iterator != bitmapBackings.end() && iterator->second == backing)
             bitmapBackings.erase(iterator);
     }
+    if(backing->ownsGuestData && backing->guestData != 0 &&
+            backing->mappedGuestByteCount > 0) {
+        (void)Dynarmic_munmap(backing->guestData,
+            backing->mappedGuestByteCount);
+    }
     delete backing;
 }
 
@@ -543,6 +551,28 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
                     }
                     hostData = backing->bytes.get();
                 }
+            } else if(width > 0 && height > 0) {
+                CGContextRef probe = CGBitmapContextCreate(
+                    nullptr, width, height, SlotU32(call, 3), bytesPerRow,
+                    colorSpace, SlotU32(call, 6));
+                if(!probe) return 0;
+                const size_t effectiveBpr = CGBitmapContextGetBytesPerRow(probe);
+                CGContextRelease(probe);
+                if(!effectiveBpr || effectiveBpr > kMaximumBitmapBytes / height)
+                    return 0;
+                const size_t effectiveByteCount = effectiveBpr * height;
+                if(effectiveByteCount > kMaximumBitmapBytes) return 0;
+                hostBytesPerRow = effectiveBpr;
+                backing = new BitmapBacking();
+                backing->ownsGuestData = true;
+                backing->guestData = 0;
+                backing->guestBytesPerRow = effectiveBpr;
+                backing->hostBytesPerRow = effectiveBpr;
+                backing->height = height;
+                backing->guestByteCount = effectiveByteCount;
+                backing->bytes = std::make_unique<uint8_t[]>(effectiveByteCount);
+                memset(backing->bytes.get(), 0, effectiveByteCount);
+                hostData = backing->bytes.get();
             }
 
             CGContextRef context = backing
@@ -1252,10 +1282,46 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
         case LC32CoreGraphicsOpBitmapContextGetData: {
             if(!RequireCoreGraphicsSlots(call, 1)) return 0;
             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
-            BitmapBacking *backing = context
-                ? FindBitmapBacking(context) : nullptr;
-            if(context && backing) SyncBitmapBacking(context, backing);
-            return backing ? backing->guestData : 0;
+            if(!context) return 0;
+            BitmapBacking *backing = nullptr;
+            bool needsGuestAllocation = false;
+            size_t guestByteCount = 0;
+            {
+                std::lock_guard<std::mutex> lock(bitmapBackingsMutex);
+                const auto iterator = bitmapBackings.find(context);
+                if(iterator == bitmapBackings.end()) return 0;
+                backing = iterator->second;
+                if(backing && backing->ownsGuestData &&
+                        backing->guestData == 0 &&
+                        backing->guestByteCount > 0) {
+                    needsGuestAllocation = true;
+                    guestByteCount = backing->guestByteCount;
+                }
+            }
+            if(!backing) return 0;
+            if(needsGuestAllocation) {
+                const size_t mappedSize =
+                    (guestByteCount + DYN_PAGE_MASK) & ~size_t(DYN_PAGE_MASK);
+                const u32 mapped = Dynarmic_mmap(
+                    0, mappedSize, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if(mapped == UINT32_MAX) return 0;
+                u32 redundantMapping = 0;
+                {
+                    std::lock_guard<std::mutex> lock(bitmapBackingsMutex);
+                    if(backing->guestData == 0) {
+                        backing->guestData = mapped;
+                        backing->mappedGuestByteCount = mappedSize;
+                    } else {
+                        redundantMapping = mapped;
+                    }
+                }
+                if(redundantMapping != 0) {
+                    (void)Dynarmic_munmap(redundantMapping, mappedSize);
+                }
+            }
+            SyncBitmapBacking(context, backing);
+            return backing->guestData;
         }
         case LC32CoreGraphicsOpContextSetFont: {
             if(!RequireCoreGraphicsSlots(call, 2)) return 0;
