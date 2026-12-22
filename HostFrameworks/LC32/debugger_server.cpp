@@ -1089,7 +1089,8 @@ static void RegisterDebuggerImagesFromDyldNotification() {
                 continue;
             }
         } else {
-            if (guestMappingLen >= 1000) {
+            if (guestMappingLen >=
+                static_cast<int>(sizeof(guestMappings) / sizeof(guestMappings[0]))) {
                 break;
             }
             mappingIndex = guestMappingLen++;

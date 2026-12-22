@@ -236,6 +236,47 @@ std::string ResolveCaseInsensitiveHostPath(
     return current;
 }
 
+std::string TryGameloftSoundArchiveFallback(
+        const std::string &hostPath, const std::string &allowedRoot) {
+    if(hostPath.empty()) {
+        return hostPath;
+    }
+    const size_t slash = hostPath.rfind('/');
+    const size_t baseStart = slash == std::string::npos ? 0 : slash + 1;
+    const std::string baseName = hostPath.substr(baseStart);
+
+    const char *alternateName = nullptr;
+    if(strcasecmp(baseName.c_str(), "sounds_hi.gla") == 0) {
+        alternateName = "sounds.gla";
+    } else if(strcasecmp(baseName.c_str(), "sounds.gla") == 0) {
+        alternateName = "sounds_hi.gla";
+    } else {
+        return hostPath;
+    }
+
+    const int savedErrno = errno;
+    const std::string candidate =
+        hostPath.substr(0, baseStart) + alternateName;
+    if(candidate.size() < PATH_MAX) {
+        struct stat st = {};
+        if(lstat(candidate.c_str(), &st) == 0) {
+            errno = savedErrno;
+            return candidate;
+        }
+        if(errno == ENOENT && !allowedRoot.empty()) {
+            const std::string resolved =
+                ResolveCaseInsensitiveHostPath(candidate, allowedRoot);
+            if(resolved != candidate && resolved.size() < PATH_MAX &&
+                    lstat(resolved.c_str(), &st) == 0) {
+                errno = savedErrno;
+                return resolved;
+            }
+        }
+    }
+    errno = savedErrno;
+    return hostPath;
+}
+
 } // anonymous namespace
 
 // Returns true if a target path starts with base
@@ -367,6 +408,14 @@ bool LC32Filesystem::pathGuestToHost(const char *input, char *output) {
                 ResolveCaseInsensitiveHostPath(hostPath, bestRoot);
             if(resolved != hostPath && resolved.size() < PATH_MAX) {
                 memcpy(output, resolved.c_str(), resolved.size() + 1);
+            }
+        }
+        if(lstat(output, &st) != 0 && errno == ENOENT) {
+            const std::string currentPath(output);
+            const std::string fallback =
+                TryGameloftSoundArchiveFallback(currentPath, bestRoot);
+            if(fallback != currentPath && fallback.size() < PATH_MAX) {
+                memcpy(output, fallback.c_str(), fallback.size() + 1);
             }
         }
     }

@@ -105,7 +105,7 @@ struct guest_file_mapping {
     bool debuggerPathResolved;
 };
 extern int guestMappingLen;
-extern guest_file_mapping guestMappings[1000];
+extern guest_file_mapping guestMappings[4096];
 extern size_t guestMappingGeneration;
 
 typedef struct memory_page {

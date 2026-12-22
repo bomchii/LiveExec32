@@ -30,6 +30,7 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <string.h>
+#include <strings.h>
 #include <ctype.h>
 #include <string>
 #include <utility>
@@ -468,7 +469,9 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
     
     // qXfer:libraries:read needs the complete host path so LLDB can load the
     // matching Mach-O and apply its symbols at the reported guest base.
-    if(guestMappingLen >= 1000) {
+    constexpr int kGuestMappingCap = static_cast<int>(
+        sizeof(guestMappings) / sizeof(guestMappings[0]));
+    if(guestMappingLen >= kGuestMappingCap) {
         close(fd);
         munmap(fileMapping, mappingSize);
         LC32MapFileFailure(path, "guest image table is full");
@@ -756,10 +759,10 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
          * Guest segments normally point into the writable whole-file mapping
          * above so dyld and the debugger can patch them. XNU only accepts an
          * app-encryption remap from an executable vnode mapping, so create a
-         * short-lived RX view beginning at the selected slice. A native arm64
-         * process cannot ask mremap_encrypted to begin at an address inside a
-         * 16K page without shifting crypto_start, so reject such an image
-         * instead of decrypting the preceding file bytes.
+         * short-lived RX view beginning at the host-page-aligned slice base.
+         * When a 4 KiB-aligned ARM32 image or FAT slice is not 16 KiB-aligned,
+         * slice the inner page delta cleanly and log instead of hard-failing
+         * if XNU rejects the shifted mremap_encrypted request.
          */
         const uint64_t selectedImageFileOffset64 =
             static_cast<uint64_t>(selectedImageFileOffset);
@@ -773,16 +776,33 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
         }
         if(vm_page_size == 0 ||
                 (vm_page_size & (vm_page_size - 1)) != 0 ||
-                (selectedImageFileOffset & (vm_page_size - 1)) != 0 ||
-                (encryption.cryptoff & (vm_page_size - 1)) != 0) {
+                (encryption.cryptoff & DYN_PAGE_MASK) != 0) {
             LC32MapFileFailure(path,
-                "encrypted ARM32 file offset is not host-page aligned");
+                "encrypted ARM32 file offset is not guest-page aligned");
+        }
+        const uint64_t hostPageMask =
+            static_cast<uint64_t>(vm_page_size) - 1;
+        const uint64_t alignedSliceOffset =
+            selectedImageFileOffset64 & ~hostPageMask;
+        const size_t sliceOffsetDelta = static_cast<size_t>(
+            selectedImageFileOffset64 - alignedSliceOffset);
+        const size_t cryptOffDelta = static_cast<size_t>(
+            static_cast<uint64_t>(encryption.cryptoff) & hostPageMask);
+        const bool hostPageAligned =
+            sliceOffsetDelta == 0 && cryptOffDelta == 0;
+        if(encryptedRangeEnd > SIZE_MAX - sliceOffsetDelta ||
+                static_cast<size_t>(encryptedRangeEnd) + sliceOffsetDelta >
+                    SIZE_MAX - static_cast<size_t>(hostPageMask)) {
+            LC32MapFileFailure(path,
+                "encrypted ARM32 mapping size overflow");
         }
         const size_t decryptionMappingSize =
-            static_cast<size_t>(encryptedRangeEnd);
+            (static_cast<size_t>(encryptedRangeEnd) + sliceOffsetDelta +
+             static_cast<size_t>(hostPageMask)) &
+            ~static_cast<size_t>(hostPageMask);
         void *executableMapping = mmap(nullptr, decryptionMappingSize,
             PROT_READ | PROT_EXEC, MAP_PRIVATE, fd,
-            static_cast<off_t>(selectedImageFileOffset));
+            static_cast<off_t>(alignedSliceOffset));
         if(executableMapping == MAP_FAILED) {
             const int savedErrno = errno;
             char message[256];
@@ -821,7 +841,8 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
                 LC32MapFileFailure(path, message);
             }
             auto *shadowTrigger =
-                static_cast<volatile uint8_t *>(executableMapping);
+                static_cast<volatile uint8_t *>(executableMapping) +
+                sliceOffsetDelta;
             const uint8_t headerByte = shadowTrigger[0];
             shadowTrigger[0] = headerByte;
             if(mprotect(executableMapping, decryptionMappingSize,
@@ -838,7 +859,7 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
         }
         const void *encryptedMapping =
             static_cast<const uint8_t *>(executableMapping) +
-            encryption.cryptoff;
+            sliceOffsetDelta + encryption.cryptoff;
         const int decryptionError = Dynarmic_mremap_encrypted(
             guestEncryptedAddress, encryption.cryptsize,
             encryption.cryptid,
@@ -847,18 +868,30 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
             encryptedMapping);
         (void)munmap(executableMapping, decryptionMappingSize);
         if(decryptionError != 0) {
-            char message[256];
-            snprintf(message, sizeof(message),
-                "could not decrypt main ARM32 image (cryptid %u): %s",
-                encryption.cryptid, strerror(decryptionError));
-            LC32MapFileFailure(path, message);
+            if(!hostPageAligned) {
+                fprintf(stderr,
+                    "LC32: warning: could not decrypt unaligned ARM32 image "
+                    "%s (cryptid %u, cryptoff 0x%x, sliceDelta 0x%zx, "
+                    "cryptDelta 0x%zx, hostPage %zu): %s\n",
+                    path ? path : "(null)", encryption.cryptid,
+                    encryption.cryptoff, sliceOffsetDelta, cryptOffDelta,
+                    static_cast<size_t>(vm_page_size),
+                    strerror(decryptionError));
+            } else {
+                char message[256];
+                snprintf(message, sizeof(message),
+                    "could not decrypt main ARM32 image (cryptid %u): %s",
+                    encryption.cryptid, strerror(decryptionError));
+                LC32MapFileFailure(path, message);
+            }
+        } else {
+            LC32_DEBUG_PRINTF("LC32: decrypted main executable range "
+                "0x%08x-0x%08llx (cryptid %u)\n",
+                guestEncryptedAddress,
+                static_cast<unsigned long long>(
+                    guestEncryptedAddress64 + encryption.cryptsize),
+                encryption.cryptid);
         }
-        LC32_DEBUG_PRINTF("LC32: decrypted main executable range "
-            "0x%08x-0x%08llx (cryptid %u)\n",
-            guestEncryptedAddress,
-            static_cast<unsigned long long>(
-                guestEncryptedAddress64 + encryption.cryptsize),
-            encryption.cryptid);
     }
 
     close(fd);
@@ -1218,76 +1251,401 @@ static void LC32ApplyBuiltInBundleQuirks(const std::string &bundleID) {
         }
     };
 
-    auto hasPrefix = [&](const char *prefix) {
-        const size_t prefixLen = strlen(prefix);
-        return bundleID.size() >= prefixLen &&
-            bundleID.compare(0, prefixLen, prefix) == 0;
+    auto equalsIgnoreCase = [&](const char *expected) {
+        return strcasecmp(bundleID.c_str(), expected) == 0;
     };
 
-    if (hasPrefix("com.pangea.") ||
-            hasPrefix("com.pangeasoft.") ||
-            bundleID == "com.indiagames.brucelee" ||
-            bundleID == "com.2k.bioshock") {
-        applyQuirk("LC32_IGNORE_GL_ERRORS", "1");
-    }
+    auto hasPrefixIgnoreCase = [&](const char *prefix) {
+        const size_t prefixLen = strlen(prefix);
+        return bundleID.size() >= prefixLen &&
+            strncasecmp(bundleID.c_str(), prefix, prefixLen) == 0;
+    };
 
-    if (bundleID == "com.lego.NinjagoSpinjitzuScavengerHunt" ||
-            bundleID == "com.lego.riseofthesnakes" ||
-            bundleID == "com.lego.ninjago.thefinalbattle") {
-        applyQuirk("LC32_FIX_TEXTURE_MIN_FILTER", "1");
-    }
+    struct BundleQuirkKV {
+        const char *key;
+        const char *value;
+    };
+    struct BundleQuirkRule {
+        const char *pattern;
+        bool isPrefix;
+        BundleQuirkKV quirks[3];
+    };
 
-    if (bundleID == "fi.twomenandadog.zombiecatchers") {
-        applyQuirk("LC32_IGNORE_MAIN_RUNLOOP_STOP", "1");
-        applyQuirk("LC32_DISABLE_LEGACY_ADS", "1");
-    }
+    // Specific game entries must precede generic publisher prefixes so more
+    // targeted defaults win; setenv(..., 0) always preserves user overrides.
+    static constexpr BundleQuirkRule kQuirkRules[] = {
+        // --- Existing exact/specific quirks ---
+        {"com.indiagames.brucelee", false,
+            {{"LC32_IGNORE_GL_ERRORS", "1"}, {nullptr, nullptr}}},
+        {"com.2k.bioshock", false,
+            {{"LC32_IGNORE_GL_ERRORS", "1"},
+             {"LC32_HW_MACHINE", "iPhone5,3"},
+             {nullptr, nullptr}}},
+        {"com.2kgames.bioshock", false,
+            {{"LC32_IGNORE_GL_ERRORS", "1"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_HW_MACHINE", "iPhone5,3"}}},
+        {"com.lego.NinjagoSpinjitzuScavengerHunt", false,
+            {{"LC32_FIX_TEXTURE_MIN_FILTER", "1"}, {nullptr, nullptr}}},
+        {"com.lego.riseofthesnakes", false,
+            {{"LC32_FIX_TEXTURE_MIN_FILTER", "1"}, {nullptr, nullptr}}},
+        {"com.lego.ninjago.thefinalbattle", false,
+            {{"LC32_FIX_TEXTURE_MIN_FILTER", "1"}, {nullptr, nullptr}}},
+        {"fi.twomenandadog.zombiecatchers", false,
+            {{"LC32_IGNORE_MAIN_RUNLOOP_STOP", "1"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {nullptr, nullptr}}},
+        {"com.squareenix.dxm", false,
+            {{"LC32_MACH_SEMAPHORE_WAKE_MS", "100"}, {nullptr, nullptr}}},
+        {"com.nexonmobile.dnfswordman", false,
+            {{"LC32_LIMIT_FPS", "30"}, {nullptr, nullptr}}},
+        {"com.dodreams.crashonwheels", false,
+            {{"LC32_PREFER_GLES2_CONTEXT", "1"}, {nullptr, nullptr}}},
+        {"com.wb.GreenLantern", false,
+            {{"LC32_PREFER_GLES2_CONTEXT", "1"}, {nullptr, nullptr}}},
+        {"com.telltalegames.MC100", false,
+            {{"LC32_PREFER_GLES2_CONTEXT", "1"}, {nullptr, nullptr}}},
+        {"com.ea.simcitybv", false,
+            {{"LC32_PREFERRED_LANGUAGES", "en"}, {nullptr, nullptr}}},
+        {"com.ea.simcityinc", false,
+            {{"LC32_PREFERRED_LANGUAGES", "en"}, {nullptr, nullptr}}},
+        {"com.glu.ewarriors2", false,
+            {{"LC32_DISABLE_METAL", "1"},
+             {"LC32_MEMORY_LIMIT_MB", "512"},
+             {nullptr, nullptr}}},
+        {"com.turner.timetangle", false,
+            {{"LC32_DISABLE_METAL", "1"},
+             {"LC32_MEMORY_LIMIT_MB", "512"},
+             {nullptr, nullptr}}},
+        {"com.turner.mixels", false,
+            {{"LC32_DISABLE_METAL", "1"},
+             {"LC32_MEMORY_LIMIT_MB", "512"},
+             {nullptr, nullptr}}},
+        {"com.yuguosoft.robo5", false,
+            {{"LC32_DISABLE_METAL", "1"},
+             {"LC32_MEMORY_LIMIT_MB", "512"},
+             {nullptr, nullptr}}},
+        {"com.miHoYo.HSoDUS", false,
+            {{"LC32_DISABLE_METAL", "1"},
+             {"LC32_MEMORY_LIMIT_MB", "512"},
+             {nullptr, nullptr}}},
 
-    if (bundleID == "com.squareenix.dxm") {
-        applyQuirk("LC32_MACH_SEMAPHORE_WAKE_MS", "100");
-    }
+        // --- Targeted scale / accelerometer quirks ---
+        {"com.zynga.zombiesmash", true,
+            {{"LC32_SCREEN_SCALE", "2"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {nullptr, nullptr}}},
+        {"com.gamedoctors.zombiesmash", true,
+            {{"LC32_SCREEN_SCALE", "2"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {nullptr, nullptr}}},
+        {"com.trinitigame.doodletruck", true,
+            {{"LC32_SCREEN_SCALE", "2"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {nullptr, nullptr}}},
+        {"com.alawar.farmfrenzy", true,
+            {{"LC32_SCREEN_SCALE", "2"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {nullptr, nullptr}}},
+        {"com.alawar.ifarmfrenzy", true,
+            {{"LC32_SCREEN_SCALE", "2"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {nullptr, nullptr}}},
+        {"com.g5e.farmfrenzy", true,
+            {{"LC32_SCREEN_SCALE", "2"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {nullptr, nullptr}}},
+        {"com.demansol.collapsethemall", true,
+            {{"LC32_SYNTHETIC_ACCELEROMETER", "1"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {nullptr, nullptr}}},
 
-    if (bundleID == "com.nexonmobile.dnfswordman") {
-        applyQuirk("LC32_LIMIT_FPS", "30");
-    }
+        // --- Gameloft flagship titles (before com.gameloft. prefix) ---
+        {"com.gameloft.nova3", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.gameloft.moderncombat3", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.gameloft.moderncombat4", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.gameloft.asphalt7", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.gameloft.asphalt8", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.gameloft.gangstarrio", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.gameloft.gangstar3", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.gameloft.gangstarvegas", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.gameloft.gangstar4", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.gameloft.dungeonhunter2", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.gameloft.dungeonhunter3", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.gameloft.dungeonhunter4", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.gameloft.tintin", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.gameloft.sixguns", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.gameloft.axewar", true, // Wild Blood
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.gameloft.wildblood", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
 
-    if (bundleID == "com.rockstargames.gta3vc" ||
-            bundleID == "jp.co.capcom.mhp2gjp" ||
-            bundleID == "jp.co.capcom.mhp2gwd") {
-        applyQuirk("LC32_IOS_VERSION", "7.0");
-    }
+        // --- EA flagship titles (before com.ea. prefix) ---
+        {"com.ea.deadspace", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.ea.masseffectinfiltrator", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.ea.mirrorsedge", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.ea.nfs", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.ea.needforspeed", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.ea.realracing", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.ea.games.r3", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.firemint.realracing", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.ea.redalert", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.ea.battlefield", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.ea.bfbc2", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.ea.fifa", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
 
-    if (bundleID == "com.dodreams.crashonwheels" ||
-            bundleID == "com.wb.GreenLantern" ||
-            bundleID == "com.telltalegames.MC100") {
-        applyQuirk("LC32_PREFER_GLES2_CONTEXT", "1");
-    }
+        // --- Capcom flagship titles (before jp.co.capcom. prefix) ---
+        {"jp.co.capcom.deadrisingus", false,
+            {{"LC32_HW_MACHINE", "iPhone3,1"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"}}},
+        {"jp.co.capcom.mhp2gjp", false,
+            {{"LC32_IOS_VERSION", "7.0"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"}}},
+        {"jp.co.capcom.mhp2gwd", false,
+            {{"LC32_IOS_VERSION", "7.0"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"}}},
+        {"jp.co.capcom.biohazard4", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"jp.co.capcom.re4", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"jp.co.capcom.residentevil4", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"jp.co.capcom.sf4", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"jp.co.capcom.streetfighter4", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"jp.co.capcom.dmc4", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"jp.co.capcom.devilmaycry4", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"jp.co.capcom.monsterhunter", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
 
-    if (bundleID == "com.2k.bioshock") {
-        applyQuirk("LC32_HW_MACHINE", "iPhone5,3");
-    } else if (bundleID == "jp.co.capcom.deadrisingus") {
-        applyQuirk("LC32_HW_MACHINE", "iPhone3,1");
-    } else if (bundleID == "com.rockstargames.gta3vc") {
-        applyQuirk("LC32_HW_MACHINE", "iPhone4,1");
-    }
+        // --- Rockstar flagship titles (before com.rockstargames. prefix) ---
+        {"com.rockstargames.gta3vc", false,
+            {{"LC32_IOS_VERSION", "7.0"},
+             {"LC32_HW_MACHINE", "iPhone4,1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"}}},
+        {"com.rockstargames.gta3", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.rockstargames.gtavc", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.rockstargames.gtactw", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.rockstargames.chinatownwars", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.rockstargames.maxpayne", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
 
-    if (bundleID == "com.ea.simcitybv" ||
-            bundleID == "com.ea.simcityinc") {
-        applyQuirk("LC32_PREFERRED_LANGUAGES", "en");
-    }
+        // --- Gamevil specific (Inotia) ---
+        {"com.gamevil.inotia", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
 
-    if (bundleID == "com.glu.ewarriors2" ||
-            bundleID == "com.turner.timetangle" ||
-            bundleID == "com.turner.mixels" ||
-            bundleID == "com.yuguosoft.robo5" ||
-            bundleID == "com.miHoYo.HSoDUS") {
-        applyQuirk("LC32_DISABLE_METAL", "1");
-        applyQuirk("LC32_MEMORY_LIMIT_MB", "512");
-    }
+        // --- Generic publisher prefixes ---
+        {"com.pangea.", true,
+            {{"LC32_IGNORE_GL_ERRORS", "1"}, {nullptr, nullptr}}},
+        {"com.pangeasoft.", true,
+            {{"LC32_IGNORE_GL_ERRORS", "1"}, {nullptr, nullptr}}},
+        {"com.gameloft.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.ea.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"jp.co.capcom.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.rockstargames.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.epicgames.", true,
+            {{"LC32_IGNORE_GL_ERRORS", "1"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {nullptr, nullptr}}},
+        {"com.chairentertainment.", true,
+            {{"LC32_IGNORE_GL_ERRORS", "1"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {nullptr, nullptr}}},
+        {"com.topgear.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.popcap.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.chillingo.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.halfbrick.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.rovio.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.disney.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.sega.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.konami.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"jp.konami.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.namco.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.namcobandai.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.namcobandaigames.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.glu.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.zynga.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.gamevil.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.kairosoft.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"net.kairosoft.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.squareenix.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.square-enix.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.firemint.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.bulkypix.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.backflipstudios.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.outfit7.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.imangi.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.kiloo.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+    };
 
-    if (bundleID == "com.gameloft.uno" ||
-            hasPrefix("com.topgear.") ||
-            hasPrefix("com.popcap.")) {
-        applyQuirk("LC32_DISABLE_LEGACY_ADS", "1");
+    for (const BundleQuirkRule &rule : kQuirkRules) {
+        const bool matched = rule.isPrefix
+            ? hasPrefixIgnoreCase(rule.pattern)
+            : equalsIgnoreCase(rule.pattern);
+        if (!matched) {
+            continue;
+        }
+        for (const BundleQuirkKV &kv : rule.quirks) {
+            if (kv.key == nullptr) {
+                break;
+            }
+            applyQuirk(kv.key, kv.value);
+        }
     }
 }
 
@@ -1592,7 +1950,9 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
             "LC32_HW_MACHINE",
             "LC32_FIX_TEXTURE_MIN_FILTER",
             "LC32_LIMIT_FPS",
-            "LC32_REVERSE_ATTRIB_LOCATIONS" }) {
+            "LC32_REVERSE_ATTRIB_LOCATIONS",
+            "LC32_SCREEN_SCALE",
+            "LC32_SYNTHETIC_ACCELEROMETER" }) {
         forwardHostVarToGuest(name);
     }
 

@@ -3653,6 +3653,7 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 return true;
             case 1:
                 //backend.reg_write(ArmConst.UC_ARM_REG_R0, sys_dcache_flush(emulator));
+                cpu->Regs()[0] = 0;
                 return true;
             case 2:
                 LC32_DEBUG_PRINTF("TSB set to 0x%08x\n", cpu->Regs()[0]);

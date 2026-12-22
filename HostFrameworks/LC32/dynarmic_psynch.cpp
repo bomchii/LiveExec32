@@ -1,5 +1,6 @@
 /* nativeGuestWaitMutex must be held by the following rwlock helpers. */
 #include "dynarmic_internal.h"
+#include <time.h>
 
 static bool TryHandleNativeGuestRwlockOverlapLocked(
         u32 address, u32 lgen, u32 rwSequence,
@@ -592,10 +593,70 @@ u32 GuestPsynchConditionWait(
         return return_with_carry_direct(
             static_cast<int>(GuestPsynchCountIncrement), false);
     }
-    if (timeoutSeconds != 0 ||
-            (timeoutNanoseconds & 0x3fffffffu) != 0) {
-        /* Cooperative mode has no independent timer source.  Mirroring the
-         * ulock fallback, return a timeout instead of parking forever. */
+    const u32 relativeNanoseconds =
+        timeoutNanoseconds & 0x3fffffffu;
+    if (timeoutSeconds < 0 ||
+            relativeNanoseconds >= 1000000000u) {
+        return return_with_carry_direct(EINVAL, true);
+    }
+    if (timeoutSeconds != 0 || relativeNanoseconds != 0) {
+        /* Cooperative mode has no independent timer source. Wait/yield in
+         * small slices up to the requested timeout deadline so host wakeups
+         * and other runnable guest threads can make progress instead of
+         * spinning on immediate ETIMEDOUT returns. */
+        const auto now = std::chrono::steady_clock::now();
+        const auto maximumSeconds =
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::time_point::max() - now);
+        const auto deadline = timeoutSeconds >= maximumSeconds.count()
+            ? std::chrono::steady_clock::time_point::max()
+            : now + std::chrono::seconds(timeoutSeconds) +
+                std::chrono::nanoseconds(relativeNanoseconds);
+        const bool otherGuestRunnable =
+            GuestThreadCanYieldBeforeBlocking();
+        constexpr auto kSliceDuration = std::chrono::milliseconds(1);
+
+        for (;;) {
+            if (ConsumeGuestConditionPrepost(
+                    condition, conditionSequence)) {
+                return return_with_carry_direct(
+                    static_cast<int>(GuestPsynchCountIncrement), false);
+            }
+            if (debuggerInterruptRequested.load(std::memory_order_acquire) ||
+                    debuggerAllStopRequested.load(std::memory_order_acquire) ||
+                    nativeShutdownRequested.load(std::memory_order_acquire) ||
+                    guestProcessExitRequested.load(std::memory_order_acquire)) {
+                return return_with_carry_direct(EINTR, true);
+            }
+
+            const auto current = std::chrono::steady_clock::now();
+            if (current >= deadline) {
+                break;
+            }
+            const auto remaining = deadline - current;
+            const auto sleepDuration = remaining < kSliceDuration
+                ? remaining
+                : kSliceDuration;
+            const auto ns = std::chrono::duration_cast<
+                std::chrono::nanoseconds>(sleepDuration).count();
+            if (ns > 0) {
+                struct timespec ts = {};
+                ts.tv_sec = static_cast<time_t>(ns / 1000000000ll);
+                ts.tv_nsec = static_cast<long>(ns % 1000000000ll);
+                nanosleep(&ts, nullptr);
+            }
+
+            if (otherGuestRunnable) {
+                if (ConsumeGuestConditionPrepost(
+                        condition, conditionSequence)) {
+                    return return_with_carry_direct(
+                        static_cast<int>(GuestPsynchCountIncrement), false);
+                }
+                (void)GuestThreadYieldBeforeBlocking();
+                break;
+            }
+        }
+
         int error = ETIMEDOUT;
         if (GuestPsynchSequenceDistance(
                 conditionSequence, conditionSSequence) <= 1) {

@@ -2478,19 +2478,114 @@ guest_mach_msg_trap(u32 guest_msg,
             break;
         }
         case DYLD_PROCESS_INFO_NOTIFY_LOAD_ID: {
-            const dyld_process_info_notify_header *Mess = (dyld_process_info_notify_header *)host_header;
-            const dyld_process_info_image_entry* entries = (dyld_process_info_image_entry*)((uintptr_t)Mess + Mess->imagesOffset);
-            uintptr_t stringPool = (uintptr_t)Mess + Mess->stringsOffset;
+            if (send_size < sizeof(dyld_process_info_notify_header)) {
+                break;
+            }
+            const auto *msgBytes =
+                reinterpret_cast<const uint8_t *>(host_header);
+            const auto *Mess =
+                reinterpret_cast<const dyld_process_info_notify_header *>(
+                    host_header);
+            const uint64_t imagesEnd =
+                static_cast<uint64_t>(Mess->imagesOffset) +
+                static_cast<uint64_t>(Mess->imageCount) *
+                    sizeof(dyld_process_info_image_entry);
+            if (Mess->imageCount != 0 &&
+                    (Mess->imagesOffset <
+                        sizeof(dyld_process_info_notify_header) ||
+                     Mess->stringsOffset > send_size ||
+                     imagesEnd > send_size)) {
+                fprintf(stderr,
+                    "LC32: ignoring malformed dyld load notification "
+                    "(count=%u imagesOffset=%u stringsOffset=%u size=%u)\n",
+                    Mess->imageCount, Mess->imagesOffset,
+                    Mess->stringsOffset, send_size);
+                break;
+            }
+            const auto *entries =
+                reinterpret_cast<const dyld_process_info_image_entry *>(
+                    msgBytes + Mess->imagesOffset);
+            constexpr int kGuestMappingCap = static_cast<int>(
+                sizeof(guestMappings) / sizeof(guestMappings[0]));
             std::lock_guard<std::mutex> mappingLock(
                 guestMappingMutex);
-            for(unsigned i=0; i < Mess->imageCount; ++i) {
-                u32 imageAddress = entries[i].loadAddress;
-                char *imagePath = (char *)(stringPool + entries[i].pathStringOffset);
-                // Find __TEXT size
-                struct segment_command *seg = (struct segment_command *)((uintptr_t)get_memory(imageAddress) + sizeof(struct mach_header));
-                while(seg->cmd != LC_SEGMENT || strcmp(seg->segname, SEG_TEXT) != 0){
-                    seg = (struct segment_command *)((uintptr_t)seg + seg->cmdsize);
+            for (unsigned i = 0; i < Mess->imageCount; ++i) {
+                if (entries[i].loadAddress == 0 ||
+                        entries[i].loadAddress > UINT32_MAX) {
+                    continue;
                 }
+                const u32 imageAddress =
+                    static_cast<u32>(entries[i].loadAddress);
+                if (entries[i].pathStringOffset >= send_size) {
+                    continue;
+                }
+                const size_t pathMaxLen =
+                    send_size - entries[i].pathStringOffset;
+                const char *imagePath =
+                    reinterpret_cast<const char *>(
+                        msgBytes + entries[i].pathStringOffset);
+                if (strnlen(imagePath, pathMaxLen) == pathMaxLen) {
+                    continue;
+                }
+
+                // Safely read Mach-O header and load commands via guest memory
+                // helpers rather than dereferencing raw get_memory() pointers.
+                struct mach_header header = {};
+                if (Dynarmic_mem_1read(
+                        imageAddress, sizeof(header),
+                        reinterpret_cast<char *>(&header)) != 0 ||
+                        header.magic != MH_MAGIC ||
+                        header.ncmds > 4096 ||
+                        header.sizeofcmds > 1024u * 1024u ||
+                        static_cast<uint64_t>(imageAddress) +
+                            sizeof(header) + header.sizeofcmds >
+                            (UINT64_C(1) << 32)) {
+                    continue;
+                }
+                std::vector<uint8_t> loadCommands(header.sizeofcmds);
+                if (!loadCommands.empty() &&
+                        Dynarmic_mem_1read(
+                            static_cast<u64>(imageAddress) + sizeof(header),
+                            loadCommands.size(),
+                            reinterpret_cast<char *>(
+                                loadCommands.data())) != 0) {
+                    continue;
+                }
+                u32 textSize = 0;
+                bool foundText = false;
+                size_t cmdOffset = 0;
+                for (uint32_t cmdIndex = 0;
+                        cmdIndex < header.ncmds; ++cmdIndex) {
+                    if (sizeof(struct load_command) >
+                            loadCommands.size() - cmdOffset) {
+                        break;
+                    }
+                    struct load_command lc = {};
+                    memcpy(&lc, loadCommands.data() + cmdOffset, sizeof(lc));
+                    if (lc.cmdsize < sizeof(struct load_command) ||
+                            (lc.cmdsize % sizeof(uint32_t)) != 0 ||
+                            lc.cmdsize > loadCommands.size() - cmdOffset) {
+                        break;
+                    }
+                    if (lc.cmd == LC_SEGMENT &&
+                            lc.cmdsize >= sizeof(struct segment_command)) {
+                        struct segment_command seg = {};
+                        memcpy(&seg, loadCommands.data() + cmdOffset,
+                            sizeof(seg));
+                        if (strncmp(seg.segname, SEG_TEXT,
+                                sizeof(seg.segname)) == 0) {
+                            textSize = seg.vmsize;
+                            foundText = true;
+                            break;
+                        }
+                    }
+                    cmdOffset += lc.cmdsize;
+                }
+                if (!foundText || textSize == 0 ||
+                        imageAddress > UINT32_MAX - textSize) {
+                    continue;
+                }
+
                 char hostImagePath[PATH_MAX];
                 const bool debuggerPathResolved =
                     ResolveDebuggerImagePath(imagePath, hostImagePath);
@@ -2507,7 +2602,7 @@ guest_mach_msg_trap(u32 guest_msg,
                     }
                     free(const_cast<char *>(guestMappings[mappingIndex].name));
                 } else {
-                    if (guestMappingLen >= 1000) {
+                    if (guestMappingLen >= kGuestMappingCap) {
                         fprintf(stderr,
                                 "LC32: too many mapped images for debugger\n");
                         break;
@@ -2520,9 +2615,12 @@ guest_mach_msg_trap(u32 guest_msg,
                     debuggerPathResolved;
                 guestMappings[mappingIndex].start = imageAddress;
                 guestMappings[mappingIndex].end =
-                    imageAddress + seg->vmsize;
+                    imageAddress + textSize;
+                void *imageHostMemory = get_memory(imageAddress);
                 guestMappings[mappingIndex].hostAddr =
-                    (uintptr_t)get_memory(imageAddress);
+                    imageHostMemory != nullptr
+                        ? reinterpret_cast<uintptr_t>(imageHostMemory)
+                        : 0;
                 // Even when ROOT_PATH only contains a dyld shared cache, LLDB
                 // can resolve this original guest path through its matching
                 // DeviceSupport Symbols tree.
@@ -8967,15 +9065,16 @@ int Dynarmic_mremap_encrypted(
             (hostPageSize & (hostPageSize - 1)) != 0) {
         return EINVAL;
     }
-    if((hostStart & (hostPageSize - 1)) != 0) {
-        /* Expanding the request backwards to a native-page boundary changes
-         * both crypto_start and the vnode backing offset, which can make the
-         * FairPlay pager decrypt plaintext preceding a 4K-aligned range. */
+    /* On 16 KiB host pages, 4 KiB-aligned ARM32 ranges start mid-page.
+     * Align the staging base down to vm_page_size and slice leadingBytes
+     * out after the remap; if XNU rejects the shifted crypto_start, log
+     * cleanly and return the kernel error. */
+    const uintptr_t hostBase = hostStart & ~(hostPageSize - 1);
+    const size_t leadingBytes = hostStart - hostBase;
+    if(length > SIZE_MAX - leadingBytes) {
         return EINVAL;
     }
-    const uintptr_t hostBase = hostStart;
-    const size_t leadingBytes = 0;
-    const size_t protectedLength = length;
+    const size_t protectedLength = leadingBytes + length;
     if(protectedLength > SIZE_MAX - (hostPageSize - 1)) {
         return EINVAL;
     }
@@ -9073,6 +9172,13 @@ int Dynarmic_mremap_encrypted(
     const bool remapFailed = threadHandle.cpsr->hasCarry();
     threadHandle.cpsr->setCarry(originalCarry);
     if(remapFailed) {
+        if(leadingBytes != 0) {
+            fprintf(stderr,
+                "LC32: mremap_encrypted rejected unaligned range "
+                "(start=0x%x length=0x%x cryptid=%u leading=%zu): %s\n",
+                start, length, cryptid, leadingBytes,
+                strerror(remapResult));
+        }
         releaseStagingMapping();
         return remapResult;
     }

@@ -2,7 +2,7 @@
 
 ////////
 int guestMappingLen = 0;
-guest_file_mapping guestMappings[1000];
+guest_file_mapping guestMappings[4096];
 size_t guestMappingGeneration = 0;
 
 static void AppendDyldGuestImages(
@@ -12,7 +12,9 @@ std::vector<GuestImageSnapshot> SnapshotGuestImages() {
     std::vector<GuestImageSnapshot> images;
     {
         std::lock_guard<std::mutex> lock(guestMappingMutex);
-        const int count = std::max(0, std::min(guestMappingLen, 1000));
+        constexpr int kGuestMappingCap = static_cast<int>(
+            sizeof(guestMappings) / sizeof(guestMappings[0]));
+        const int count = std::max(0, std::min(guestMappingLen, kGuestMappingCap));
         images.reserve(static_cast<size_t>(count));
         for (int index = 0; index < count; ++index) {
             const guest_file_mapping &mapping = guestMappings[index];
