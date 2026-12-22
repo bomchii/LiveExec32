@@ -544,7 +544,7 @@ CFDataRef CFNetServiceCreateTXTDataWithDictionary(
 typedef struct {
     CFStreamError errorSlot; /* offset 0: staged by host on foreign-thread callback */
     void *info;
-    void (*release)(void *);
+    CFAllocatorReleaseCallBack release;
     uint32_t browser;
     uint32_t callback;
 } LC32CFNetworkClientBox;
@@ -559,7 +559,7 @@ _Static_assert(sizeof(CFStreamError) == 8,
 static void LC32CFNetworkClientBoxRelease(void *boxPtr) {
     LC32CFNetworkClientBox *box = (LC32CFNetworkClientBox *)boxPtr;
     if(!box) return;
-    void (*releaseFn)(void *) = box->release;
+    CFAllocatorReleaseCallBack releaseFn = box->release;
     void *info = box->info;
     free(box);
     if(releaseFn) releaseFn(info);
@@ -806,6 +806,7 @@ CFNetServiceBrowserRef CFNetServiceBrowserCreate(
     box->callback = (uint32_t)(uintptr_t)clientCB;
 
     /* Host consumes box even if CFNetServiceBrowserCreate returns NULL. */
+    SEL browserInvokeSel = @selector(lc32_invokeWithBox:flags:item:error:);
     CFNetServiceBrowserRef browser =
         (CFNetServiceBrowserRef)LC32_CFNETWORK_CALL(
             LC32CFNetworkOpNetServiceBrowserCreate,
@@ -815,7 +816,7 @@ CFNetServiceBrowserRef CFNetServiceBrowserCreate(
             LC32_CFNETWORK_U32((uintptr_t)context.copyDescription),
             LC32_CFNETWORK_U32((uintptr_t)box),
             LC32_CFNETWORK_U32((uintptr_t)[LC32CFNetServiceBrowserTrampoline class]),
-            LC32_CFNETWORK_U32((uintptr_t)@selector(lc32_invokeWithBox:flags:item:error:)));
+            LC32_CFNETWORK_U32((uintptr_t)browserInvokeSel));
     if(browser) {
         box->browser = (uint32_t)(uintptr_t)browser;
     }
