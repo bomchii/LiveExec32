@@ -634,7 +634,9 @@ void CGGradientRelease(CGGradientRef gradient) {
 }
 
 CGDataProviderRef CGDataProviderCreateWithURL(CFURLRef url) {
-    return nil;
+    return url ? (CGDataProviderRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpDataProviderCreateWithURL,
+        LC32_CG_HOST(url)) : NULL;
 }
 
 CGDataProviderRef CGDataProviderCreateWithFilename(const char *filename) {
@@ -2258,4 +2260,174 @@ void CGContextDrawPDFPage(CGContextRef context, CGPDFPageRef page) {
     if(!context || !page) return;
     LC32_CG_CALL(LC32CoreGraphicsOpContextDrawPDFPage,
         LC32_CG_HOST(context), LC32_CG_HOST(page));
+}
+
+#pragma mark Wave 7 CoreGraphics legacy & remaining gaps
+
+void CGContextSelectFont(CGContextRef context, const char *name, CGFloat size,
+                         CGTextEncoding textEncoding) {
+    if(!context || !name) return;
+    const size_t length = strnlen(name, LC32CoreGraphicsMaximumFilenameBytes + 1);
+    if(length > LC32CoreGraphicsMaximumFilenameBytes) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpContextSelectFont,
+        LC32_CG_HOST(context), LC32_CG_U32((uintptr_t)name),
+        LC32_CG_U32(length), LC32_CG_F32(size), LC32_CG_U32(textEncoding));
+}
+
+void CGContextShowText(CGContextRef context, const char *string, size_t length) {
+    if(!context || !string || !length) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpContextShowText,
+        LC32_CG_HOST(context), LC32_CG_U32((uintptr_t)string),
+        LC32_CG_U32(length));
+}
+
+void CGContextShowTextAtPoint(CGContextRef context, CGFloat x, CGFloat y,
+                              const char *string, size_t length) {
+    if(!context || !string || !length) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpContextShowTextAtPoint,
+        LC32_CG_HOST(context), LC32_CG_F32(x), LC32_CG_F32(y),
+        LC32_CG_U32((uintptr_t)string), LC32_CG_U32(length));
+}
+
+void CGContextShowGlyphsWithAdvances(CGContextRef context,
+                                     const CGGlyph *glyphs,
+                                     const CGSize *advances, size_t count) {
+    if(!context || !glyphs || !advances || !count) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpContextShowGlyphsWithAdvances,
+        LC32_CG_HOST(context), LC32_CG_U32((uintptr_t)glyphs),
+        LC32_CG_U32((uintptr_t)advances), LC32_CG_U32(count));
+}
+
+CGImageRef CGImageCreateWithMaskingColors(CGImageRef image,
+                                          const CGFloat *components) {
+    if(!image || !components) return NULL;
+    return (CGImageRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpImageCreateWithMaskingColors,
+        LC32_CG_HOST(image), LC32_CG_U32((uintptr_t)components));
+}
+
+void CGColorSpaceGetColorTable(CGColorSpaceRef space, uint8_t *table) {
+    if(!space || !table) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpColorSpaceGetColorTable,
+        LC32_CG_HOST(space), LC32_CG_U32((uintptr_t)table));
+}
+
+void CGContextDrawLayerInRect(CGContextRef context, CGRect rect,
+                              CGLayerRef layer) {
+    if(!context || !layer) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpContextDrawLayerInRect,
+        LC32_CG_HOST(context),
+        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
+        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height),
+        LC32_CG_HOST(layer));
+}
+
+CGPathRef CGPathCreateCopyByStrokingPath(CGPathRef path,
+                                         const CGAffineTransform *transform,
+                                         CGFloat lineWidth, CGLineCap lineCap,
+                                         CGLineJoin lineJoin,
+                                         CGFloat miterLimit) {
+    if(!path) return NULL;
+    return (CGPathRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpPathCreateCopyByStrokingPath,
+        LC32_CG_HOST(path), LC32_CG_U32(transform != NULL),
+        transform ? LC32_CG_F32(transform->a) : 0,
+        transform ? LC32_CG_F32(transform->b) : 0,
+        transform ? LC32_CG_F32(transform->c) : 0,
+        transform ? LC32_CG_F32(transform->d) : 0,
+        transform ? LC32_CG_F32(transform->tx) : 0,
+        transform ? LC32_CG_F32(transform->ty) : 0,
+        LC32_CG_F32(lineWidth), LC32_CG_U32(lineCap),
+        LC32_CG_U32(lineJoin), LC32_CG_F32(miterLimit));
+}
+
+CGPathRef CGPathCreateCopyByDashingPath(CGPathRef path,
+                                        const CGAffineTransform *transform,
+                                        CGFloat phase, const CGFloat *lengths,
+                                        size_t count) {
+    if(!path) return NULL;
+    return (CGPathRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpPathCreateCopyByDashingPath,
+        LC32_CG_HOST(path), LC32_CG_U32(transform != NULL),
+        transform ? LC32_CG_F32(transform->a) : 0,
+        transform ? LC32_CG_F32(transform->b) : 0,
+        transform ? LC32_CG_F32(transform->c) : 0,
+        transform ? LC32_CG_F32(transform->d) : 0,
+        transform ? LC32_CG_F32(transform->tx) : 0,
+        transform ? LC32_CG_F32(transform->ty) : 0,
+        LC32_CG_F32(phase), LC32_CG_U32((uintptr_t)lengths),
+        LC32_CG_U32(count));
+}
+
+void CGPathApply(CGPathRef path, void *info, CGPathApplierFunction function) {
+    if(!path || !function) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpPathApply,
+        LC32_CG_HOST(path), LC32_CG_U32((uintptr_t)info),
+        LC32_CG_U32((uintptr_t)function));
+}
+
+CGShadingRef CGShadingCreateAxial(CGColorSpaceRef space, CGPoint start,
+                                  CGPoint end, CGFunctionRef function,
+                                  bool extendStart, bool extendEnd) {
+    if(!space || !function) return NULL;
+    return (CGShadingRef)LC32_CG_CALL(LC32CoreGraphicsOpShadingCreateAxial,
+        LC32_CG_HOST(space), LC32_CG_F32(start.x), LC32_CG_F32(start.y),
+        LC32_CG_F32(end.x), LC32_CG_F32(end.y), LC32_CG_HOST(function),
+        LC32_CG_U32(extendStart != false), LC32_CG_U32(extendEnd != false));
+}
+
+CGShadingRef CGShadingCreateRadial(CGColorSpaceRef space, CGPoint start,
+                                   CGFloat startRadius, CGPoint end,
+                                   CGFloat endRadius, CGFunctionRef function,
+                                   bool extendStart, bool extendEnd) {
+    if(!space || !function) return NULL;
+    return (CGShadingRef)LC32_CG_CALL(LC32CoreGraphicsOpShadingCreateRadial,
+        LC32_CG_HOST(space), LC32_CG_F32(start.x), LC32_CG_F32(start.y),
+        LC32_CG_F32(startRadius), LC32_CG_F32(end.x), LC32_CG_F32(end.y),
+        LC32_CG_F32(endRadius), LC32_CG_HOST(function),
+        LC32_CG_U32(extendStart != false), LC32_CG_U32(extendEnd != false));
+}
+
+CGShadingRef CGShadingRetain(CGShadingRef shading) {
+    return shading ? (CGShadingRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpShadingRetain, LC32_CG_HOST(shading)) : NULL;
+}
+
+void CGShadingRelease(CGShadingRef shading) {
+    if(!shading) return;
+    const uint64_t hostShading = LC32_CG_HOST(shading);
+    [(id)shading LC32_releaseGuestOwnershipOnly];
+    LC32_CG_CALL(LC32CoreGraphicsOpShadingRelease, hostShading);
+}
+
+void CGContextDrawShading(CGContextRef context, CGShadingRef shading) {
+    if(!context || !shading) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpContextDrawShading,
+        LC32_CG_HOST(context), LC32_CG_HOST(shading));
+}
+
+CGFunctionRef CGFunctionCreate(void *info, size_t domainDimension,
+                               const CGFloat *domain, size_t rangeDimension,
+                               const CGFloat *range,
+                               const CGFunctionCallbacks *callbacks) {
+    if(!callbacks || callbacks->version != 0 || !callbacks->evaluate)
+        return NULL;
+    return (CGFunctionRef)LC32_CG_CALL(LC32CoreGraphicsOpFunctionCreate,
+        LC32_CG_U32((uintptr_t)info), LC32_CG_U32(domainDimension),
+        LC32_CG_U32((uintptr_t)domain), LC32_CG_U32(rangeDimension),
+        LC32_CG_U32((uintptr_t)range),
+        LC32_CG_U32((uintptr_t)callbacks->evaluate),
+        LC32_CG_U32((uintptr_t)callbacks->releaseInfo));
+}
+
+CGFunctionRef CGFunctionRetain(CGFunctionRef function) {
+    return function ? (CGFunctionRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpFunctionRetain, LC32_CG_HOST(function)) : NULL;
+}
+
+void CGFunctionRelease(CGFunctionRef function) {
+    if(!function) return;
+    const uint64_t hostFunction = LC32_CG_HOST(function);
+    [(id)function LC32_releaseGuestOwnershipOnly];
+    LC32_CG_CALL(LC32CoreGraphicsOpFunctionRelease, hostFunction);
 }

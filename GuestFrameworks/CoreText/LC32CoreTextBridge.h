@@ -28,6 +28,10 @@ typedef struct {
 } LC32CoreTextRect32;
 
 typedef struct {
+    uint32_t a, b, c, d, tx, ty;
+} LC32CoreTextTransform32;
+
+typedef struct {
     uint32_t valueLow;
     uint32_t valueHigh;
     uint32_t ascent;
@@ -105,6 +109,71 @@ typedef enum : uint32_t {
     LC32CoreTextOpTypesetterSuggestLineBreak = 54,
     LC32CoreTextOpFontManagerRegisterGraphicsFont = 55,
     LC32CoreTextOpFontManagerUnregisterGraphicsFont = 56,
+    /* Wave 7: custom font registration & creation/fallback */
+    LC32CoreTextOpFontManagerRegisterFontsForURL = 57,
+    LC32CoreTextOpFontManagerUnregisterFontsForURL = 58,
+    LC32CoreTextOpFontManagerRegisterFontsForURLs = 59,
+    LC32CoreTextOpFontManagerCreateFontDescriptorsFromURL = 60,
+    LC32CoreTextOpFontCreateForString = 61,
+    LC32CoreTextOpFontCreateCopyWithSymbolicTraits = 62,
+    LC32CoreTextOpFontCreatePathForGlyph = 63,
+    LC32CoreTextOpRunDraw = 64,
+    /* Wave 7: font names, metrics, tables & glyph lookup */
+    LC32CoreTextOpFontCopyPostScriptName = 65,
+    LC32CoreTextOpFontCopyFullName = 66,
+    LC32CoreTextOpFontCopyDisplayName = 67,
+    LC32CoreTextOpFontCopyName = 68,
+    LC32CoreTextOpFontCopyLocalizedName = 69,
+    LC32CoreTextOpFontCopyAttribute = 70,
+    LC32CoreTextOpFontCopyTraits = 71,
+    LC32CoreTextOpFontCopyCharacterSet = 72,
+    LC32CoreTextOpFontCopyTable = 73,
+    LC32CoreTextOpFontCopyAvailableTables = 74,
+    LC32CoreTextOpFontCopyDefaultCascadeListForLanguages = 75,
+    LC32CoreTextOpFontGetUnitsPerEm = 76,
+    LC32CoreTextOpFontGetCapHeight = 77,
+    LC32CoreTextOpFontGetXHeight = 78,
+    LC32CoreTextOpFontGetUnderlinePosition = 79,
+    LC32CoreTextOpFontGetBoundingBox = 80,
+    LC32CoreTextOpFontGetGlyphWithName = 81,
+    LC32CoreTextOpFontGetMatrix = 82,
+    /* Wave 7: descriptors, frames, lines, typesetters, runs, styles, tabs & delegates */
+    LC32CoreTextOpFontDescriptorCreateWithNameAndSize = 83,
+    LC32CoreTextOpFontDescriptorCreateCopyWithAttributes = 84,
+    LC32CoreTextOpFontDescriptorCreateCopyWithSymbolicTraits = 85,
+    LC32CoreTextOpFontDescriptorCopyAttributes = 86,
+    LC32CoreTextOpFontDescriptorCopyAttribute = 87,
+    LC32CoreTextOpFontDescriptorCreateMatchingFontDescriptors = 88,
+    LC32CoreTextOpFontDescriptorCreateMatchingFontDescriptor = 89,
+    LC32CoreTextOpFrameGetVisibleStringRange = 90,
+    LC32CoreTextOpFrameGetStringRange = 91,
+    LC32CoreTextOpFrameGetFrameAttributes = 92,
+    LC32CoreTextOpLineCreateJustifiedLine = 93,
+    LC32CoreTextOpLineGetTrailingWhitespaceWidth = 94,
+    LC32CoreTextOpTypesetterCreateWithAttributedStringAndOptions = 95,
+    LC32CoreTextOpTypesetterCreateLineWithOffset = 96,
+    LC32CoreTextOpTypesetterSuggestLineBreakWithOffset = 97,
+    LC32CoreTextOpTypesetterSuggestClusterBreak = 98,
+    LC32CoreTextOpTypesetterSuggestClusterBreakWithOffset = 99,
+    LC32CoreTextOpRunGetImageBounds = 100,
+    LC32CoreTextOpRunGetTextMatrix = 101,
+    LC32CoreTextOpParagraphStyleGetValueForSpecifier = 102,
+    LC32CoreTextOpParagraphStyleCreateCopy = 103,
+    LC32CoreTextOpTextTabCreate = 104,
+    LC32CoreTextOpTextTabGetAlignment = 105,
+    LC32CoreTextOpTextTabGetLocation = 106,
+    LC32CoreTextOpRunDelegateCreate = 107,
+    LC32CoreTextOpRunDelegateGetRefCon = 108,
+    LC32CoreTextOpRunDelegateGetTypeID = 109,
+    /* Wave 7: CF TypeIDs */
+    LC32CoreTextOpFontGetTypeID = 110,
+    LC32CoreTextOpFontDescriptorGetTypeID = 111,
+    LC32CoreTextOpFrameGetTypeID = 112,
+    LC32CoreTextOpFramesetterGetTypeID = 113,
+    LC32CoreTextOpLineGetTypeID = 114,
+    LC32CoreTextOpRunGetTypeID = 115,
+    LC32CoreTextOpTypesetterGetTypeID = 116,
+    LC32CoreTextOpParagraphStyleGetTypeID = 117,
 } LC32CoreTextOpcode;
 
 #endif

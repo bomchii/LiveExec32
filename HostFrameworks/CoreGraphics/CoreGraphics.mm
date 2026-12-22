@@ -1,5 +1,6 @@
 @import Darwin;
 @import CoreGraphics;
+@import CoreText;
 #include "bridge.h"
 #include "LC32CoreGraphicsHost.h"
 #include "../../GuestFrameworks/CoreGraphics/LC32CoreGraphicsBridge.h"
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 #include <atomic>
@@ -181,6 +183,220 @@ void SequentialReleaseInfoBridge(void *info) {
 
 std::mutex bitmapBackingsMutex;
 std::unordered_map<CGContextRef, BitmapBacking *> bitmapBackings;
+
+struct SelectedFontState {
+    std::string fontName;
+    CGFloat fontSize = 12.0;
+    uint32_t textEncoding = 0; // 0 = FontSpecific, 1 = MacRoman
+    CGFloat charSpacing = 0.0;
+};
+
+std::mutex selectedFontsMutex;
+std::unordered_map<CGContextRef, SelectedFontState> selectedFonts;
+
+constexpr size_t kMaximumFunctionDimension = 64;
+
+struct FunctionBacking {
+    u32 guestInfo = 0;
+    u32 guestEvaluate = 0;
+    u32 guestReleaseInfo = 0;
+    size_t domainDimension = 0;
+    size_t rangeDimension = 0;
+    std::atomic<bool> releaseCalled{false};
+};
+
+void FunctionEvaluateBridge(void *info, const CGFloat *inValues,
+                            CGFloat *outValues) {
+    auto *owner = static_cast<std::shared_ptr<FunctionBacking> *>(info);
+    if(!owner || !*owner || !outValues) return;
+    const auto backing = *owner;
+    if(!backing->guestEvaluate || !Dynarmic_guest_thread_is_registered()) {
+        for(size_t i = 0; i < backing->rangeDimension; ++i) outValues[i] = 0;
+        return;
+    }
+    const size_t totalFloats = backing->domainDimension + backing->rangeDimension;
+    const size_t totalBytes = totalFloats * sizeof(float);
+    const u32 guestScratch = AllocateGuestScratch(static_cast<u32>(totalBytes));
+    if(!guestScratch) {
+        for(size_t i = 0; i < backing->rangeDimension; ++i) outValues[i] = 0;
+        return;
+    }
+    const u32 guestIn = guestScratch;
+    const u32 guestOut = guestScratch +
+        static_cast<u32>(backing->domainDimension * sizeof(float));
+    std::vector<float> narrowedIn(backing->domainDimension);
+    for(size_t i = 0; i < backing->domainDimension; ++i)
+        narrowedIn[i] = inValues ? static_cast<float>(inValues[i]) : 0.0f;
+    if(Dynarmic_mem_1write(guestIn, narrowedIn.size() * sizeof(float),
+            reinterpret_cast<char *>(narrowedIn.data())) != 0) {
+        (void)guest_free(guestScratch);
+        for(size_t i = 0; i < backing->rangeDimension; ++i) outValues[i] = 0;
+        return;
+    }
+    u32 args[] = {backing->guestInfo, guestIn, guestOut};
+    (void)LC32InvokeGuestC(backing->guestEvaluate, false, 3, args);
+    std::vector<float> narrowedOut(backing->rangeDimension, 0.0f);
+    (void)Dynarmic_mem_1read(guestOut, narrowedOut.size() * sizeof(float),
+        reinterpret_cast<char *>(narrowedOut.data()));
+    (void)guest_free(guestScratch);
+    for(size_t i = 0; i < backing->rangeDimension; ++i)
+        outValues[i] = static_cast<CGFloat>(narrowedOut[i]);
+}
+
+void FunctionReleaseInfoBridge(void *info) {
+    std::unique_ptr<std::shared_ptr<FunctionBacking>> owner(
+        static_cast<std::shared_ptr<FunctionBacking> *>(info));
+    if(!owner || !*owner) return;
+    const auto backing = *owner;
+    backing->releaseCalled.store(true, std::memory_order_release);
+    if(!backing->guestReleaseInfo) return;
+    u32 args[] = {backing->guestInfo};
+    if(Dynarmic_guest_thread_is_registered()) {
+        (void)LC32InvokeGuestC(backing->guestReleaseInfo, false, 1, args);
+        return;
+    }
+    LC32GuestBlockCallbackDescriptor descriptor = {};
+    descriptor.kind = LC32GuestBlockCallbackKindFunction;
+    descriptor.guestInvoke = backing->guestReleaseInfo;
+    descriptor.argumentCount = 1;
+    descriptor.resultKind = LC32GuestBlockValueVoid;
+    descriptor.arguments[0].kind = LC32GuestBlockValueUnsigned32;
+    descriptor.arguments[0].value = backing->guestInfo;
+    (void)Dynarmic_submit_guest_function_callback(&descriptor);
+}
+
+struct PathApplierContext {
+    u32 guestInfo = 0;
+    u32 guestFunction = 0;
+    u32 guestScratch = 0; // 32 bytes: [0..7] CGPathElement32, [8..31] float points[6]
+};
+
+void PathApplierBridge(void *info, const CGPathElement *element) {
+    auto *ctx = static_cast<PathApplierContext *>(info);
+    if(!ctx || !element || !ctx->guestFunction || !ctx->guestScratch) return;
+    size_t pointCount = 0;
+    switch(element->type) {
+        case kCGPathElementMoveToPoint:
+        case kCGPathElementAddLineToPoint:
+            pointCount = 1; break;
+        case kCGPathElementAddQuadCurveToPoint:
+            pointCount = 2; break;
+        case kCGPathElementAddCurveToPoint:
+            pointCount = 3; break;
+        case kCGPathElementCloseSubpath:
+        default:
+            pointCount = 0; break;
+    }
+    struct {
+        int32_t type;
+        uint32_t points;
+    } guestElement = {
+        static_cast<int32_t>(element->type),
+        ctx->guestScratch + 8u,
+    };
+    if(Dynarmic_mem_1write(ctx->guestScratch, sizeof(guestElement),
+            reinterpret_cast<char *>(&guestElement)) != 0) return;
+    if(pointCount && element->points) {
+        float points[6] = {};
+        for(size_t i = 0; i < pointCount; ++i) {
+            points[i * 2] = static_cast<float>(element->points[i].x);
+            points[i * 2 + 1] = static_cast<float>(element->points[i].y);
+        }
+        if(Dynarmic_mem_1write(ctx->guestScratch + 8u,
+                pointCount * 2 * sizeof(float),
+                reinterpret_cast<char *>(points)) != 0) return;
+    }
+    u32 args[] = {ctx->guestInfo, ctx->guestScratch};
+    (void)LC32InvokeGuestC(ctx->guestFunction, false, 2, args);
+}
+
+bool ShowLegacyText(CGContextRef context, bool atPoint, CGFloat x, CGFloat y,
+                    u32 guestString, size_t length) {
+    if(!context || !guestString || !length ||
+       length > LC32CoreGraphicsMaximumFilenameBytes ||
+       static_cast<uint64_t>(guestString) + length >
+           static_cast<uint64_t>(UINT32_MAX) + 1) {
+        return false;
+    }
+    std::vector<uint8_t> bytes(length);
+    if(Dynarmic_mem_1read(guestString, length,
+            reinterpret_cast<char *>(bytes.data())) != 0) {
+        return false;
+    }
+    SelectedFontState state;
+    {
+        std::lock_guard<std::mutex> lock(selectedFontsMutex);
+        const auto it = selectedFonts.find(context);
+        if(it != selectedFonts.end()) state = it->second;
+    }
+    const bool hasFontName = !state.fontName.empty();
+    CFStringRef fontName = CFStringCreateWithCString(
+        kCFAllocatorDefault,
+        hasFontName ? state.fontName.c_str() : "Helvetica",
+        kCFStringEncodingUTF8);
+    if(!fontName) return false;
+    CTFontRef ctFont = CTFontCreateWithName(
+        fontName, state.fontSize > 0 ? state.fontSize : 12.0, nullptr);
+    CFRelease(fontName);
+    if(!ctFont) return false;
+    if(!hasFontName) {
+        CGFontRef cgFont = CTFontCopyGraphicsFont(ctFont, nullptr);
+        if(cgFont) {
+            CGContextSetFont(context, cgFont);
+            CGContextSetFontSize(context, state.fontSize > 0 ? state.fontSize : 12.0);
+            CGFontRelease(cgFont);
+        }
+    }
+    const CFStringEncoding encoding = state.textEncoding == 1
+        ? kCFStringEncodingMacRoman : kCFStringEncodingUTF8;
+    CFStringRef cfString = CFStringCreateWithBytes(
+        kCFAllocatorDefault, bytes.data(), static_cast<CFIndex>(length),
+        encoding, false);
+    if(!cfString && encoding != kCFStringEncodingMacRoman) {
+        cfString = CFStringCreateWithBytes(
+            kCFAllocatorDefault, bytes.data(), static_cast<CFIndex>(length),
+            kCFStringEncodingMacRoman, false);
+    }
+    if(!cfString) {
+        CFRelease(ctFont);
+        return false;
+    }
+    const CFIndex charCount = CFStringGetLength(cfString);
+    if(charCount <= 0 || static_cast<size_t>(charCount) > kMaximumFontGlyphs) {
+        CFRelease(cfString);
+        CFRelease(ctFont);
+        return charCount == 0;
+    }
+    std::vector<UniChar> chars(static_cast<size_t>(charCount));
+    CFStringGetCharacters(cfString, CFRangeMake(0, charCount), chars.data());
+    CFRelease(cfString);
+
+    std::vector<CGGlyph> glyphs(chars.size(), 0);
+    (void)CTFontGetGlyphsForCharacters(
+        ctFont, chars.data(), glyphs.data(), charCount);
+    std::vector<CGSize> advances(chars.size(), CGSizeZero);
+    (void)CTFontGetAdvancesForGlyphs(
+        ctFont, kCTFontOrientationHorizontal, glyphs.data(),
+        advances.data(), charCount);
+    CFRelease(ctFont);
+
+    std::vector<CGPoint> positions(chars.size());
+    CGFloat penX = 0;
+    for(size_t i = 0; i < chars.size(); ++i) {
+        positions[i] = CGPointMake(penX, 0);
+        penX += advances[i].width + state.charSpacing;
+    }
+    if(atPoint) CGContextSetTextPosition(context, x, y);
+    BitmapBacking *backing = FindBitmapBacking(context);
+    SyncGuestToHostBitmapBacking(context, backing);
+    CGContextShowGlyphsAtPositions(
+        context, glyphs.data(), positions.data(), glyphs.size());
+    const CGAffineTransform tm = CGContextGetTextMatrix(context);
+    CGContextSetTextPosition(
+        context, tm.tx + penX * tm.a, tm.ty + penX * tm.b);
+    SyncBitmapBacking(context, backing);
+    return true;
+}
 
 using CGContextGetFillColorSpaceFunction =
     CGColorSpaceRef (*)(CGContextRef);
@@ -532,6 +748,10 @@ void ReleaseBitmapBacking(void *releaseInfo, void *) {
         const auto iterator = bitmapBackings.find(backing->context);
         if(iterator != bitmapBackings.end() && iterator->second == backing)
             bitmapBackings.erase(iterator);
+    }
+    if(backing->context) {
+        std::lock_guard<std::mutex> lock(selectedFontsMutex);
+        selectedFonts.erase(backing->context);
     }
     if(backing->guestReleaseCallback && !backing->ownsGuestData) {
         InvokeBitmapReleaseCallback(backing->guestReleaseCallback,
@@ -1466,8 +1686,19 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             if(!RequireCoreGraphicsSlots(call, 2)) return 0;
             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
             CGFontRef font = SlotHostObject<CGFontRef>(call, 1);
-            if(context && font && CFGetTypeID(font) == CGFontGetTypeID())
+            if(context && font && CFGetTypeID(font) == CGFontGetTypeID()) {
                 CGContextSetFont(context, font);
+                CFStringRef psName = CGFontCopyPostScriptName(font);
+                if(psName) {
+                    char buffer[512] = {};
+                    if(CFStringGetCString(psName, buffer, sizeof(buffer),
+                            kCFStringEncodingUTF8)) {
+                        std::lock_guard<std::mutex> lock(selectedFontsMutex);
+                        selectedFonts[context].fontName = buffer;
+                    }
+                    CFRelease(psName);
+                }
+            }
             return 0;
         }
         case LC32CoreGraphicsOpContextSetCharacterSpacing:
@@ -1475,9 +1706,16 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             if(!RequireCoreGraphicsSlots(call, 2)) return 0;
             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
             if(!context) return 0;
-            if(opcode == LC32CoreGraphicsOpContextSetFontSize)
-                CGContextSetFontSize(context, SlotCGFloat(call, 1));
-            else CGContextSetCharacterSpacing(context, SlotCGFloat(call, 1));
+            const CGFloat value = SlotCGFloat(call, 1);
+            if(opcode == LC32CoreGraphicsOpContextSetFontSize) {
+                CGContextSetFontSize(context, value);
+                std::lock_guard<std::mutex> lock(selectedFontsMutex);
+                selectedFonts[context].fontSize = value;
+            } else {
+                CGContextSetCharacterSpacing(context, value);
+                std::lock_guard<std::mutex> lock(selectedFontsMutex);
+                selectedFonts[context].charSpacing = value;
+            }
             return 0;
         }
         case LC32CoreGraphicsOpContextSetTextDrawingMode: {
@@ -2972,6 +3210,315 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             CGContextDrawPDFPage(context, page);
             SyncBitmapBacking(context, backing);
             return 1;
+        }
+        case LC32CoreGraphicsOpDataProviderCreateWithURL: {
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CFURLRef url = SlotHostObject<CFURLRef>(call, 0);
+            if(!url || CFGetTypeID(url) != CFURLGetTypeID()) return 0;
+            CGDataProviderRef provider = CGDataProviderCreateWithURL(url);
+            return provider ? LC32GuestObjectForOwnedHostObject(provider) : 0;
+        }
+        case LC32CoreGraphicsOpContextSelectFont: {
+            if(!RequireCoreGraphicsSlots(call, 5)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            const u32 guestName = SlotU32(call, 1);
+            const size_t length = SlotU32(call, 2);
+            const CGFloat size = SlotCGFloat(call, 3);
+            const uint32_t encoding = SlotU32(call, 4);
+            if(!context || !guestName ||
+               length > LC32CoreGraphicsMaximumFilenameBytes ||
+               static_cast<uint64_t>(guestName) + length + 1 >
+                   static_cast<uint64_t>(UINT32_MAX) + 1) return 0;
+            std::vector<char> name(length + 1);
+            if(Dynarmic_mem_1read(guestName, name.size(), name.data()) != 0 ||
+               name[length] != '\0' || memchr(name.data(), '\0', length) != nullptr) {
+                return 0;
+            }
+            CFStringRef cfName = CFStringCreateWithCString(
+                kCFAllocatorDefault, name.data(), kCFStringEncodingUTF8);
+            if(!cfName) return 0;
+            CGFontRef cgFont = CGFontCreateWithFontName(cfName);
+            if(!cgFont) {
+                CTFontRef ctFont = CTFontCreateWithName(
+                    cfName, size > 0 ? size : 12.0, nullptr);
+                if(ctFont) {
+                    cgFont = CTFontCopyGraphicsFont(ctFont, nullptr);
+                    CFRelease(ctFont);
+                }
+            }
+            CFRelease(cfName);
+            if(cgFont) {
+                CGContextSetFont(context, cgFont);
+                CGContextSetFontSize(context, size);
+                CGFontRelease(cgFont);
+            }
+            {
+                std::lock_guard<std::mutex> lock(selectedFontsMutex);
+                auto &state = selectedFonts[context];
+                state.fontName.assign(name.data(), length);
+                state.fontSize = size;
+                state.textEncoding = encoding;
+            }
+            return 1;
+        }
+        case LC32CoreGraphicsOpContextShowText: {
+            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
+            return ShowLegacyText(
+                SlotHostObject<CGContextRef>(call, 0), false, 0, 0,
+                SlotU32(call, 1), SlotU32(call, 2)) ? 1 : 0;
+        }
+        case LC32CoreGraphicsOpContextShowTextAtPoint: {
+            if(!RequireCoreGraphicsSlots(call, 5)) return 0;
+            return ShowLegacyText(
+                SlotHostObject<CGContextRef>(call, 0), true,
+                SlotCGFloat(call, 1), SlotCGFloat(call, 2),
+                SlotU32(call, 3), SlotU32(call, 4)) ? 1 : 0;
+        }
+        case LC32CoreGraphicsOpContextShowGlyphsWithAdvances: {
+            if(!RequireCoreGraphicsSlots(call, 4)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            const u32 guestGlyphs = SlotU32(call, 1);
+            const u32 guestAdvances = SlotU32(call, 2);
+            const size_t count = SlotU32(call, 3);
+            if(!context || !guestGlyphs || !guestAdvances || !count ||
+               count > kMaximumFontGlyphs ||
+               static_cast<uint64_t>(guestGlyphs) + count * sizeof(CGGlyph) >
+                   static_cast<uint64_t>(UINT32_MAX) + 1 ||
+               static_cast<uint64_t>(guestAdvances) + count * 2 * sizeof(float) >
+                   static_cast<uint64_t>(UINT32_MAX) + 1) return 0;
+            std::vector<CGGlyph> glyphs(count);
+            std::vector<float> rawAdvances(count * 2);
+            if(Dynarmic_mem_1read(guestGlyphs, count * sizeof(CGGlyph),
+                    reinterpret_cast<char *>(glyphs.data())) != 0 ||
+               Dynarmic_mem_1read(guestAdvances, count * 2 * sizeof(float),
+                    reinterpret_cast<char *>(rawAdvances.data())) != 0) {
+                return 0;
+            }
+            std::vector<CGPoint> positions(count);
+            CGFloat penX = 0, penY = 0;
+            for(size_t i = 0; i < count; ++i) {
+                positions[i] = CGPointMake(penX, penY);
+                penX += static_cast<CGFloat>(rawAdvances[i * 2]);
+                penY += static_cast<CGFloat>(rawAdvances[i * 2 + 1]);
+            }
+            BitmapBacking *backing = FindBitmapBacking(context);
+            SyncGuestToHostBitmapBacking(context, backing);
+            CGContextShowGlyphsAtPositions(
+                context, glyphs.data(), positions.data(), count);
+            const CGAffineTransform tm = CGContextGetTextMatrix(context);
+            CGContextSetTextPosition(
+                context,
+                tm.tx + penX * tm.a + penY * tm.c,
+                tm.ty + penX * tm.b + penY * tm.d);
+            SyncBitmapBacking(context, backing);
+            return 1;
+        }
+        case LC32CoreGraphicsOpImageCreateWithMaskingColors: {
+            if(!RequireCoreGraphicsSlots(call, 2)) return 0;
+            CGImageRef image = SlotHostObject<CGImageRef>(call, 0);
+            const u32 guestComponents = SlotU32(call, 1);
+            if(!image || !guestComponents) return 0;
+            CGColorSpaceRef space = CGImageGetColorSpace(image);
+            if(!space) return 0;
+            const size_t componentCount = CGColorSpaceGetNumberOfComponents(space);
+            if(!componentCount || componentCount > kMaximumColorComponents ||
+               componentCount > SIZE_MAX / 2) return 0;
+            std::vector<CGFloat> components;
+            const CGFloat *componentPointer = nullptr;
+            if(!ReadGuestCGFloatArray(guestComponents, componentCount * 2,
+                    false, components, componentPointer)) return 0;
+            CGImageRef result = CGImageCreateWithMaskingColors(
+                image, componentPointer);
+            return result ? LC32GuestObjectForOwnedHostObject(result) : 0;
+        }
+        case LC32CoreGraphicsOpColorSpaceGetColorTable: {
+            if(!RequireCoreGraphicsSlots(call, 2)) return 0;
+            CGColorSpaceRef space = SlotHostObject<CGColorSpaceRef>(call, 0);
+            const u32 guestTable = SlotU32(call, 1);
+            if(!space || !guestTable ||
+               CGColorSpaceGetModel(space) != kCGColorSpaceModelIndexed) return 0;
+            CGColorSpaceRef base = CGColorSpaceGetBaseColorSpace(space);
+            const size_t count = CGColorSpaceGetColorTableCount(space);
+            const size_t components = base
+                ? CGColorSpaceGetNumberOfComponents(base) : 0;
+            if(!count || !components || count > 256 || components > 16) return 0;
+            const size_t byteCount = count * components;
+            if(static_cast<uint64_t>(guestTable) + byteCount >
+               static_cast<uint64_t>(UINT32_MAX) + 1) return 0;
+            std::vector<uint8_t> table(byteCount, 0);
+            CGColorSpaceGetColorTable(space, table.data());
+            return Dynarmic_mem_1write(guestTable, byteCount,
+                reinterpret_cast<char *>(table.data())) == 0;
+        }
+        case LC32CoreGraphicsOpContextDrawLayerInRect: {
+            if(!RequireCoreGraphicsSlots(call, 6)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            CGLayerRef layer = SlotHostObject<CGLayerRef>(call, 5);
+            if(!context || !layer) return 0;
+            BitmapBacking *backing = FindBitmapBacking(context);
+            SyncGuestToHostBitmapBacking(context, backing);
+            CGContextDrawLayerInRect(context, SlotRect(call, 1), layer);
+            SyncBitmapBacking(context, backing);
+            return 1;
+        }
+        case LC32CoreGraphicsOpPathCreateCopyByStrokingPath: {
+            if(!RequireCoreGraphicsSlots(call, 12)) return 0;
+            CGPathRef path = SlotHostObject<CGPathRef>(call, 0);
+            CGAffineTransform storage;
+            const CGAffineTransform *transform = nullptr;
+            const u32 lineCap = SlotU32(call, 9);
+            const u32 lineJoin = SlotU32(call, 10);
+            if(!path || !SlotOptionalTransform(call, 1, 2, storage, transform) ||
+               lineCap > kCGLineCapSquare || lineJoin > kCGLineJoinBevel) {
+                return 0;
+            }
+            CGPathRef copy = CGPathCreateCopyByStrokingPath(
+                path, transform, SlotCGFloat(call, 8),
+                static_cast<CGLineCap>(lineCap),
+                static_cast<CGLineJoin>(lineJoin),
+                SlotCGFloat(call, 11));
+            return copy ? LC32GuestObjectForOwnedHostObject(copy) : 0;
+        }
+        case LC32CoreGraphicsOpPathCreateCopyByDashingPath: {
+            if(!RequireCoreGraphicsSlots(call, 11)) return 0;
+            CGPathRef path = SlotHostObject<CGPathRef>(call, 0);
+            CGAffineTransform storage;
+            const CGAffineTransform *transform = nullptr;
+            if(!path || !SlotOptionalTransform(call, 1, 2, storage, transform))
+                return 0;
+            const CGFloat phase = SlotCGFloat(call, 8);
+            const u32 guestLengths = SlotU32(call, 9);
+            const size_t count = SlotU32(call, 10);
+            if(!count || !guestLengths) {
+                CGPathRef copy = CGPathCreateCopyByDashingPath(
+                    path, transform, phase, nullptr, 0);
+                return copy ? LC32GuestObjectForOwnedHostObject(copy) : 0;
+            }
+            if(count > 65536 ||
+               static_cast<uint64_t>(guestLengths) + count * sizeof(float) >
+                   static_cast<uint64_t>(UINT32_MAX) + 1) return 0;
+            std::vector<float> guestValues(count);
+            if(Dynarmic_mem_1read(guestLengths, count * sizeof(float),
+                    reinterpret_cast<char *>(guestValues.data())) != 0) return 0;
+            std::vector<CGFloat> hostLengths(count);
+            for(size_t i = 0; i < count; ++i)
+                hostLengths[i] = static_cast<CGFloat>(guestValues[i]);
+            CGPathRef copy = CGPathCreateCopyByDashingPath(
+                path, transform, phase, hostLengths.data(), count);
+            return copy ? LC32GuestObjectForOwnedHostObject(copy) : 0;
+        }
+        case LC32CoreGraphicsOpPathApply: {
+            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
+            CGPathRef path = SlotHostObject<CGPathRef>(call, 0);
+            const u32 guestInfo = SlotU32(call, 1);
+            const u32 guestFunction = SlotU32(call, 2);
+            if(!path || !guestFunction || !Dynarmic_guest_thread_is_registered())
+                return 0;
+            const u32 guestScratch = AllocateGuestScratch(32);
+            if(!guestScratch) return 0;
+            PathApplierContext ctx = {guestInfo, guestFunction, guestScratch};
+            CGPathApply(path, &ctx, PathApplierBridge);
+            (void)guest_free(guestScratch);
+            return 1;
+        }
+        case LC32CoreGraphicsOpShadingCreateAxial: {
+            if(!RequireCoreGraphicsSlots(call, 8)) return 0;
+            CGColorSpaceRef space = SlotHostObject<CGColorSpaceRef>(call, 0);
+            CGFunctionRef function = SlotHostObject<CGFunctionRef>(call, 5);
+            if(!space || !function ||
+               CFGetTypeID(function) != CGFunctionGetTypeID()) return 0;
+            CGShadingRef shading = CGShadingCreateAxial(
+                space,
+                CGPointMake(SlotCGFloat(call, 1), SlotCGFloat(call, 2)),
+                CGPointMake(SlotCGFloat(call, 3), SlotCGFloat(call, 4)),
+                function, SlotU32(call, 6) != 0, SlotU32(call, 7) != 0);
+            return shading ? LC32GuestObjectForOwnedHostObject(shading) : 0;
+        }
+        case LC32CoreGraphicsOpShadingCreateRadial: {
+            if(!RequireCoreGraphicsSlots(call, 10)) return 0;
+            CGColorSpaceRef space = SlotHostObject<CGColorSpaceRef>(call, 0);
+            CGFunctionRef function = SlotHostObject<CGFunctionRef>(call, 7);
+            if(!space || !function ||
+               CFGetTypeID(function) != CGFunctionGetTypeID()) return 0;
+            CGShadingRef shading = CGShadingCreateRadial(
+                space,
+                CGPointMake(SlotCGFloat(call, 1), SlotCGFloat(call, 2)),
+                SlotCGFloat(call, 3),
+                CGPointMake(SlotCGFloat(call, 4), SlotCGFloat(call, 5)),
+                SlotCGFloat(call, 6),
+                function, SlotU32(call, 8) != 0, SlotU32(call, 9) != 0);
+            return shading ? LC32GuestObjectForOwnedHostObject(shading) : 0;
+        }
+        case LC32CoreGraphicsOpShadingRetain:
+        case LC32CoreGraphicsOpShadingRelease: {
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CGShadingRef shading = SlotHostObject<CGShadingRef>(call, 0);
+            if(!shading || CFGetTypeID(shading) != CGShadingGetTypeID())
+                return 0;
+            if(opcode == LC32CoreGraphicsOpShadingRetain)
+                return LC32GuestObjectForOwnedHostObject(
+                    CGShadingRetain(shading));
+            CGShadingRelease(shading);
+            return 0;
+        }
+        case LC32CoreGraphicsOpContextDrawShading: {
+            if(!RequireCoreGraphicsSlots(call, 2)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            CGShadingRef shading = SlotHostObject<CGShadingRef>(call, 1);
+            if(!context || !shading ||
+               CFGetTypeID(shading) != CGShadingGetTypeID()) return 0;
+            BitmapBacking *backing = FindBitmapBacking(context);
+            SyncGuestToHostBitmapBacking(context, backing);
+            CGContextDrawShading(context, shading);
+            SyncBitmapBacking(context, backing);
+            return 1;
+        }
+        case LC32CoreGraphicsOpFunctionCreate: {
+            if(!RequireCoreGraphicsSlots(call, 7)) return 0;
+            const size_t domainDim = SlotU32(call, 1);
+            const size_t rangeDim = SlotU32(call, 3);
+            const u32 guestEvaluate = SlotU32(call, 5);
+            if(!guestEvaluate || !domainDim || !rangeDim ||
+               domainDim > kMaximumFunctionDimension ||
+               rangeDim > kMaximumFunctionDimension) return 0;
+            std::vector<CGFloat> domainValues;
+            const CGFloat *domainPointer = nullptr;
+            if(!ReadGuestCGFloatArray(SlotU32(call, 2), domainDim * 2, true,
+                    domainValues, domainPointer)) return 0;
+            std::vector<CGFloat> rangeValues;
+            const CGFloat *rangePointer = nullptr;
+            if(!ReadGuestCGFloatArray(SlotU32(call, 4), rangeDim * 2, true,
+                    rangeValues, rangePointer)) return 0;
+            auto backing = std::make_shared<FunctionBacking>();
+            backing->guestInfo = SlotU32(call, 0);
+            backing->guestEvaluate = guestEvaluate;
+            backing->guestReleaseInfo = SlotU32(call, 6);
+            backing->domainDimension = domainDim;
+            backing->rangeDimension = rangeDim;
+            auto *owner = new std::shared_ptr<FunctionBacking>(backing);
+            CGFunctionCallbacks callbacks = {
+                0, FunctionEvaluateBridge, FunctionReleaseInfoBridge,
+            };
+            CGFunctionRef function = CGFunctionCreate(
+                owner, domainDim, domainPointer, rangeDim, rangePointer,
+                &callbacks);
+            if(!function &&
+               !backing->releaseCalled.load(std::memory_order_acquire)) {
+                delete owner;
+            }
+            return function ? LC32GuestObjectForOwnedHostObject(function) : 0;
+        }
+        case LC32CoreGraphicsOpFunctionRetain:
+        case LC32CoreGraphicsOpFunctionRelease: {
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CGFunctionRef function = SlotHostObject<CGFunctionRef>(call, 0);
+            if(!function || CFGetTypeID(function) != CGFunctionGetTypeID())
+                return 0;
+            if(opcode == LC32CoreGraphicsOpFunctionRetain)
+                return LC32GuestObjectForOwnedHostObject(
+                    CGFunctionRetain(function));
+            CGFunctionRelease(function);
+            return 0;
         }
     }
     return 0;

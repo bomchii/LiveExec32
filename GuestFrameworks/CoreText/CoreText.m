@@ -69,6 +69,17 @@ static CGRect LC32CoreTextResultRect(const LC32CoreTextRect32 *rect) {
         LC32CoreTextResultFloat(rect->height));
 }
 
+static CGAffineTransform LC32CoreTextResultTransform(
+        const LC32CoreTextTransform32 *transform) {
+    return CGAffineTransformMake(
+        LC32CoreTextResultFloat(transform->a),
+        LC32CoreTextResultFloat(transform->b),
+        LC32CoreTextResultFloat(transform->c),
+        LC32CoreTextResultFloat(transform->d),
+        LC32CoreTextResultFloat(transform->tx),
+        LC32CoreTextResultFloat(transform->ty));
+}
+
 #define LC32_CT_CALL0(opcode) \
     LC32CoreTextDispatch((opcode), NULL, 0)
 #define LC32_CT_CALL(opcode, ...) \
@@ -220,6 +231,9 @@ LC32_CT_FONT_METRIC(CTFontGetLeading, LC32CoreTextOpFontGetLeading)
 LC32_CT_FONT_METRIC(CTFontGetSize, LC32CoreTextOpFontGetSize)
 LC32_CT_FONT_METRIC(CTFontGetSlantAngle, LC32CoreTextOpFontGetSlantAngle)
 LC32_CT_FONT_METRIC(CTFontGetUnderlineThickness, LC32CoreTextOpFontGetUnderlineThickness)
+LC32_CT_FONT_METRIC(CTFontGetCapHeight, LC32CoreTextOpFontGetCapHeight)
+LC32_CT_FONT_METRIC(CTFontGetXHeight, LC32CoreTextOpFontGetXHeight)
+LC32_CT_FONT_METRIC(CTFontGetUnderlinePosition, LC32CoreTextOpFontGetUnderlinePosition)
 #undef LC32_CT_FONT_METRIC
 
 CTFontSymbolicTraits CTFontGetSymbolicTraits(CTFontRef font) {
@@ -445,7 +459,10 @@ static BOOL LC32CoreTextSerializeParagraphSetting(
         case kCTParagraphStyleSpecifierLineHeightMultiple:
         case kCTParagraphStyleSpecifierMaximumLineHeight:
         case kCTParagraphStyleSpecifierMinimumLineHeight:
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         case kCTParagraphStyleSpecifierLineSpacing:
+#pragma clang diagnostic pop
         case kCTParagraphStyleSpecifierParagraphSpacing:
         case kCTParagraphStyleSpecifierParagraphSpacingBefore:
         case kCTParagraphStyleSpecifierMaximumLineSpacing:
@@ -594,4 +611,456 @@ bool CTFontManagerUnregisterGraphicsFont(CGFontRef font, CFErrorRef *error) {
     if(error && hostError)
         *error = (CFErrorRef)LC32HostToGuestOwnedObject(hostError);
     return ok;
+}
+
+#pragma mark Wave 7: custom font registration & creation/fallback
+
+bool CTFontManagerRegisterFontsForURL(CFURLRef fontURL,
+                                      CTFontManagerScope scope,
+                                      CFErrorRef *error) {
+    if(error) *error = NULL;
+    if(!fontURL) return false;
+    uint64_t hostError = 0;
+    const bool ok = LC32_CT_CALL(LC32CoreTextOpFontManagerRegisterFontsForURL,
+        LC32_CT_HOST(fontURL), LC32_CT_U32(scope),
+        LC32_CT_U32(error ? (uintptr_t)&hostError : 0)) != 0;
+    if(error && hostError)
+        *error = (CFErrorRef)LC32HostToGuestOwnedObject(hostError);
+    return ok;
+}
+
+bool CTFontManagerUnregisterFontsForURL(CFURLRef fontURL,
+                                        CTFontManagerScope scope,
+                                        CFErrorRef *error) {
+    if(error) *error = NULL;
+    if(!fontURL) return false;
+    uint64_t hostError = 0;
+    const bool ok = LC32_CT_CALL(LC32CoreTextOpFontManagerUnregisterFontsForURL,
+        LC32_CT_HOST(fontURL), LC32_CT_U32(scope),
+        LC32_CT_U32(error ? (uintptr_t)&hostError : 0)) != 0;
+    if(error && hostError)
+        *error = (CFErrorRef)LC32HostToGuestOwnedObject(hostError);
+    return ok;
+}
+
+bool CTFontManagerRegisterFontsForURLs(CFArrayRef fontURLs,
+                                       CTFontManagerScope scope,
+                                       CFArrayRef *errors) {
+    if(errors) *errors = NULL;
+    if(!fontURLs) return false;
+    uint64_t hostErrors = 0;
+    const bool ok = LC32_CT_CALL(LC32CoreTextOpFontManagerRegisterFontsForURLs,
+        LC32_CT_HOST(fontURLs), LC32_CT_U32(scope),
+        LC32_CT_U32(errors ? (uintptr_t)&hostErrors : 0)) != 0;
+    if(errors && hostErrors)
+        *errors = (CFArrayRef)LC32HostToGuestOwnedObject(hostErrors);
+    return ok;
+}
+
+CFArrayRef CTFontManagerCreateFontDescriptorsFromURL(CFURLRef fileURL) {
+    return fileURL ? (CFArrayRef)LC32_CT_CALL(
+        LC32CoreTextOpFontManagerCreateFontDescriptorsFromURL,
+        LC32_CT_HOST(fileURL)) : NULL;
+}
+
+CTFontRef CTFontCreateForString(CTFontRef currentFont, CFStringRef string,
+                                CFRange range) {
+    if(!currentFont || !string) return NULL;
+    return (CTFontRef)LC32_CT_CALL(LC32CoreTextOpFontCreateForString,
+        LC32_CT_HOST(currentFont), LC32_CT_HOST(string),
+        LC32_CT_INDEX(range.location), LC32_CT_INDEX(range.length));
+}
+
+CTFontRef CTFontCreateCopyWithSymbolicTraits(
+        CTFontRef font, CGFloat size, const CGAffineTransform *matrix,
+        CTFontSymbolicTraits symTraitValue,
+        CTFontSymbolicTraits symTraitMask) {
+    if(!font) return NULL;
+    return (CTFontRef)LC32_CT_CALL(
+        LC32CoreTextOpFontCreateCopyWithSymbolicTraits,
+        LC32_CT_HOST(font), LC32_CT_F32(size), LC32_CT_U32(matrix != NULL),
+        matrix ? LC32_CT_F32(matrix->a) : 0,
+        matrix ? LC32_CT_F32(matrix->b) : 0,
+        matrix ? LC32_CT_F32(matrix->c) : 0,
+        matrix ? LC32_CT_F32(matrix->d) : 0,
+        matrix ? LC32_CT_F32(matrix->tx) : 0,
+        matrix ? LC32_CT_F32(matrix->ty) : 0,
+        LC32_CT_U32(symTraitValue), LC32_CT_U32(symTraitMask));
+}
+
+CGPathRef CTFontCreatePathForGlyph(CTFontRef font, CGGlyph glyph,
+                                   const CGAffineTransform *matrix) {
+    if(!font) return NULL;
+    return (CGPathRef)LC32_CT_CALL(LC32CoreTextOpFontCreatePathForGlyph,
+        LC32_CT_HOST(font), LC32_CT_U32(glyph), LC32_CT_U32(matrix != NULL),
+        matrix ? LC32_CT_F32(matrix->a) : 0,
+        matrix ? LC32_CT_F32(matrix->b) : 0,
+        matrix ? LC32_CT_F32(matrix->c) : 0,
+        matrix ? LC32_CT_F32(matrix->d) : 0,
+        matrix ? LC32_CT_F32(matrix->tx) : 0,
+        matrix ? LC32_CT_F32(matrix->ty) : 0);
+}
+
+void CTRunDraw(CTRunRef run, CGContextRef context, CFRange range) {
+    if(!run || !context) return;
+    (void)LC32_CT_CALL(LC32CoreTextOpRunDraw, LC32_CT_HOST(run),
+        LC32_CT_HOST(context), LC32_CT_INDEX(range.location),
+        LC32_CT_INDEX(range.length));
+}
+
+#pragma mark Wave 7: font names, metrics, tables & glyph lookup
+
+CFStringRef CTFontCopyPostScriptName(CTFontRef font) {
+    return font ? (CFStringRef)LC32_CT_CALL(
+        LC32CoreTextOpFontCopyPostScriptName, LC32_CT_HOST(font)) : NULL;
+}
+
+CFStringRef CTFontCopyFullName(CTFontRef font) {
+    return font ? (CFStringRef)LC32_CT_CALL(
+        LC32CoreTextOpFontCopyFullName, LC32_CT_HOST(font)) : NULL;
+}
+
+CFStringRef CTFontCopyDisplayName(CTFontRef font) {
+    return font ? (CFStringRef)LC32_CT_CALL(
+        LC32CoreTextOpFontCopyDisplayName, LC32_CT_HOST(font)) : NULL;
+}
+
+CFStringRef CTFontCopyName(CTFontRef font, CFStringRef nameKey) {
+    if(!font || !nameKey) return NULL;
+    return (CFStringRef)LC32_CT_CALL(LC32CoreTextOpFontCopyName,
+        LC32_CT_HOST(font), LC32_CT_HOST(nameKey));
+}
+
+CFStringRef CTFontCopyLocalizedName(CTFontRef font, CFStringRef nameKey,
+                                    CFStringRef *actualLanguage) {
+    if(actualLanguage) *actualLanguage = NULL;
+    if(!font || !nameKey) return NULL;
+    uint64_t hostLanguage = 0;
+    CFStringRef result = (CFStringRef)LC32_CT_CALL(
+        LC32CoreTextOpFontCopyLocalizedName, LC32_CT_HOST(font),
+        LC32_CT_HOST(nameKey),
+        LC32_CT_U32(actualLanguage ? (uintptr_t)&hostLanguage : 0));
+    if(actualLanguage && hostLanguage)
+        *actualLanguage = (CFStringRef)LC32HostToGuestOwnedObject(hostLanguage);
+    return result;
+}
+
+CFTypeRef CTFontCopyAttribute(CTFontRef font, CFStringRef attribute) {
+    if(!font || !attribute) return NULL;
+    return (CFTypeRef)LC32_CT_CALL(LC32CoreTextOpFontCopyAttribute,
+        LC32_CT_HOST(font), LC32_CT_HOST(attribute));
+}
+
+CFDictionaryRef CTFontCopyTraits(CTFontRef font) {
+    return font ? (CFDictionaryRef)LC32_CT_CALL(
+        LC32CoreTextOpFontCopyTraits, LC32_CT_HOST(font)) : NULL;
+}
+
+CFCharacterSetRef CTFontCopyCharacterSet(CTFontRef font) {
+    return font ? (CFCharacterSetRef)LC32_CT_CALL(
+        LC32CoreTextOpFontCopyCharacterSet, LC32_CT_HOST(font)) : NULL;
+}
+
+CFDataRef CTFontCopyTable(CTFontRef font, CTFontTableTag table,
+                          CTFontTableOptions options) {
+    if(!font) return NULL;
+    return (CFDataRef)LC32_CT_CALL(LC32CoreTextOpFontCopyTable,
+        LC32_CT_HOST(font), LC32_CT_U32(table), LC32_CT_U32(options));
+}
+
+CFArrayRef CTFontCopyAvailableTables(CTFontRef font,
+                                     CTFontTableOptions options) {
+    if(!font) return NULL;
+    return (CFArrayRef)LC32_CT_CALL(LC32CoreTextOpFontCopyAvailableTables,
+        LC32_CT_HOST(font), LC32_CT_U32(options));
+}
+
+CFArrayRef CTFontCopyDefaultCascadeListForLanguages(
+        CTFontRef font, CFArrayRef languagePrefList) {
+    if(!font) return NULL;
+    return (CFArrayRef)LC32_CT_CALL(
+        LC32CoreTextOpFontCopyDefaultCascadeListForLanguages,
+        LC32_CT_HOST(font), LC32_CT_HOST(languagePrefList));
+}
+
+unsigned CTFontGetUnitsPerEm(CTFontRef font) {
+    return font ? LC32_CT_CALL(
+        LC32CoreTextOpFontGetUnitsPerEm, LC32_CT_HOST(font)) : 0;
+}
+
+CGRect CTFontGetBoundingBox(CTFontRef font) {
+    LC32CoreTextRect32 rect = {};
+    if(!font || !LC32_CT_CALL(LC32CoreTextOpFontGetBoundingBox,
+            LC32_CT_HOST(font), LC32_CT_U32((uintptr_t)&rect))) {
+        return CGRectNull;
+    }
+    return LC32CoreTextResultRect(&rect);
+}
+
+CGGlyph CTFontGetGlyphWithName(CTFontRef font, CFStringRef glyphName) {
+    if(!font || !glyphName) return 0;
+    return (CGGlyph)LC32_CT_CALL(LC32CoreTextOpFontGetGlyphWithName,
+        LC32_CT_HOST(font), LC32_CT_HOST(glyphName));
+}
+
+CGAffineTransform CTFontGetMatrix(CTFontRef font) {
+    LC32CoreTextTransform32 transform = {};
+    if(!font || !LC32_CT_CALL(LC32CoreTextOpFontGetMatrix,
+            LC32_CT_HOST(font), LC32_CT_U32((uintptr_t)&transform))) {
+        return CGAffineTransformIdentity;
+    }
+    return LC32CoreTextResultTransform(&transform);
+}
+
+#pragma mark Wave 7: descriptors, frames, lines, typesetters, runs, styles, tabs & delegates
+
+CTFontDescriptorRef CTFontDescriptorCreateWithNameAndSize(
+        CFStringRef name, CGFloat size) {
+    if(!name) return NULL;
+    return (CTFontDescriptorRef)LC32_CT_CALL(
+        LC32CoreTextOpFontDescriptorCreateWithNameAndSize,
+        LC32_CT_HOST(name), LC32_CT_F32(size));
+}
+
+CTFontDescriptorRef CTFontDescriptorCreateCopyWithAttributes(
+        CTFontDescriptorRef original, CFDictionaryRef attributes) {
+    if(!original || !attributes) return NULL;
+    return (CTFontDescriptorRef)LC32_CT_CALL(
+        LC32CoreTextOpFontDescriptorCreateCopyWithAttributes,
+        LC32_CT_HOST(original), LC32_CT_HOST(attributes));
+}
+
+CTFontDescriptorRef CTFontDescriptorCreateCopyWithSymbolicTraits(
+        CTFontDescriptorRef original, CTFontSymbolicTraits symTraitValue,
+        CTFontSymbolicTraits symTraitMask) {
+    if(!original) return NULL;
+    return (CTFontDescriptorRef)LC32_CT_CALL(
+        LC32CoreTextOpFontDescriptorCreateCopyWithSymbolicTraits,
+        LC32_CT_HOST(original), LC32_CT_U32(symTraitValue),
+        LC32_CT_U32(symTraitMask));
+}
+
+CFDictionaryRef CTFontDescriptorCopyAttributes(
+        CTFontDescriptorRef descriptor) {
+    return descriptor ? (CFDictionaryRef)LC32_CT_CALL(
+        LC32CoreTextOpFontDescriptorCopyAttributes,
+        LC32_CT_HOST(descriptor)) : NULL;
+}
+
+CFTypeRef CTFontDescriptorCopyAttribute(CTFontDescriptorRef descriptor,
+                                        CFStringRef attribute) {
+    if(!descriptor || !attribute) return NULL;
+    return (CFTypeRef)LC32_CT_CALL(LC32CoreTextOpFontDescriptorCopyAttribute,
+        LC32_CT_HOST(descriptor), LC32_CT_HOST(attribute));
+}
+
+CFArrayRef CTFontDescriptorCreateMatchingFontDescriptors(
+        CTFontDescriptorRef descriptor, CFSetRef mandatoryAttributes) {
+    if(!descriptor) return NULL;
+    return (CFArrayRef)LC32_CT_CALL(
+        LC32CoreTextOpFontDescriptorCreateMatchingFontDescriptors,
+        LC32_CT_HOST(descriptor), LC32_CT_HOST(mandatoryAttributes));
+}
+
+CTFontDescriptorRef CTFontDescriptorCreateMatchingFontDescriptor(
+        CTFontDescriptorRef descriptor, CFSetRef mandatoryAttributes) {
+    if(!descriptor) return NULL;
+    return (CTFontDescriptorRef)LC32_CT_CALL(
+        LC32CoreTextOpFontDescriptorCreateMatchingFontDescriptor,
+        LC32_CT_HOST(descriptor), LC32_CT_HOST(mandatoryAttributes));
+}
+
+CFRange CTFrameGetVisibleStringRange(CTFrameRef frame) {
+    LC32CoreTextPair32 range = {};
+    if(!frame || !LC32_CT_CALL(LC32CoreTextOpFrameGetVisibleStringRange,
+            LC32_CT_HOST(frame), LC32_CT_U32((uintptr_t)&range))) {
+        return CFRangeMake(0, 0);
+    }
+    return CFRangeMake((CFIndex)(int32_t)range.first,
+        (CFIndex)(int32_t)range.second);
+}
+
+CFRange CTFrameGetStringRange(CTFrameRef frame) {
+    LC32CoreTextPair32 range = {};
+    if(!frame || !LC32_CT_CALL(LC32CoreTextOpFrameGetStringRange,
+            LC32_CT_HOST(frame), LC32_CT_U32((uintptr_t)&range))) {
+        return CFRangeMake(0, 0);
+    }
+    return CFRangeMake((CFIndex)(int32_t)range.first,
+        (CFIndex)(int32_t)range.second);
+}
+
+CFDictionaryRef CTFrameGetFrameAttributes(CTFrameRef frame) {
+    return frame ? (CFDictionaryRef)LC32_CT_CALL(
+        LC32CoreTextOpFrameGetFrameAttributes, LC32_CT_HOST(frame)) : NULL;
+}
+
+CTLineRef CTLineCreateJustifiedLine(CTLineRef line,
+                                    CGFloat justificationFactor,
+                                    double justificationWidth) {
+    if(!line) return NULL;
+    return (CTLineRef)LC32_CT_CALL(LC32CoreTextOpLineCreateJustifiedLine,
+        LC32_CT_HOST(line), LC32_CT_F32(justificationFactor),
+        LC32CoreTextDouble(justificationWidth));
+}
+
+double CTLineGetTrailingWhitespaceWidth(CTLineRef line) {
+    double result = 0;
+    if(line) LC32_CT_CALL(LC32CoreTextOpLineGetTrailingWhitespaceWidth,
+        LC32_CT_HOST(line), LC32_CT_U32((uintptr_t)&result));
+    return result;
+}
+
+CTTypesetterRef CTTypesetterCreateWithAttributedStringAndOptions(
+        CFAttributedStringRef string, CFDictionaryRef options) {
+    if(!string) return NULL;
+    return (CTTypesetterRef)LC32_CT_CALL(
+        LC32CoreTextOpTypesetterCreateWithAttributedStringAndOptions,
+        LC32_CT_HOST(string), LC32_CT_HOST(options));
+}
+
+CTLineRef CTTypesetterCreateLineWithOffset(CTTypesetterRef typesetter,
+                                           CFRange stringRange,
+                                           double offset) {
+    if(!typesetter) return NULL;
+    return (CTLineRef)LC32_CT_CALL(LC32CoreTextOpTypesetterCreateLineWithOffset,
+        LC32_CT_HOST(typesetter), LC32_CT_INDEX(stringRange.location),
+        LC32_CT_INDEX(stringRange.length), LC32CoreTextDouble(offset));
+}
+
+CFIndex CTTypesetterSuggestLineBreakWithOffset(CTTypesetterRef typesetter,
+                                               CFIndex startIndex,
+                                               double width, double offset) {
+    return typesetter ? (CFIndex)LC32_CT_CALL(
+        LC32CoreTextOpTypesetterSuggestLineBreakWithOffset,
+        LC32_CT_HOST(typesetter), LC32_CT_INDEX(startIndex),
+        LC32CoreTextDouble(width), LC32CoreTextDouble(offset)) : 0;
+}
+
+CFIndex CTTypesetterSuggestClusterBreak(CTTypesetterRef typesetter,
+                                        CFIndex startIndex, double width) {
+    return typesetter ? (CFIndex)LC32_CT_CALL(
+        LC32CoreTextOpTypesetterSuggestClusterBreak,
+        LC32_CT_HOST(typesetter), LC32_CT_INDEX(startIndex),
+        LC32CoreTextDouble(width)) : 0;
+}
+
+CFIndex CTTypesetterSuggestClusterBreakWithOffset(CTTypesetterRef typesetter,
+                                                  CFIndex startIndex,
+                                                  double width,
+                                                  double offset) {
+    return typesetter ? (CFIndex)LC32_CT_CALL(
+        LC32CoreTextOpTypesetterSuggestClusterBreakWithOffset,
+        LC32_CT_HOST(typesetter), LC32_CT_INDEX(startIndex),
+        LC32CoreTextDouble(width), LC32CoreTextDouble(offset)) : 0;
+}
+
+CGRect CTRunGetImageBounds(CTRunRef run, CGContextRef context, CFRange range) {
+    LC32CoreTextRect32 bounds = {};
+    if(run) LC32_CT_CALL(LC32CoreTextOpRunGetImageBounds, LC32_CT_HOST(run),
+        LC32_CT_HOST(context), LC32_CT_INDEX(range.location),
+        LC32_CT_INDEX(range.length), LC32_CT_U32((uintptr_t)&bounds));
+    return LC32CoreTextResultRect(&bounds);
+}
+
+CGAffineTransform CTRunGetTextMatrix(CTRunRef run) {
+    LC32CoreTextTransform32 transform = {};
+    if(!run || !LC32_CT_CALL(LC32CoreTextOpRunGetTextMatrix,
+            LC32_CT_HOST(run), LC32_CT_U32((uintptr_t)&transform))) {
+        return CGAffineTransformIdentity;
+    }
+    return LC32CoreTextResultTransform(&transform);
+}
+
+bool CTParagraphStyleGetValueForSpecifier(CTParagraphStyleRef paragraphStyle,
+                                          CTParagraphStyleSpecifier spec,
+                                          size_t valueBufferSize,
+                                          void *valueBuffer) {
+    if(!paragraphStyle || !valueBuffer || !valueBufferSize) return false;
+    return LC32_CT_CALL(LC32CoreTextOpParagraphStyleGetValueForSpecifier,
+        LC32_CT_HOST(paragraphStyle), LC32_CT_U32(spec),
+        LC32_CT_U32(valueBufferSize), LC32_CT_U32((uintptr_t)valueBuffer)) != 0;
+}
+
+CTParagraphStyleRef CTParagraphStyleCreateCopy(
+        CTParagraphStyleRef paragraphStyle) {
+    return paragraphStyle ? (CTParagraphStyleRef)LC32_CT_CALL(
+        LC32CoreTextOpParagraphStyleCreateCopy,
+        LC32_CT_HOST(paragraphStyle)) : NULL;
+}
+
+CTTextTabRef CTTextTabCreate(CTTextAlignment alignment, double location,
+                             CFDictionaryRef options) {
+    return (CTTextTabRef)LC32_CT_CALL(LC32CoreTextOpTextTabCreate,
+        LC32_CT_U32(alignment), LC32CoreTextDouble(location),
+        LC32_CT_HOST(options));
+}
+
+CTTextAlignment CTTextTabGetAlignment(CTTextTabRef tab) {
+    return tab ? (CTTextAlignment)LC32_CT_CALL(
+        LC32CoreTextOpTextTabGetAlignment, LC32_CT_HOST(tab))
+        : kCTTextAlignmentNatural;
+}
+
+double CTTextTabGetLocation(CTTextTabRef tab) {
+    double result = 0;
+    if(tab) LC32_CT_CALL(LC32CoreTextOpTextTabGetLocation,
+        LC32_CT_HOST(tab), LC32_CT_U32((uintptr_t)&result));
+    return result;
+}
+
+CTRunDelegateRef CTRunDelegateCreate(const CTRunDelegateCallbacks *callbacks,
+                                     void *refCon) {
+    if(!callbacks || callbacks->version != kCTRunDelegateVersion1)
+        return NULL;
+    return (CTRunDelegateRef)LC32_CT_CALL(LC32CoreTextOpRunDelegateCreate,
+        LC32_CT_U32((uintptr_t)callbacks->dealloc),
+        LC32_CT_U32((uintptr_t)callbacks->getAscent),
+        LC32_CT_U32((uintptr_t)callbacks->getDescent),
+        LC32_CT_U32((uintptr_t)callbacks->getWidth),
+        LC32_CT_U32((uintptr_t)refCon));
+}
+
+void *CTRunDelegateGetRefCon(CTRunDelegateRef runDelegate) {
+    if(!runDelegate) return NULL;
+    return (void *)(uintptr_t)LC32_CT_CALL(LC32CoreTextOpRunDelegateGetRefCon,
+        LC32_CT_HOST(runDelegate));
+}
+
+#pragma mark Wave 7: CF TypeIDs
+
+CFTypeID CTRunDelegateGetTypeID(void) {
+    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpRunDelegateGetTypeID);
+}
+
+CFTypeID CTFontGetTypeID(void) {
+    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpFontGetTypeID);
+}
+
+CFTypeID CTFontDescriptorGetTypeID(void) {
+    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpFontDescriptorGetTypeID);
+}
+
+CFTypeID CTFrameGetTypeID(void) {
+    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpFrameGetTypeID);
+}
+
+CFTypeID CTFramesetterGetTypeID(void) {
+    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpFramesetterGetTypeID);
+}
+
+CFTypeID CTLineGetTypeID(void) {
+    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpLineGetTypeID);
+}
+
+CFTypeID CTRunGetTypeID(void) {
+    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpRunGetTypeID);
+}
+
+CFTypeID CTTypesetterGetTypeID(void) {
+    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpTypesetterGetTypeID);
+}
+
+CFTypeID CTParagraphStyleGetTypeID(void) {
+    return (CFTypeID)LC32_CT_CALL0(LC32CoreTextOpParagraphStyleGetTypeID);
 }
