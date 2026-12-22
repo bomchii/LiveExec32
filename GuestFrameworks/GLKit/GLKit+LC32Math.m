@@ -127,6 +127,9 @@ GLKMatrix4 GLKMatrix4InvertAndTranspose(
 
 GLKVector3 GLKMathProject(GLKVector3 object, GLKMatrix4 model,
         GLKMatrix4 projection, int *viewport) {
+    if(!viewport) {
+        return GLKVector3Make(0.0f, 0.0f, 0.0f);
+    }
     GLKVector4 projected = GLKMatrix4MultiplyVector4(
         GLKMatrix4Multiply(projection, model),
         GLKVector4Make(object.x, object.y, object.z, 1.0f));
@@ -141,10 +144,14 @@ GLKVector3 GLKMathProject(GLKVector3 object, GLKMatrix4 model,
 
 GLKVector3 GLKMathUnproject(GLKVector3 window, GLKMatrix4 model,
         GLKMatrix4 projection, int *viewport, bool *success) {
+    if(!viewport || viewport[2] == 0 || viewport[3] == 0) {
+        if(success) *success = false;
+        return GLKVector3Make(0.0f, 0.0f, 0.0f);
+    }
     bool invertible = false;
     GLKMatrix4 inverse = GLKMatrix4Invert(
         GLKMatrix4Multiply(projection, model), &invertible);
-    if(!invertible || viewport[2] == 0 || viewport[3] == 0) {
+    if(!invertible) {
         if(success) *success = false;
         return GLKVector3Make(0.0f, 0.0f, 0.0f);
     }

@@ -4,10 +4,12 @@
 #include "bridge.h"
 #include "../../GuestFrameworks/CFNetwork/LC32CFNetworkBridge.h"
 
+#include <atomic>
 #include <climits>
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <netdb.h>
 #include <strings.h>
 #include <vector>
@@ -147,6 +149,297 @@ bool WriteGuestCreatedObject(u32 guestAddress, CFTypeRef object) {
     if(object && !guestObject) return false;
     return Dynarmic_mem_1write(guestAddress, sizeof(guestObject),
         reinterpret_cast<char *>(&guestObject)) == 0;
+}
+
+bool WriteGuestU32(u32 guestAddress, u32 value) {
+    return !guestAddress || (GuestRangeIsValid(guestAddress, sizeof(value)) &&
+        Dynarmic_mem_1write(guestAddress, sizeof(value),
+            reinterpret_cast<char *>(&value)) == 0);
+}
+
+bool IsOfflineModeEnabled() {
+    const char *offlineEnv = getenv("LC32_OFFLINE_MODE");
+    return offlineEnv != nullptr && offlineEnv[0] != '\0' &&
+        strcmp(offlineEnv, "0") != 0;
+}
+
+bool InvokeGuestVoidFunction(u32 function, const u32 *arguments,
+                             size_t argumentCount) {
+    if(!function || argumentCount >
+            LC32_GUEST_BLOCK_CALLBACK_MAX_ARGUMENTS) {
+        return false;
+    }
+    if(Dynarmic_guest_thread_is_registered()) {
+        (void)LC32InvokeGuestC(function, false,
+            static_cast<int>(argumentCount),
+            const_cast<u32 *>(arguments));
+        return true;
+    }
+
+    LC32GuestBlockCallbackDescriptor descriptor = {};
+    descriptor.kind = LC32GuestBlockCallbackKindFunction;
+    descriptor.guestInvoke = function;
+    descriptor.argumentCount = static_cast<uint32_t>(argumentCount);
+    descriptor.resultKind = LC32GuestBlockValueVoid;
+    for(size_t index = 0; index < argumentCount; ++index) {
+        descriptor.arguments[index].kind = LC32GuestBlockValueUnsigned32;
+        descriptor.arguments[index].value = arguments[index];
+    }
+    return Dynarmic_submit_guest_function_callback(&descriptor);
+}
+
+class GuestStackCFStreamError {
+public:
+    explicit GuestStackCFStreamError(const CFStreamError *error) {
+        if(!error || !threadHandle.jit) return;
+        if(error->domain < INT32_MIN || error->domain > INT32_MAX) return;
+        std::array<std::uint32_t, 16> &registers =
+            threadHandle.jit->Regs();
+        originalStackPointer_ = registers[Reg::SP];
+        if(originalStackPointer_ < sizeof(uint64_t)) return;
+        guestAddress_ =
+            (originalStackPointer_ - sizeof(uint64_t)) & ~7u;
+        if(!GuestRangeIsValid(guestAddress_,
+                sizeof(LC32GuestCFStreamError))) {
+            guestAddress_ = 0;
+            return;
+        }
+        LC32GuestCFStreamError guestError = {
+            static_cast<int32_t>(error->domain), error->error,
+        };
+        registers[Reg::SP] = guestAddress_;
+        if(Dynarmic_mem_1write(guestAddress_, sizeof(guestError),
+                reinterpret_cast<char *>(&guestError)) != 0) {
+            registers[Reg::SP] = originalStackPointer_;
+            guestAddress_ = 0;
+        }
+    }
+
+    ~GuestStackCFStreamError() {
+        if(guestAddress_ && threadHandle.jit) {
+            threadHandle.jit->Regs()[Reg::SP] = originalStackPointer_;
+        }
+    }
+
+    GuestStackCFStreamError(const GuestStackCFStreamError &) = delete;
+    GuestStackCFStreamError &operator=(
+        const GuestStackCFStreamError &) = delete;
+
+    u32 address() const { return guestAddress_; }
+
+private:
+    u32 originalStackPointer_ = 0;
+    u32 guestAddress_ = 0;
+};
+
+struct LC32CFNetworkClientContext {
+    std::atomic<uint32_t> referenceCount{1};
+    std::mutex dispatchMutex;
+    u32 guestObject = 0;
+    u32 guestCallback = 0;
+    u32 guestInfo = 0;
+    u32 guestBoxRelease = 0;
+    u32 guestCopyDescription = 0;
+    u32 guestBox = 0;
+    u32 guestTrampolineClass = 0;
+    u32 guestTrampolineSel = 0;
+    const char *label = "LC32 CFNetwork client";
+};
+
+void ReleaseIncomingClientBox(u32 guestBoxRelease, u32 guestBox,
+                              const char *label) {
+    if(!guestBoxRelease || !guestBox) return;
+    const u32 arguments[] = {guestBox};
+    if(!InvokeGuestVoidFunction(guestBoxRelease, arguments, 1)) {
+        fprintf(stderr,
+            "LC32: could not release rejected %s context box 0x%08x\n",
+            label, guestBox);
+    }
+}
+
+void *RetainClientContext(void *rawContext) {
+    LC32CFNetworkClientContext *context =
+        static_cast<LC32CFNetworkClientContext *>(rawContext);
+    if(context) {
+        context->referenceCount.fetch_add(1, std::memory_order_relaxed);
+    }
+    return context;
+}
+
+void ReleaseClientContext(void *rawContext) {
+    LC32CFNetworkClientContext *context =
+        static_cast<LC32CFNetworkClientContext *>(rawContext);
+    if(!context || context->referenceCount.fetch_sub(
+            1, std::memory_order_acq_rel) != 1) {
+        return;
+    }
+    if(context->guestBoxRelease && context->guestBox) {
+        const u32 arguments[] = {context->guestBox};
+        if(!InvokeGuestVoidFunction(
+                context->guestBoxRelease, arguments, 1)) {
+            fprintf(stderr,
+                "LC32: could not dispatch %s context release 0x%08x\n",
+                context->label, context->guestBoxRelease);
+        }
+    }
+    delete context;
+}
+
+CFStringRef CopyClientContextDescription(void *rawContext) {
+    const LC32CFNetworkClientContext *context =
+        static_cast<const LC32CFNetworkClientContext *>(rawContext);
+    if(!context) {
+        return CFStringCreateCopy(
+            kCFAllocatorDefault, CFSTR("LC32 CFNetwork client"));
+    }
+    return CFStringCreateWithFormat(kCFAllocatorDefault, nullptr,
+        CFSTR("%s callback=0x%08x info=0x%08x description=0x%08x"),
+        context->label, context->guestCallback,
+        context->guestInfo, context->guestCopyDescription);
+}
+
+void HostClientCallback(CFHostRef, CFHostInfoType typeInfo,
+                        const CFStreamError *error, void *rawContext) {
+    LC32CFNetworkClientContext *context =
+        static_cast<LC32CFNetworkClientContext *>(rawContext);
+    if(!context || !context->guestCallback) return;
+
+    if(Dynarmic_guest_thread_is_registered()) {
+        GuestStackCFStreamError guestError(error);
+        const u32 arguments[] = {
+            context->guestObject,
+            static_cast<u32>(typeInfo),
+            error ? guestError.address() : 0u,
+            context->guestInfo,
+        };
+        (void)LC32InvokeGuestC(
+            context->guestCallback, false, 4, const_cast<u32 *>(arguments));
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(context->dispatchMutex);
+    u32 errorPtr = 0;
+    if(error && context->guestBox &&
+       WriteGuestCFStreamError(context->guestBox, *error)) {
+        errorPtr = context->guestBox;
+    }
+    const u32 arguments[] = {
+        context->guestObject,
+        static_cast<u32>(typeInfo),
+        errorPtr,
+        context->guestInfo,
+    };
+    if(!InvokeGuestVoidFunction(context->guestCallback, arguments, 4)) {
+        fprintf(stderr,
+            "LC32: could not dispatch CFHost client callback 0x%08x\n",
+            context->guestCallback);
+    }
+}
+
+void NetServiceClientCallback(CFNetServiceRef, CFStreamError *error,
+                              void *rawContext) {
+    LC32CFNetworkClientContext *context =
+        static_cast<LC32CFNetworkClientContext *>(rawContext);
+    if(!context || !context->guestCallback) return;
+
+    if(Dynarmic_guest_thread_is_registered()) {
+        GuestStackCFStreamError guestError(error);
+        const u32 arguments[] = {
+            context->guestObject,
+            error ? guestError.address() : 0u,
+            context->guestInfo,
+        };
+        (void)LC32InvokeGuestC(
+            context->guestCallback, false, 3, const_cast<u32 *>(arguments));
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(context->dispatchMutex);
+    u32 errorPtr = 0;
+    if(error && context->guestBox &&
+       WriteGuestCFStreamError(context->guestBox, *error)) {
+        errorPtr = context->guestBox;
+    }
+    const u32 arguments[] = {
+        context->guestObject,
+        errorPtr,
+        context->guestInfo,
+    };
+    if(!InvokeGuestVoidFunction(context->guestCallback, arguments, 3)) {
+        fprintf(stderr,
+            "LC32: could not dispatch CFNetService client callback 0x%08x\n",
+            context->guestCallback);
+    }
+}
+
+void NetServiceBrowserClientCallback(CFNetServiceBrowserRef browser,
+                                     CFOptionFlags flags,
+                                     CFTypeRef domainOrService,
+                                     CFStreamError *error,
+                                     void *rawContext) {
+    LC32CFNetworkClientContext *context =
+        static_cast<LC32CFNetworkClientContext *>(rawContext);
+    if(!context || !context->guestCallback) return;
+
+    if(Dynarmic_guest_thread_is_registered()) {
+        @autoreleasepool {
+            GuestStackCFStreamError guestError(error);
+            const u32 guestBrowser = GuestForBorrowedObject(browser);
+            const u32 guestItem = domainOrService
+                ? LC32GuestObjectForBorrowedHostResult(
+                    (__bridge id)domainOrService)
+                : 0;
+            const u32 arguments[] = {
+                guestBrowser,
+                static_cast<u32>(flags),
+                guestItem,
+                error ? guestError.address() : 0u,
+                context->guestInfo,
+            };
+            (void)LC32InvokeGuestC(
+                context->guestCallback, false, 5,
+                const_cast<u32 *>(arguments));
+        }
+        return;
+    }
+
+    if(!context->guestTrampolineClass || !context->guestTrampolineSel) {
+        fprintf(stderr,
+            "LC32: missing CFNetServiceBrowser trampoline for callback "
+            "0x%08x\n", context->guestCallback);
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(context->dispatchMutex);
+    u32 errorPtr = 0;
+    if(error && context->guestBox &&
+       WriteGuestCFStreamError(context->guestBox, *error)) {
+        errorPtr = context->guestBox;
+    }
+    if(domainOrService) CFRetain(domainOrService);
+    LC32GuestBlockCallbackDescriptor descriptor = {};
+    descriptor.kind = LC32GuestBlockCallbackKindSelector;
+    descriptor.guestBlock = context->guestTrampolineClass;
+    descriptor.guestInvoke = context->guestTrampolineSel;
+    descriptor.argumentCount = 4;
+    descriptor.resultKind = LC32GuestBlockValueVoid;
+    descriptor.arguments[0].kind = LC32GuestBlockValueUnsigned32;
+    descriptor.arguments[0].value = context->guestBox;
+    descriptor.arguments[1].kind = LC32GuestBlockValueUnsigned32;
+    descriptor.arguments[1].value = static_cast<uint32_t>(flags);
+    descriptor.arguments[2].kind = LC32GuestBlockValueObject;
+    descriptor.arguments[2].value =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(domainOrService));
+    descriptor.arguments[3].kind = LC32GuestBlockValueUnsigned32;
+    descriptor.arguments[3].value = errorPtr;
+    const bool submitted =
+        Dynarmic_submit_guest_selector_callback(&descriptor);
+    if(domainOrService) CFRelease(domainOrService);
+    if(!submitted) {
+        fprintf(stderr,
+            "LC32: could not dispatch CFNetServiceBrowser client callback "
+            "0x%08x\n", context->guestCallback);
+    }
 }
 
 } // namespace
@@ -466,9 +759,7 @@ u32 LC32_CFNetwork_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             const u32 guestError = SlotU32(call, 2);
             CFStreamError error = {};
             if(!host || !ReadGuestCFStreamError(guestError, error)) return 0;
-            const char *offlineEnv = getenv("LC32_OFFLINE_MODE");
-            if(offlineEnv != nullptr && offlineEnv[0] != '\0' &&
-               strcmp(offlineEnv, "0") != 0) {
+            if(IsOfflineModeEnabled()) {
                 if(guestError) {
                     error.domain = kCFStreamErrorDomainNetDB;
                     error.error = EAI_NONAME;
@@ -578,6 +869,391 @@ u32 LC32_CFNetwork_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             return RequireSlots(call, 1) ? GuestForCreatedObject(
                 CFNetServiceCreateTXTDataWithDictionary(kCFAllocatorDefault,
                     SlotHostObject<CFDictionaryRef>(call, 0))) : 0;
+        case LC32CFNetworkOpHostSetClient: {
+            if(!RequireSlots(call, 7)) return 0;
+            CFHostRef host = SlotHostObject<CFHostRef>(call, 0);
+            const u32 guestHost = SlotU32(call, 1);
+            const u32 guestCallback = SlotU32(call, 2);
+            if(!guestCallback) {
+                return host && CFHostSetClient(host, nullptr, nullptr);
+            }
+            const u32 guestInfo = SlotU32(call, 3);
+            const u32 guestBoxRelease = SlotU32(call, 4);
+            const u32 guestCopyDesc = SlotU32(call, 5);
+            const u32 guestBox = SlotU32(call, 6);
+            if(!host || !guestHost || !guestBox) {
+                ReleaseIncomingClientBox(
+                    guestBoxRelease, guestBox, "CFHost");
+                return 0;
+            }
+            LC32CFNetworkClientContext *context =
+                new(std::nothrow) LC32CFNetworkClientContext;
+            if(!context) {
+                ReleaseIncomingClientBox(
+                    guestBoxRelease, guestBox, "CFHost");
+                return 0;
+            }
+            context->guestObject = guestHost;
+            context->guestCallback = guestCallback;
+            context->guestInfo = guestInfo;
+            context->guestBoxRelease = guestBoxRelease;
+            context->guestCopyDescription = guestCopyDesc;
+            context->guestBox = guestBox;
+            context->label = "LC32 CFHost client";
+
+            CFHostClientContext nativeContext = {
+                0,
+                context,
+                RetainClientContext,
+                ReleaseClientContext,
+                context->guestCopyDescription
+                    ? CopyClientContextDescription : nullptr,
+            };
+            const Boolean result = CFHostSetClient(
+                host, HostClientCallback, &nativeContext);
+            ReleaseClientContext(context);
+            return result;
+        }
+        case LC32CFNetworkOpHostScheduleWithRunLoop:
+            if(RequireSlots(call, 3)) {
+                CFHostRef host = SlotHostObject<CFHostRef>(call, 0);
+                CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 1);
+                CFStringRef mode = SlotHostObject<CFStringRef>(call, 2);
+                if(host && runLoop && mode) {
+                    CFHostScheduleWithRunLoop(host, runLoop, mode);
+                }
+            }
+            return 0;
+        case LC32CFNetworkOpHostUnscheduleFromRunLoop:
+            if(RequireSlots(call, 3)) {
+                CFHostRef host = SlotHostObject<CFHostRef>(call, 0);
+                CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 1);
+                CFStringRef mode = SlotHostObject<CFStringRef>(call, 2);
+                if(host && runLoop && mode) {
+                    CFHostUnscheduleFromRunLoop(host, runLoop, mode);
+                }
+            }
+            return 0;
+        case LC32CFNetworkOpStreamCreatePairWithSocketToCFHost: {
+            if(!RequireSlots(call, 4)) return 0;
+            CFHostRef host = SlotHostObject<CFHostRef>(call, 0);
+            const SInt32 port = static_cast<SInt32>(SlotU32(call, 1));
+            const u32 guestReadStream = SlotU32(call, 2);
+            const u32 guestWriteStream = SlotU32(call, 3);
+            if(!host || (!guestReadStream && !guestWriteStream) ||
+               (guestReadStream && guestWriteStream &&
+                    guestReadStream == guestWriteStream)) {
+                return 0;
+            }
+            if((guestReadStream && !WriteGuestU32(guestReadStream, 0)) ||
+               (guestWriteStream && !WriteGuestU32(guestWriteStream, 0))) {
+                return 0;
+            }
+            CFReadStreamRef readStream = nullptr;
+            CFWriteStreamRef writeStream = nullptr;
+            CFStreamCreatePairWithSocketToCFHost(
+                kCFAllocatorDefault, host, port,
+                guestReadStream ? &readStream : nullptr,
+                guestWriteStream ? &writeStream : nullptr);
+            if(!WriteGuestCreatedObject(guestReadStream, readStream)) {
+                if(writeStream) CFRelease(writeStream);
+                return 0;
+            }
+            return WriteGuestCreatedObject(guestWriteStream, writeStream);
+        }
+        case LC32CFNetworkOpStreamCreatePairWithSocketToNetService: {
+            if(!RequireSlots(call, 3)) return 0;
+            CFNetServiceRef service =
+                SlotHostObject<CFNetServiceRef>(call, 0);
+            const u32 guestReadStream = SlotU32(call, 1);
+            const u32 guestWriteStream = SlotU32(call, 2);
+            if(!service || (!guestReadStream && !guestWriteStream) ||
+               (guestReadStream && guestWriteStream &&
+                    guestReadStream == guestWriteStream)) {
+                return 0;
+            }
+            if((guestReadStream && !WriteGuestU32(guestReadStream, 0)) ||
+               (guestWriteStream && !WriteGuestU32(guestWriteStream, 0))) {
+                return 0;
+            }
+            CFReadStreamRef readStream = nullptr;
+            CFWriteStreamRef writeStream = nullptr;
+            CFStreamCreatePairWithSocketToNetService(
+                kCFAllocatorDefault, service,
+                guestReadStream ? &readStream : nullptr,
+                guestWriteStream ? &writeStream : nullptr);
+            if(!WriteGuestCreatedObject(guestReadStream, readStream)) {
+                if(writeStream) CFRelease(writeStream);
+                return 0;
+            }
+            return WriteGuestCreatedObject(guestWriteStream, writeStream);
+        }
+        case LC32CFNetworkOpNetServiceSetClient: {
+            if(!RequireSlots(call, 7)) return 0;
+            CFNetServiceRef service =
+                SlotHostObject<CFNetServiceRef>(call, 0);
+            const u32 guestService = SlotU32(call, 1);
+            const u32 guestCallback = SlotU32(call, 2);
+            if(!guestCallback) {
+                return service &&
+                    CFNetServiceSetClient(service, nullptr, nullptr);
+            }
+            const u32 guestInfo = SlotU32(call, 3);
+            const u32 guestBoxRelease = SlotU32(call, 4);
+            const u32 guestCopyDesc = SlotU32(call, 5);
+            const u32 guestBox = SlotU32(call, 6);
+            if(!service || !guestService || !guestBox) {
+                ReleaseIncomingClientBox(
+                    guestBoxRelease, guestBox, "CFNetService");
+                return 0;
+            }
+            LC32CFNetworkClientContext *context =
+                new(std::nothrow) LC32CFNetworkClientContext;
+            if(!context) {
+                ReleaseIncomingClientBox(
+                    guestBoxRelease, guestBox, "CFNetService");
+                return 0;
+            }
+            context->guestObject = guestService;
+            context->guestCallback = guestCallback;
+            context->guestInfo = guestInfo;
+            context->guestBoxRelease = guestBoxRelease;
+            context->guestCopyDescription = guestCopyDesc;
+            context->guestBox = guestBox;
+            context->label = "LC32 CFNetService client";
+
+            CFNetServiceClientContext nativeContext = {
+                0,
+                context,
+                RetainClientContext,
+                ReleaseClientContext,
+                context->guestCopyDescription
+                    ? CopyClientContextDescription : nullptr,
+            };
+            const Boolean result = CFNetServiceSetClient(
+                service, NetServiceClientCallback, &nativeContext);
+            ReleaseClientContext(context);
+            return result;
+        }
+        case LC32CFNetworkOpNetServiceScheduleWithRunLoop:
+            if(RequireSlots(call, 3)) {
+                CFNetServiceRef service =
+                    SlotHostObject<CFNetServiceRef>(call, 0);
+                CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 1);
+                CFStringRef mode = SlotHostObject<CFStringRef>(call, 2);
+                if(service && runLoop && mode) {
+                    CFNetServiceScheduleWithRunLoop(service, runLoop, mode);
+                }
+            }
+            return 0;
+        case LC32CFNetworkOpNetServiceUnscheduleFromRunLoop:
+            if(RequireSlots(call, 3)) {
+                CFNetServiceRef service =
+                    SlotHostObject<CFNetServiceRef>(call, 0);
+                CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 1);
+                CFStringRef mode = SlotHostObject<CFStringRef>(call, 2);
+                if(service && runLoop && mode) {
+                    CFNetServiceUnscheduleFromRunLoop(service, runLoop, mode);
+                }
+            }
+            return 0;
+        case LC32CFNetworkOpNetServiceResolveWithTimeout: {
+            if(!RequireSlots(call, 3)) return 0;
+            CFNetServiceRef service =
+                SlotHostObject<CFNetServiceRef>(call, 0);
+            CFTimeInterval timeout = 0.0;
+            const uint64_t timeoutBits = call.slots[1];
+            memcpy(&timeout, &timeoutBits, sizeof(timeout));
+            const u32 guestError = SlotU32(call, 2);
+            CFStreamError error = {};
+            if(!service || !ReadGuestCFStreamError(guestError, error)) {
+                return 0;
+            }
+            if(IsOfflineModeEnabled()) {
+                if(guestError) {
+                    error.domain = kCFStreamErrorDomainNetServices;
+                    error.error = kCFNetServicesErrorUnknown;
+                    (void)WriteGuestCFStreamError(guestError, error);
+                }
+                return 0;
+            }
+            Boolean result;
+            {
+                NativeCFHostResolutionScope scope;
+                result = CFNetServiceResolveWithTimeout(
+                    service, timeout, guestError ? &error : nullptr);
+            }
+            return WriteGuestCFStreamError(guestError, error) && result;
+        }
+        case LC32CFNetworkOpNetServiceRegisterWithOptions: {
+            if(!RequireSlots(call, 3)) return 0;
+            CFNetServiceRef service =
+                SlotHostObject<CFNetServiceRef>(call, 0);
+            const CFOptionFlags options =
+                static_cast<CFOptionFlags>(SlotU32(call, 1));
+            const u32 guestError = SlotU32(call, 2);
+            CFStreamError error = {};
+            if(!service || !ReadGuestCFStreamError(guestError, error)) {
+                return 0;
+            }
+            if(IsOfflineModeEnabled()) {
+                if(guestError) {
+                    error.domain = kCFStreamErrorDomainNetServices;
+                    error.error = kCFNetServicesErrorUnknown;
+                    (void)WriteGuestCFStreamError(guestError, error);
+                }
+                return 0;
+            }
+            Boolean result;
+            {
+                NativeCFHostResolutionScope scope;
+                result = CFNetServiceRegisterWithOptions(
+                    service, options, guestError ? &error : nullptr);
+            }
+            return WriteGuestCFStreamError(guestError, error) && result;
+        }
+        case LC32CFNetworkOpNetServiceCancel:
+            if(RequireSlots(call, 1)) {
+                CFNetServiceRef service =
+                    SlotHostObject<CFNetServiceRef>(call, 0);
+                if(service) CFNetServiceCancel(service);
+            }
+            return 0;
+        case LC32CFNetworkOpNetServiceBrowserCreate: {
+            if(!RequireSlots(call, 7)) return 0;
+            const u32 guestCallback = SlotU32(call, 0);
+            const u32 guestInfo = SlotU32(call, 1);
+            const u32 guestBoxRelease = SlotU32(call, 2);
+            const u32 guestCopyDesc = SlotU32(call, 3);
+            const u32 guestBox = SlotU32(call, 4);
+            const u32 guestTrampolineClass = SlotU32(call, 5);
+            const u32 guestTrampolineSel = SlotU32(call, 6);
+            if(!guestCallback || !guestBox) {
+                ReleaseIncomingClientBox(
+                    guestBoxRelease, guestBox, "CFNetServiceBrowser");
+                return 0;
+            }
+            LC32CFNetworkClientContext *context =
+                new(std::nothrow) LC32CFNetworkClientContext;
+            if(!context) {
+                ReleaseIncomingClientBox(
+                    guestBoxRelease, guestBox, "CFNetServiceBrowser");
+                return 0;
+            }
+            context->guestCallback = guestCallback;
+            context->guestInfo = guestInfo;
+            context->guestBoxRelease = guestBoxRelease;
+            context->guestCopyDescription = guestCopyDesc;
+            context->guestBox = guestBox;
+            context->guestTrampolineClass = guestTrampolineClass;
+            context->guestTrampolineSel = guestTrampolineSel;
+            context->label = "LC32 CFNetServiceBrowser client";
+
+            CFNetServiceClientContext nativeContext = {
+                0,
+                context,
+                RetainClientContext,
+                ReleaseClientContext,
+                context->guestCopyDescription
+                    ? CopyClientContextDescription : nullptr,
+            };
+            CFNetServiceBrowserRef browser = CFNetServiceBrowserCreate(
+                kCFAllocatorDefault, NetServiceBrowserClientCallback,
+                &nativeContext);
+            ReleaseClientContext(context);
+            return GuestForCreatedObject(browser);
+        }
+        case LC32CFNetworkOpNetServiceBrowserInvalidate:
+            if(RequireSlots(call, 1)) {
+                CFNetServiceBrowserRef browser =
+                    SlotHostObject<CFNetServiceBrowserRef>(call, 0);
+                if(browser) CFNetServiceBrowserInvalidate(browser);
+            }
+            return 0;
+        case LC32CFNetworkOpNetServiceBrowserScheduleWithRunLoop:
+            if(RequireSlots(call, 3)) {
+                CFNetServiceBrowserRef browser =
+                    SlotHostObject<CFNetServiceBrowserRef>(call, 0);
+                CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 1);
+                CFStringRef mode = SlotHostObject<CFStringRef>(call, 2);
+                if(browser && runLoop && mode) {
+                    CFNetServiceBrowserScheduleWithRunLoop(
+                        browser, runLoop, mode);
+                }
+            }
+            return 0;
+        case LC32CFNetworkOpNetServiceBrowserUnscheduleFromRunLoop:
+            if(RequireSlots(call, 3)) {
+                CFNetServiceBrowserRef browser =
+                    SlotHostObject<CFNetServiceBrowserRef>(call, 0);
+                CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 1);
+                CFStringRef mode = SlotHostObject<CFStringRef>(call, 2);
+                if(browser && runLoop && mode) {
+                    CFNetServiceBrowserUnscheduleFromRunLoop(
+                        browser, runLoop, mode);
+                }
+            }
+            return 0;
+        case LC32CFNetworkOpNetServiceBrowserSearchForDomains: {
+            if(!RequireSlots(call, 3)) return 0;
+            CFNetServiceBrowserRef browser =
+                SlotHostObject<CFNetServiceBrowserRef>(call, 0);
+            const Boolean registrationDomains = SlotU32(call, 1) != 0;
+            const u32 guestError = SlotU32(call, 2);
+            CFStreamError error = {};
+            if(!browser || !ReadGuestCFStreamError(guestError, error)) {
+                return 0;
+            }
+            if(IsOfflineModeEnabled()) {
+                if(guestError) {
+                    error.domain = kCFStreamErrorDomainNetServices;
+                    error.error = kCFNetServicesErrorUnknown;
+                    (void)WriteGuestCFStreamError(guestError, error);
+                }
+                return 0;
+            }
+            const Boolean result = CFNetServiceBrowserSearchForDomains(
+                browser, registrationDomains, guestError ? &error : nullptr);
+            return WriteGuestCFStreamError(guestError, error) && result;
+        }
+        case LC32CFNetworkOpNetServiceBrowserSearchForServices: {
+            if(!RequireSlots(call, 4)) return 0;
+            CFNetServiceBrowserRef browser =
+                SlotHostObject<CFNetServiceBrowserRef>(call, 0);
+            CFStringRef domain = SlotHostObject<CFStringRef>(call, 1);
+            CFStringRef serviceType = SlotHostObject<CFStringRef>(call, 2);
+            const u32 guestError = SlotU32(call, 3);
+            CFStreamError error = {};
+            if(!browser || !serviceType ||
+               !ReadGuestCFStreamError(guestError, error)) {
+                return 0;
+            }
+            if(IsOfflineModeEnabled()) {
+                if(guestError) {
+                    error.domain = kCFStreamErrorDomainNetServices;
+                    error.error = kCFNetServicesErrorUnknown;
+                    (void)WriteGuestCFStreamError(guestError, error);
+                }
+                return 0;
+            }
+            const Boolean result = CFNetServiceBrowserSearchForServices(
+                browser, domain, serviceType, guestError ? &error : nullptr);
+            return WriteGuestCFStreamError(guestError, error) && result;
+        }
+        case LC32CFNetworkOpNetServiceBrowserStopSearch: {
+            if(!RequireSlots(call, 2)) return 0;
+            CFNetServiceBrowserRef browser =
+                SlotHostObject<CFNetServiceBrowserRef>(call, 0);
+            const u32 guestError = SlotU32(call, 1);
+            CFStreamError error = {};
+            if(!browser || !ReadGuestCFStreamError(guestError, error)) {
+                return 0;
+            }
+            CFNetServiceBrowserStopSearch(
+                browser, guestError ? &error : nullptr);
+            (void)WriteGuestCFStreamError(guestError, error);
+            return 0;
+        }
     }
     return 0;
 }

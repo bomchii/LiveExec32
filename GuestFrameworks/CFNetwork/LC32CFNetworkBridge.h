@@ -5,7 +5,7 @@
 
 enum {
     LC32CFNetworkABIVersion = 1,
-    LC32CFNetworkMaxSlots = 6,
+    LC32CFNetworkMaxSlots = 8,
 };
 
 typedef struct {
@@ -74,6 +74,24 @@ typedef enum : uint32_t {
     LC32CFNetworkOpReadStreamCreateForStreamedHTTPRequest = 57,
     LC32CFNetworkOpHostStartInfoResolution = 58,
     LC32CFNetworkOpHostCancelInfoResolution = 59,
+    LC32CFNetworkOpHostSetClient = 60,
+    LC32CFNetworkOpHostScheduleWithRunLoop = 61,
+    LC32CFNetworkOpHostUnscheduleFromRunLoop = 62,
+    LC32CFNetworkOpStreamCreatePairWithSocketToCFHost = 63,
+    LC32CFNetworkOpStreamCreatePairWithSocketToNetService = 64,
+    LC32CFNetworkOpNetServiceSetClient = 65,
+    LC32CFNetworkOpNetServiceScheduleWithRunLoop = 66,
+    LC32CFNetworkOpNetServiceUnscheduleFromRunLoop = 67,
+    LC32CFNetworkOpNetServiceResolveWithTimeout = 68,
+    LC32CFNetworkOpNetServiceRegisterWithOptions = 69,
+    LC32CFNetworkOpNetServiceCancel = 70,
+    LC32CFNetworkOpNetServiceBrowserCreate = 71,
+    LC32CFNetworkOpNetServiceBrowserInvalidate = 72,
+    LC32CFNetworkOpNetServiceBrowserScheduleWithRunLoop = 73,
+    LC32CFNetworkOpNetServiceBrowserUnscheduleFromRunLoop = 74,
+    LC32CFNetworkOpNetServiceBrowserSearchForDomains = 75,
+    LC32CFNetworkOpNetServiceBrowserSearchForServices = 76,
+    LC32CFNetworkOpNetServiceBrowserStopSearch = 77,
 } LC32CFNetworkOpcode;
 
 #endif

@@ -1,7 +1,12 @@
 #import <CFNetwork/CFNetwork.h>
+#import <Foundation/Foundation.h>
 #import <LC32/LC32.h>
 
 #import "LC32CFNetworkBridge.h"
+
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 
 uint32_t LC32CFNetworkDispatch(LC32CFNetworkOpcode opcode,
                                const uint64_t *slots,
@@ -534,4 +539,347 @@ CFDataRef CFNetServiceCreateTXTDataWithDictionary(
     return keyValuePairs ? (CFDataRef)LC32_CFNETWORK_CALL(
         LC32CFNetworkOpNetServiceCreateTXTDataWithDictionary,
         LC32_CFNETWORK_HOST(keyValuePairs)) : NULL;
+}
+
+typedef struct {
+    CFStreamError errorSlot; /* offset 0: staged by host on foreign-thread callback */
+    void *info;
+    void (*release)(void *);
+    uint32_t browser;
+    uint32_t callback;
+} LC32CFNetworkClientBox;
+
+_Static_assert(offsetof(LC32CFNetworkClientBox, errorSlot) == 0,
+               "errorSlot must remain at offset 0 for host writes");
+#if defined(__arm__) && !defined(__LP64__)
+_Static_assert(sizeof(CFStreamError) == 8,
+               "guest CFStreamError must be 8 bytes");
+#endif
+
+static void LC32CFNetworkClientBoxRelease(void *boxPtr) {
+    LC32CFNetworkClientBox *box = (LC32CFNetworkClientBox *)boxPtr;
+    if(!box) return;
+    void (*releaseFn)(void *) = box->release;
+    void *info = box->info;
+    free(box);
+    if(releaseFn) releaseFn(info);
+}
+
+@interface LC32CFNetServiceBrowserTrampoline : NSObject
++ (void)lc32_invokeWithBox:(uint32_t)boxPtr
+                     flags:(uint32_t)flags
+                      item:(id)item
+                     error:(uint32_t)errorPtr;
+@end
+
+@implementation LC32CFNetServiceBrowserTrampoline
++ (void)lc32_invokeWithBox:(uint32_t)boxPtr
+                     flags:(uint32_t)flags
+                      item:(id)item
+                     error:(uint32_t)errorPtr {
+    LC32CFNetworkClientBox *box =
+        (LC32CFNetworkClientBox *)(uintptr_t)boxPtr;
+    if(!box || !box->callback) return;
+    CFNetServiceBrowserClientCallBack cb =
+        (CFNetServiceBrowserClientCallBack)(uintptr_t)box->callback;
+    cb((CFNetServiceBrowserRef)(uintptr_t)box->browser,
+       (CFOptionFlags)flags,
+       (CFTypeRef)item,
+       (CFStreamError *)(uintptr_t)errorPtr,
+       box->info);
+}
+@end
+
+Boolean CFHostSetClient(CFHostRef theHost,
+                        CFHostClientCallBack clientCB,
+                        CFHostClientContext *clientContext) {
+    if(!theHost) return false;
+    if(!clientCB) {
+        return LC32_CFNETWORK_CALL(
+            LC32CFNetworkOpHostSetClient,
+            LC32_CFNETWORK_HOST(theHost),
+            LC32_CFNETWORK_U32((uintptr_t)theHost),
+            0, 0, 0, 0, 0) != 0;
+    }
+
+    CFHostClientContext context = {0, NULL, NULL, NULL, NULL};
+    if(clientContext) {
+        context = *clientContext;
+        if(context.version != 0) return false;
+    }
+    LC32CFNetworkClientBox *box =
+        (LC32CFNetworkClientBox *)calloc(1, sizeof(LC32CFNetworkClientBox));
+    if(!box) return false;
+
+    const void *retainedInfo = context.retain
+        ? context.retain(context.info)
+        : context.info;
+    box->info = (void *)retainedInfo;
+    box->release = context.release;
+    box->callback = (uint32_t)(uintptr_t)clientCB;
+
+    /* Host consumes box (and invokes LC32CFNetworkClientBoxRelease) even if
+     * native CFHostSetClient rejects the registration. */
+    return LC32_CFNETWORK_CALL(
+        LC32CFNetworkOpHostSetClient,
+        LC32_CFNETWORK_HOST(theHost),
+        LC32_CFNETWORK_U32((uintptr_t)theHost),
+        LC32_CFNETWORK_U32((uintptr_t)clientCB),
+        LC32_CFNETWORK_U32((uintptr_t)retainedInfo),
+        LC32_CFNETWORK_U32((uintptr_t)LC32CFNetworkClientBoxRelease),
+        LC32_CFNETWORK_U32((uintptr_t)context.copyDescription),
+        LC32_CFNETWORK_U32((uintptr_t)box)) != 0;
+}
+
+void CFHostScheduleWithRunLoop(CFHostRef theHost,
+                               CFRunLoopRef runLoop,
+                               CFStringRef runLoopMode) {
+    if(!theHost || !runLoop || !runLoopMode) return;
+    LC32_CFNETWORK_CALL(
+        LC32CFNetworkOpHostScheduleWithRunLoop,
+        LC32_CFNETWORK_HOST(theHost),
+        LC32_CFNETWORK_HOST(runLoop),
+        LC32_CFNETWORK_HOST(runLoopMode));
+}
+
+void CFHostUnscheduleFromRunLoop(CFHostRef theHost,
+                                 CFRunLoopRef runLoop,
+                                 CFStringRef runLoopMode) {
+    if(!theHost || !runLoop || !runLoopMode) return;
+    LC32_CFNETWORK_CALL(
+        LC32CFNetworkOpHostUnscheduleFromRunLoop,
+        LC32_CFNETWORK_HOST(theHost),
+        LC32_CFNETWORK_HOST(runLoop),
+        LC32_CFNETWORK_HOST(runLoopMode));
+}
+
+void CFStreamCreatePairWithSocketToCFHost(CFAllocatorRef alloc,
+                                          CFHostRef host,
+                                          SInt32 port,
+                                          CFReadStreamRef *readStream,
+                                          CFWriteStreamRef *writeStream) {
+    (void)alloc;
+    if(readStream) *readStream = NULL;
+    if(writeStream) *writeStream = NULL;
+    if(!host || (!readStream && !writeStream)) return;
+    if(readStream && writeStream &&
+       (const void *)readStream == (const void *)writeStream) return;
+    LC32_CFNETWORK_CALL(
+        LC32CFNetworkOpStreamCreatePairWithSocketToCFHost,
+        LC32_CFNETWORK_HOST(host),
+        LC32_CFNETWORK_U32(port),
+        LC32_CFNETWORK_U32((uintptr_t)readStream),
+        LC32_CFNETWORK_U32((uintptr_t)writeStream));
+}
+
+void CFStreamCreatePairWithSocketToNetService(CFAllocatorRef alloc,
+                                              CFNetServiceRef service,
+                                              CFReadStreamRef *readStream,
+                                              CFWriteStreamRef *writeStream) {
+    (void)alloc;
+    if(readStream) *readStream = NULL;
+    if(writeStream) *writeStream = NULL;
+    if(!service || (!readStream && !writeStream)) return;
+    if(readStream && writeStream &&
+       (const void *)readStream == (const void *)writeStream) return;
+    LC32_CFNETWORK_CALL(
+        LC32CFNetworkOpStreamCreatePairWithSocketToNetService,
+        LC32_CFNETWORK_HOST(service),
+        LC32_CFNETWORK_U32((uintptr_t)readStream),
+        LC32_CFNETWORK_U32((uintptr_t)writeStream));
+}
+
+Boolean CFNetServiceSetClient(CFNetServiceRef theService,
+                              CFNetServiceClientCallBack clientCB,
+                              CFNetServiceClientContext *clientContext) {
+    if(!theService) return false;
+    if(!clientCB) {
+        return LC32_CFNETWORK_CALL(
+            LC32CFNetworkOpNetServiceSetClient,
+            LC32_CFNETWORK_HOST(theService),
+            LC32_CFNETWORK_U32((uintptr_t)theService),
+            0, 0, 0, 0, 0) != 0;
+    }
+
+    CFNetServiceClientContext context = {0, NULL, NULL, NULL, NULL};
+    if(clientContext) {
+        context = *clientContext;
+        if(context.version != 0) return false;
+    }
+    LC32CFNetworkClientBox *box =
+        (LC32CFNetworkClientBox *)calloc(1, sizeof(LC32CFNetworkClientBox));
+    if(!box) return false;
+
+    const void *retainedInfo = context.retain
+        ? context.retain(context.info)
+        : context.info;
+    box->info = (void *)retainedInfo;
+    box->release = context.release;
+    box->callback = (uint32_t)(uintptr_t)clientCB;
+
+    /* Host consumes box even when native CFNetServiceSetClient rejects it. */
+    return LC32_CFNETWORK_CALL(
+        LC32CFNetworkOpNetServiceSetClient,
+        LC32_CFNETWORK_HOST(theService),
+        LC32_CFNETWORK_U32((uintptr_t)theService),
+        LC32_CFNETWORK_U32((uintptr_t)clientCB),
+        LC32_CFNETWORK_U32((uintptr_t)retainedInfo),
+        LC32_CFNETWORK_U32((uintptr_t)LC32CFNetworkClientBoxRelease),
+        LC32_CFNETWORK_U32((uintptr_t)context.copyDescription),
+        LC32_CFNETWORK_U32((uintptr_t)box)) != 0;
+}
+
+void CFNetServiceScheduleWithRunLoop(CFNetServiceRef theService,
+                                     CFRunLoopRef runLoop,
+                                     CFStringRef runLoopMode) {
+    if(!theService || !runLoop || !runLoopMode) return;
+    LC32_CFNETWORK_CALL(
+        LC32CFNetworkOpNetServiceScheduleWithRunLoop,
+        LC32_CFNETWORK_HOST(theService),
+        LC32_CFNETWORK_HOST(runLoop),
+        LC32_CFNETWORK_HOST(runLoopMode));
+}
+
+void CFNetServiceUnscheduleFromRunLoop(CFNetServiceRef theService,
+                                       CFRunLoopRef runLoop,
+                                       CFStringRef runLoopMode) {
+    if(!theService || !runLoop || !runLoopMode) return;
+    LC32_CFNETWORK_CALL(
+        LC32CFNetworkOpNetServiceUnscheduleFromRunLoop,
+        LC32_CFNETWORK_HOST(theService),
+        LC32_CFNETWORK_HOST(runLoop),
+        LC32_CFNETWORK_HOST(runLoopMode));
+}
+
+Boolean CFNetServiceResolveWithTimeout(CFNetServiceRef theService,
+                                       CFTimeInterval timeout,
+                                       CFStreamError *error) {
+    if(!theService) return false;
+    uint64_t timeoutBits = 0;
+    memcpy(&timeoutBits, &timeout, sizeof(timeoutBits));
+    return LC32_CFNETWORK_CALL(
+        LC32CFNetworkOpNetServiceResolveWithTimeout,
+        LC32_CFNETWORK_HOST(theService),
+        timeoutBits,
+        LC32_CFNETWORK_U32((uintptr_t)error)) != 0;
+}
+
+Boolean CFNetServiceRegisterWithOptions(CFNetServiceRef theService,
+                                        CFOptionFlags options,
+                                        CFStreamError *error) {
+    if(!theService || (options & ~(CFOptionFlags)UINT32_MAX)) return false;
+    return LC32_CFNETWORK_CALL(
+        LC32CFNetworkOpNetServiceRegisterWithOptions,
+        LC32_CFNETWORK_HOST(theService),
+        LC32_CFNETWORK_U32(options),
+        LC32_CFNETWORK_U32((uintptr_t)error)) != 0;
+}
+
+void CFNetServiceCancel(CFNetServiceRef theService) {
+    if(!theService) return;
+    LC32_CFNETWORK_CALL(
+        LC32CFNetworkOpNetServiceCancel,
+        LC32_CFNETWORK_HOST(theService));
+}
+
+CFNetServiceBrowserRef CFNetServiceBrowserCreate(
+        CFAllocatorRef alloc,
+        CFNetServiceBrowserClientCallBack clientCB,
+        CFNetServiceClientContext *clientContext) {
+    (void)alloc;
+    if(!clientCB) return NULL;
+
+    CFNetServiceClientContext context = {0, NULL, NULL, NULL, NULL};
+    if(clientContext) {
+        context = *clientContext;
+        if(context.version != 0) return NULL;
+    }
+    LC32CFNetworkClientBox *box =
+        (LC32CFNetworkClientBox *)calloc(1, sizeof(LC32CFNetworkClientBox));
+    if(!box) return NULL;
+
+    const void *retainedInfo = context.retain
+        ? context.retain(context.info)
+        : context.info;
+    box->info = (void *)retainedInfo;
+    box->release = context.release;
+    box->callback = (uint32_t)(uintptr_t)clientCB;
+
+    /* Host consumes box even if CFNetServiceBrowserCreate returns NULL. */
+    CFNetServiceBrowserRef browser =
+        (CFNetServiceBrowserRef)LC32_CFNETWORK_CALL(
+            LC32CFNetworkOpNetServiceBrowserCreate,
+            LC32_CFNETWORK_U32((uintptr_t)clientCB),
+            LC32_CFNETWORK_U32((uintptr_t)retainedInfo),
+            LC32_CFNETWORK_U32((uintptr_t)LC32CFNetworkClientBoxRelease),
+            LC32_CFNETWORK_U32((uintptr_t)context.copyDescription),
+            LC32_CFNETWORK_U32((uintptr_t)box),
+            LC32_CFNETWORK_U32((uintptr_t)[LC32CFNetServiceBrowserTrampoline class]),
+            LC32_CFNETWORK_U32((uintptr_t)@selector(lc32_invokeWithBox:flags:item:error:)));
+    if(browser) {
+        box->browser = (uint32_t)(uintptr_t)browser;
+    }
+    return browser;
+}
+
+void CFNetServiceBrowserInvalidate(CFNetServiceBrowserRef browser) {
+    if(!browser) return;
+    LC32_CFNETWORK_CALL(
+        LC32CFNetworkOpNetServiceBrowserInvalidate,
+        LC32_CFNETWORK_HOST(browser));
+}
+
+void CFNetServiceBrowserScheduleWithRunLoop(CFNetServiceBrowserRef browser,
+                                            CFRunLoopRef runLoop,
+                                            CFStringRef runLoopMode) {
+    if(!browser || !runLoop || !runLoopMode) return;
+    LC32_CFNETWORK_CALL(
+        LC32CFNetworkOpNetServiceBrowserScheduleWithRunLoop,
+        LC32_CFNETWORK_HOST(browser),
+        LC32_CFNETWORK_HOST(runLoop),
+        LC32_CFNETWORK_HOST(runLoopMode));
+}
+
+void CFNetServiceBrowserUnscheduleFromRunLoop(CFNetServiceBrowserRef browser,
+                                              CFRunLoopRef runLoop,
+                                              CFStringRef runLoopMode) {
+    if(!browser || !runLoop || !runLoopMode) return;
+    LC32_CFNETWORK_CALL(
+        LC32CFNetworkOpNetServiceBrowserUnscheduleFromRunLoop,
+        LC32_CFNETWORK_HOST(browser),
+        LC32_CFNETWORK_HOST(runLoop),
+        LC32_CFNETWORK_HOST(runLoopMode));
+}
+
+Boolean CFNetServiceBrowserSearchForDomains(CFNetServiceBrowserRef browser,
+                                            Boolean registrationDomains,
+                                            CFStreamError *error) {
+    if(!browser) return false;
+    return LC32_CFNETWORK_CALL(
+        LC32CFNetworkOpNetServiceBrowserSearchForDomains,
+        LC32_CFNETWORK_HOST(browser),
+        LC32_CFNETWORK_U32(registrationDomains != false),
+        LC32_CFNETWORK_U32((uintptr_t)error)) != 0;
+}
+
+Boolean CFNetServiceBrowserSearchForServices(CFNetServiceBrowserRef browser,
+                                             CFStringRef domain,
+                                             CFStringRef serviceType,
+                                             CFStreamError *error) {
+    if(!browser || !serviceType) return false;
+    return LC32_CFNETWORK_CALL(
+        LC32CFNetworkOpNetServiceBrowserSearchForServices,
+        LC32_CFNETWORK_HOST(browser),
+        LC32_CFNETWORK_HOST(domain),
+        LC32_CFNETWORK_HOST(serviceType),
+        LC32_CFNETWORK_U32((uintptr_t)error)) != 0;
+}
+
+void CFNetServiceBrowserStopSearch(CFNetServiceBrowserRef browser,
+                                   CFStreamError *error) {
+    if(!browser) return;
+    LC32_CFNETWORK_CALL(
+        LC32CFNetworkOpNetServiceBrowserStopSearch,
+        LC32_CFNETWORK_HOST(browser),
+        LC32_CFNETWORK_U32((uintptr_t)error));
 }
