@@ -5,7 +5,12 @@
 #include <limits.h>
 #include <poll.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <sys/uio.h>
+
+#ifndef RENAME_SWAP
+#define RENAME_SWAP 0x00000002
+#endif
 
 namespace {
 
@@ -926,9 +931,8 @@ void ClearGuestAioOperations() {
     guestAioOperations.clear();
 }
 
-namespace {
-
-int ResolveGuestDirFdPath(int dirfd, u32 guest_path, char host_path[PATH_MAX]) {
+int LC32ResolveGuestDirFdPath(int dirfd, u32 guest_path,
+                              char host_path[PATH_MAX]) {
     char copied_path[PATH_MAX];
     const int copy_error = LC32CopyGuestCString(guest_path, copied_path);
     if (copy_error != 0) {
@@ -973,12 +977,10 @@ int ResolveGuestDirFdPath(int dirfd, u32 guest_path, char host_path[PATH_MAX]) {
     return 0;
 }
 
-} // namespace
-
 int guest_openat(int syscall_number, int dirfd, u32 guest_path,
                  int oflag, int mode) {
     char host_path[PATH_MAX];
-    const int path_error = ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+    const int path_error = LC32ResolveGuestDirFdPath(dirfd, guest_path, host_path);
     if (path_error != 0) {
         return return_with_carry_direct(path_error, true);
     }
@@ -994,9 +996,9 @@ int guest_openat(int syscall_number, int dirfd, u32 guest_path,
 int guest_renameat(int fromfd, u32 guest_from, int tofd, u32 guest_to) {
     char host_from[PATH_MAX];
     char host_to[PATH_MAX];
-    int error = ResolveGuestDirFdPath(fromfd, guest_from, host_from);
+    int error = LC32ResolveGuestDirFdPath(fromfd, guest_from, host_from);
     if (error == 0) {
-        error = ResolveGuestDirFdPath(tofd, guest_to, host_to);
+        error = LC32ResolveGuestDirFdPath(tofd, guest_to, host_to);
     }
     if (error != 0) {
         return return_with_carry_direct(error, true);
@@ -1006,7 +1008,7 @@ int guest_renameat(int fromfd, u32 guest_from, int tofd, u32 guest_to) {
 
 int guest_faccessat(int dirfd, u32 guest_path, int mode, int flag) {
     char host_path[PATH_MAX];
-    const int error = ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+    const int error = LC32ResolveGuestDirFdPath(dirfd, guest_path, host_path);
     if (error != 0) {
         return return_with_carry_direct(error, true);
     }
@@ -1014,9 +1016,30 @@ int guest_faccessat(int dirfd, u32 guest_path, int mode, int flag) {
         SYS_faccessat, AT_FDCWD, host_path, mode, flag, 0, 0, 0);
 }
 
+int guest_fchmodat(int dirfd, u32 guest_path, mode_t mode, int flag) {
+    char host_path[PATH_MAX];
+    const int error = LC32ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+    if (error != 0) {
+        return return_with_carry_direct(error, true);
+    }
+    const int result = ::fchmodat(AT_FDCWD, host_path, mode, flag);
+    return return_with_carry(result, result != 0);
+}
+
+int guest_fchownat(int dirfd, u32 guest_path, uid_t owner, gid_t group,
+                   int flag) {
+    char host_path[PATH_MAX];
+    const int error = LC32ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+    if (error != 0) {
+        return return_with_carry_direct(error, true);
+    }
+    const int result = ::fchownat(AT_FDCWD, host_path, owner, group, flag);
+    return return_with_carry(result, result != 0);
+}
+
 int guest_fstatat64(int dirfd, u32 guest_path, u32 guest_buffer, int flag) {
     char host_path[PATH_MAX];
-    const int error = ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+    const int error = LC32ResolveGuestDirFdPath(dirfd, guest_path, host_path);
     if (error != 0) {
         return return_with_carry_direct(error, true);
     }
@@ -1033,9 +1056,23 @@ int guest_fstatat64(int dirfd, u32 guest_path, u32 guest_buffer, int flag) {
     return return_with_carry(result, result != 0);
 }
 
+int guest_linkat(int fromfd, u32 guest_from, int tofd, u32 guest_to, int flag) {
+    char host_from[PATH_MAX];
+    char host_to[PATH_MAX];
+    int error = LC32ResolveGuestDirFdPath(fromfd, guest_from, host_from);
+    if (error == 0) {
+        error = LC32ResolveGuestDirFdPath(tofd, guest_to, host_to);
+    }
+    if (error != 0) {
+        return return_with_carry_direct(error, true);
+    }
+    const int result = ::linkat(AT_FDCWD, host_from, AT_FDCWD, host_to, flag);
+    return return_with_carry(result, result != 0);
+}
+
 int guest_unlinkat(int dirfd, u32 guest_path, int flag) {
     char host_path[PATH_MAX];
-    const int error = ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+    const int error = LC32ResolveGuestDirFdPath(dirfd, guest_path, host_path);
     if (error != 0) {
         return return_with_carry_direct(error, true);
     }
@@ -1043,11 +1080,85 @@ int guest_unlinkat(int dirfd, u32 guest_path, int flag) {
         SYS_unlinkat, AT_FDCWD, host_path, flag, 0, 0, 0, 0);
 }
 
+ssize_t guest_readlinkat(int dirfd, u32 guest_path, u32 guest_buffer,
+                         size_t buffer_size) {
+    char host_path[PATH_MAX];
+    const int error = LC32ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+    if (error != 0) {
+        return return_with_carry_direct(error, true);
+    }
+
+    std::array<char, PATH_MAX + 1> hostTarget = {};
+    const ssize_t hostResult = ::readlinkat(
+        AT_FDCWD, host_path, hostTarget.data(), PATH_MAX);
+    if (hostResult < 0) {
+        return return_with_carry_direct(errno != 0 ? errno : EIO, true);
+    }
+    if (hostResult > PATH_MAX) {
+        return return_with_carry_direct(EIO, true);
+    }
+    hostTarget[static_cast<size_t>(hostResult)] = '\0';
+
+    std::array<char, PATH_MAX> guestTarget = {};
+    const char *visibleTarget = hostTarget.data();
+    if (hostTarget[0] == '/') {
+        errno = 0;
+        if (!sharedHandle.fs->pathHostToGuest(
+                hostTarget.data(), guestTarget.data())) {
+            return return_with_carry_direct(
+                errno != 0 ? errno : EINVAL, true);
+        }
+        visibleTarget = guestTarget.data();
+    }
+
+    const size_t copyLength = std::min(buffer_size, strlen(visibleTarget));
+    if (copyLength != 0 && !write_guest_memory_with_permissions(
+            guest_buffer, visibleTarget, copyLength, PROT_WRITE)) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+    return return_with_carry_direct(static_cast<int>(copyLength), false);
+}
+
+int guest_symlinkat(u32 guest_target, int dirfd, u32 guest_link_path) {
+    char target[PATH_MAX];
+    const int target_error = LC32CopyGuestCString(guest_target, target);
+    if (target_error != 0) {
+        return return_with_carry_direct(target_error, true);
+    }
+    if (target[0] == '\0') {
+        return return_with_carry_direct(ENOENT, true);
+    }
+    char host_link_path[PATH_MAX];
+    const int link_error = LC32ResolveGuestDirFdPath(
+        dirfd, guest_link_path, host_link_path);
+    if (link_error != 0) {
+        return return_with_carry_direct(link_error, true);
+    }
+    const int result = ::symlinkat(target, AT_FDCWD, host_link_path);
+    return return_with_carry(result, result != 0);
+}
+
 int guest_mkdirat(int dirfd, u32 guest_path, mode_t mode) {
     char host_path[PATH_MAX];
-    const int error = ResolveGuestDirFdPath(dirfd, guest_path, host_path);
+    const int error = LC32ResolveGuestDirFdPath(dirfd, guest_path, host_path);
     if (error != 0) {
         return return_with_carry_direct(error, true);
     }
     return syscallRetCarry(SYS_mkdir, host_path, mode, 0, 0, 0, 0, 0);
+}
+
+int guest_exchangedata(u32 guest_path1, u32 guest_path2,
+                       unsigned int options) {
+    (void)options;
+    char host_path1[PATH_MAX];
+    char host_path2[PATH_MAX];
+    int error = LC32GuestPathToHost(guest_path1, host_path1);
+    if (error == 0) {
+        error = LC32GuestPathToHost(guest_path2, host_path2);
+    }
+    if (error != 0) {
+        return return_with_carry_direct(error, true);
+    }
+    const int result = ::renamex_np(host_path1, host_path2, RENAME_SWAP);
+    return return_with_carry(result, result != 0);
 }

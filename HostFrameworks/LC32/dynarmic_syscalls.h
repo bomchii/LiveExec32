@@ -21,7 +21,29 @@ int guest___sysctlbyname(u32 guest_name, u_int namelen, u32 guest_oldp,
 int guest_getattrlist(u32 guest_path, u32 guest_attr_list,
                       u32 guest_attr_buffer, size_t attr_buffer_size,
                       unsigned long options);
+int guest_fgetattrlist(int fd, u32 guest_attr_list,
+                       u32 guest_attr_buffer, size_t attr_buffer_size,
+                       unsigned long options);
+int guest_setattrlist(u32 guest_path, u32 guest_attr_list,
+                      u32 guest_attr_buffer, size_t attr_buffer_size,
+                      unsigned long options);
+int guest_fsetattrlist(int fd, u32 guest_attr_list,
+                       u32 guest_attr_buffer, size_t attr_buffer_size,
+                       unsigned long options);
+int guest_fstatat(int dirfd, u32 guest_path, u32 guest_buffer, int flag);
 int guest_shm_open(u32 guest_name, int oflag, int mode);
+int guest_sem_open(u32 guest_name, int oflag, int mode, unsigned int value);
+int guest_sem_close(u32 guest_sem);
+int guest_sem_unlink(u32 guest_name);
+int guest_sem_wait(u32 guest_sem, bool nocancel);
+int guest_sem_trywait(u32 guest_sem);
+int guest_sem_post(u32 guest_sem);
+int guest_mlock(u32 guest_addr, size_t len);
+int guest_munlock(u32 guest_addr, size_t len);
+int guest_mincore(u32 guest_addr, size_t len, u32 guest_vec);
+int guest_setitimer(int which, u32 guest_value, u32 guest_ovalue);
+int guest_getitimer(int which, u32 guest_value);
+int guest_guarded_kqueue_np(u32 guest_guard, u32 guardflags);
 int guest_pthread_getugid_np(u32 uid, u32 gid);
 
 mach_msg_return_t guest_mach_msg_trap(

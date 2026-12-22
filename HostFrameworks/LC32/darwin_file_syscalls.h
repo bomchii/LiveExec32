@@ -9,6 +9,8 @@
 
 int LC32CopyGuestCString(u32 guest_string, char output[PATH_MAX]);
 int LC32GuestPathToHost(u32 guest_path, char output[PATH_MAX]);
+int LC32ResolveGuestDirFdPath(int dirfd, u32 guest_path,
+                              char host_path[PATH_MAX]);
 
 int guest_link(u32 guest_source, u32 guest_destination);
 int guest_chflags(u32 guest_path, u32 flags);
@@ -57,6 +59,15 @@ int guest_openat(int syscall_number, int dirfd, u32 guest_path,
                  int oflag, int mode);
 int guest_renameat(int fromfd, u32 guest_from, int tofd, u32 guest_to);
 int guest_faccessat(int dirfd, u32 guest_path, int mode, int flag);
+int guest_fchmodat(int dirfd, u32 guest_path, mode_t mode, int flag);
+int guest_fchownat(int dirfd, u32 guest_path, uid_t owner, gid_t group,
+                   int flag);
 int guest_fstatat64(int dirfd, u32 guest_path, u32 guest_buffer, int flag);
+int guest_linkat(int fromfd, u32 guest_from, int tofd, u32 guest_to, int flag);
 int guest_unlinkat(int dirfd, u32 guest_path, int flag);
+ssize_t guest_readlinkat(int dirfd, u32 guest_path, u32 guest_buffer,
+                         size_t buffer_size);
+int guest_symlinkat(u32 guest_target, int dirfd, u32 guest_link_path);
 int guest_mkdirat(int dirfd, u32 guest_path, mode_t mode);
+int guest_exchangedata(u32 guest_path1, u32 guest_path2,
+                       unsigned int options);

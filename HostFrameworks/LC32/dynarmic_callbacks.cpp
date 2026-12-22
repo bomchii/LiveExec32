@@ -28,8 +28,62 @@
 #ifndef SYS_getdirentries
 #define SYS_getdirentries 196
 #endif
+#ifndef SYS_mincore
+#define SYS_mincore 78
+#endif
+#ifndef SYS_setitimer
+#define SYS_setitimer 83
+#endif
+#ifndef SYS_getitimer
+#define SYS_getitimer 86
+#endif
+#ifndef SYS_kdebug_trace64
+#define SYS_kdebug_trace64 178
+#endif
+#ifndef SYS_kdebug_trace
+#define SYS_kdebug_trace 180
+#endif
+#ifndef SYS_mlock
+#define SYS_mlock 203
+#endif
+#ifndef SYS_munlock
+#define SYS_munlock 204
+#endif
 #ifndef SYS_open_dprotected_np
 #define SYS_open_dprotected_np 216
+#endif
+#ifndef SYS_setattrlist
+#define SYS_setattrlist 221
+#endif
+#ifndef SYS_exchangedata
+#define SYS_exchangedata 223
+#endif
+#ifndef SYS_fgetattrlist
+#define SYS_fgetattrlist 228
+#endif
+#ifndef SYS_fsetattrlist
+#define SYS_fsetattrlist 229
+#endif
+#ifndef SYS_sem_open
+#define SYS_sem_open 268
+#endif
+#ifndef SYS_sem_close
+#define SYS_sem_close 269
+#endif
+#ifndef SYS_sem_unlink
+#define SYS_sem_unlink 270
+#endif
+#ifndef SYS_sem_wait
+#define SYS_sem_wait 271
+#endif
+#ifndef SYS_sem_trywait
+#define SYS_sem_trywait 272
+#endif
+#ifndef SYS_sem_post
+#define SYS_sem_post 273
+#endif
+#ifndef SYS_sem_wait_nocancel
+#define SYS_sem_wait_nocancel 420
 #endif
 #ifndef SYS_fsgetpath
 #define SYS_fsgetpath 427
@@ -39,6 +93,9 @@
 #endif
 #ifndef SYS_guarded_open_np
 #define SYS_guarded_open_np 442
+#endif
+#ifndef SYS_guarded_kqueue_np
+#define SYS_guarded_kqueue_np 443
 #endif
 #ifndef SYS_openat
 #define SYS_openat 463
@@ -52,11 +109,29 @@
 #ifndef SYS_faccessat
 #define SYS_faccessat 466
 #endif
+#ifndef SYS_fchmodat
+#define SYS_fchmodat 467
+#endif
+#ifndef SYS_fchownat
+#define SYS_fchownat 468
+#endif
+#ifndef SYS_fstatat
+#define SYS_fstatat 469
+#endif
 #ifndef SYS_fstatat64
 #define SYS_fstatat64 470
 #endif
+#ifndef SYS_linkat
+#define SYS_linkat 471
+#endif
 #ifndef SYS_unlinkat
 #define SYS_unlinkat 472
+#endif
+#ifndef SYS_readlinkat
+#define SYS_readlinkat 473
+#endif
+#ifndef SYS_symlinkat
+#define SYS_symlinkat 474
 #endif
 #ifndef SYS_mkdirat
 #define SYS_mkdirat 475
@@ -593,14 +668,22 @@ public:
         }
 
         enum NeonEmulGroup : uint32_t {
-            kNeonVqdmlal = 1u << 0,
-            kNeonVqdmlsl = 1u << 1,
-            kNeonVqdmull = 1u << 2,
-            kNeonVaddhn  = 1u << 3,
-            kNeonVraddhn = 1u << 4,
-            kNeonVsubhn  = 1u << 5,
-            kNeonVrsubhn = 1u << 6,
-            kNeonVqrshl  = 1u << 7,
+            kNeonVqdmlal  = 1u << 0,
+            kNeonVqdmlsl  = 1u << 1,
+            kNeonVqdmull  = 1u << 2,
+            kNeonVaddhn   = 1u << 3,
+            kNeonVraddhn  = 1u << 4,
+            kNeonVsubhn   = 1u << 5,
+            kNeonVrsubhn  = 1u << 6,
+            kNeonVqrshl   = 1u << 7,
+            kNeonVshrn    = 1u << 8,
+            kNeonVrshrn   = 1u << 9,
+            kNeonVqshrn   = 1u << 10,
+            kNeonVqshrun  = 1u << 11,
+            kNeonVqrshrn  = 1u << 12,
+            kNeonVqrshrun = 1u << 13,
+            kNeonVqdmulh  = 1u << 14,
+            kNeonVqrdmulh = 1u << 15,
         };
         auto logOnce = [&](uint32_t bit, const char *name) {
             static std::atomic<uint32_t> loggedMask{0};
@@ -945,6 +1028,242 @@ public:
             }
             setQCIfNeeded(qc);
             logOnce(kNeonVqrshl, "VQRSHL");
+            cpu->Regs()[Reg::PC] = pc + 4u;
+            return true;
+        }
+
+        // Group 4: Narrowing shifts (VSHRN, VRSHRN, VQSHRN, VQSHRUN, VQRSHRN, VQRSHRUN)
+        // ARMv7-A/R: 1111 001 U 1 D imm6 Vd | {1000,1001} 0 R M 1 Vm (imm6 >= 8)
+        const u32 nshKey = insn & 0xFE800FD0u;
+        if (nshKey == 0xF2800810u || nshKey == 0xF2800850u ||
+            nshKey == 0xF2800910u || nshKey == 0xF2800950u) {
+            const u32 imm6 = (insn >> 16) & 0x3Fu;
+            const u32 m = (M << 4) | Vm;
+            if ((imm6 >> 3) == 0 || (m & 1u) != 0) {
+                return false;
+            }
+            const bool uBit = ((insn >> 24) & 1u) != 0;
+            const bool isSat = (nshKey & 0x00000100u) != 0;
+            const bool isRound = (nshKey & 0x00000040u) != 0;
+            const bool isUn = !isSat && uBit;
+            u32 outBits = 0;
+            u32 shift = 0;
+            if ((imm6 & 0x20u) != 0) {
+                outBits = 32u;
+                shift = 64u - imm6;
+            } else if ((imm6 & 0x10u) != 0) {
+                outBits = 16u;
+                shift = 32u - imm6;
+            } else {
+                outBits = 8u;
+                shift = 16u - imm6;
+            }
+            const u32 inBits = outBits * 2u;
+            const u32 lanes = 64u / outBits;
+            const u64 inMask = (inBits == 64u)
+                ? ~u64{0}
+                : ((u64{1} << inBits) - 1u);
+            const u64 outMask = (u64{1} << outBits) - 1u;
+            const __int128 sMax =
+                static_cast<__int128>((u64{1} << (outBits - 1u)) - 1u);
+            const __int128 sMin = -sMax - 1;
+            const unsigned __int128 uMax =
+                static_cast<unsigned __int128>(outMask);
+            const unsigned __int128 roundConst =
+                isRound ? (static_cast<unsigned __int128>(1) << (shift - 1u))
+                        : 0u;
+
+            const u64 vmPair[2] = { readD(m), readD(m + 1u) };
+            u64 outVal = 0;
+            bool qc = false;
+
+            auto arithRightShift128 = [](__int128 v, u32 sh) -> __int128 {
+                if (v >= 0) {
+                    return static_cast<__int128>(
+                        static_cast<unsigned __int128>(v) >> sh);
+                }
+                const unsigned __int128 mag =
+                    static_cast<unsigned __int128>(-v);
+                const unsigned __int128 add =
+                    (static_cast<unsigned __int128>(1) << sh) - 1u;
+                return -static_cast<__int128>((mag + add) >> sh);
+            };
+
+            for (u32 i = 0; i < lanes; ++i) {
+                const u32 half = (i * inBits) / 64u;
+                const u32 bitOff = (i * inBits) % 64u;
+                const u64 rawIn = (vmPair[half] >> bitOff) & inMask;
+                u64 outLane = 0;
+                if (!isSat && !isUn) {
+                    const unsigned __int128 tmp =
+                        static_cast<unsigned __int128>(rawIn) + roundConst;
+                    outLane = static_cast<u64>(tmp >> shift) & outMask;
+                } else if (isSat && uBit) {
+                    const unsigned __int128 tmp =
+                        static_cast<unsigned __int128>(rawIn) + roundConst;
+                    unsigned __int128 shifted = tmp >> shift;
+                    if (shifted > uMax) {
+                        qc = true;
+                        shifted = uMax;
+                    }
+                    outLane = static_cast<u64>(shifted) & outMask;
+                } else {
+                    int64_t sIn = 0;
+                    if (inBits == 16u) sIn = static_cast<int16_t>(rawIn);
+                    else if (inBits == 32u) sIn = static_cast<int32_t>(rawIn);
+                    else sIn = static_cast<int64_t>(rawIn);
+                    const __int128 biased =
+                        static_cast<__int128>(sIn) +
+                        static_cast<__int128>(roundConst);
+                    __int128 shifted = arithRightShift128(biased, shift);
+                    if (isUn) {
+                        if (shifted < 0) {
+                            qc = true;
+                            shifted = 0;
+                        } else if (shifted > static_cast<__int128>(uMax)) {
+                            qc = true;
+                            shifted = static_cast<__int128>(uMax);
+                        }
+                    } else {
+                        if (shifted > sMax) {
+                            qc = true;
+                            shifted = sMax;
+                        } else if (shifted < sMin) {
+                            qc = true;
+                            shifted = sMin;
+                        }
+                    }
+                    outLane = static_cast<u64>(shifted) & outMask;
+                }
+                outVal |= outLane << (i * outBits);
+            }
+
+            writeD(d, outVal);
+            setQCIfNeeded(qc);
+            if (!isSat && !isUn) {
+                logOnce(isRound ? kNeonVrshrn : kNeonVshrn,
+                        isRound ? "VRSHRN" : "VSHRN");
+            } else if (isUn) {
+                logOnce(isRound ? kNeonVqrshrun : kNeonVqshrun,
+                        isRound ? "VQRSHRUN" : "VQSHRUN");
+            } else {
+                logOnce(isRound ? kNeonVqrshrn : kNeonVqshrn,
+                        isRound ? "VQRSHRN" : "VQSHRN");
+            }
+            cpu->Regs()[Reg::PC] = pc + 4u;
+            return true;
+        }
+
+        // Group 5: VQDMULH, VQRDMULH (3-reg same length & by-scalar)
+        // 3-reg:  1111 001 U 0 D size Vn | Vd 1011 N Q M 0 Vm
+        // Scalar: 1111 001 Q 1 D size Vn | Vd 110 R N 1 M 0 Vm
+        const bool isQdmulh3Reg = (insn & 0xFE800F10u) == 0xF2000B00u;
+        const bool isQdmulhScalar = (insn & 0xFE800E50u) == 0xF2800C40u;
+        if (isQdmulh3Reg || isQdmulhScalar) {
+            if (size != 1u && size != 2u) {
+                return false;
+            }
+            const bool isQ = isQdmulhScalar
+                ? (((insn >> 24) & 1u) != 0)
+                : (Q != 0);
+            const bool isRound = isQdmulhScalar
+                ? (((insn >> 8) & 1u) != 0)
+                : (((insn >> 24) & 1u) != 0);
+            u32 m = 0;
+            u32 scalarIndex = 0;
+            if (isQdmulhScalar) {
+                if (isQ && ((d & 1u) != 0 || (n & 1u) != 0)) {
+                    return false;
+                }
+                if (size == 1u) {
+                    m = Vm & 0x7u;
+                    scalarIndex = (M << 1) | ((Vm >> 3) & 1u);
+                } else {
+                    m = Vm;
+                    scalarIndex = M;
+                }
+            } else {
+                m = (M << 4) | Vm;
+                if (isQ && ((d & 1u) != 0 || (n & 1u) != 0 || (m & 1u) != 0)) {
+                    return false;
+                }
+            }
+
+            const u32 regCount = isQ ? 2u : 1u;
+            const u64 vnRegs[2] = { readD(n), isQ ? readD(n + 1u) : 0 };
+            const u64 vmRegs[2] = {
+                readD(m),
+                (!isQdmulhScalar && isQ) ? readD(m + 1u) : 0
+            };
+            u64 outRegs[2] = { 0, 0 };
+            bool qc = false;
+
+            for (u32 r = 0; r < regCount; ++r) {
+                if (size == 1u) {
+                    for (u32 i = 0; i < 4u; ++i) {
+                        const int16_t a = static_cast<int16_t>(
+                            (vnRegs[r] >> (i * 16u)) & 0xFFFFu);
+                        const u64 bSrc = isQdmulhScalar ? vmRegs[0] : vmRegs[r];
+                        const u32 bIdx = isQdmulhScalar ? scalarIndex : i;
+                        const int16_t b = static_cast<int16_t>(
+                            (bSrc >> (bIdx * 16u)) & 0xFFFFu);
+                        int64_t val =
+                            static_cast<int64_t>(2) *
+                            static_cast<int64_t>(a) *
+                            static_cast<int64_t>(b);
+                        if (isRound) {
+                            val += (1LL << 15);
+                        }
+                        int64_t hi = (val >= 0)
+                            ? (val >> 16)
+                            : -((-val + ((1LL << 16) - 1)) >> 16);
+                        if (hi > INT16_MAX) {
+                            qc = true;
+                            hi = INT16_MAX;
+                        } else if (hi < INT16_MIN) {
+                            qc = true;
+                            hi = INT16_MIN;
+                        }
+                        outRegs[r] |=
+                            static_cast<u64>(static_cast<uint16_t>(
+                                static_cast<int16_t>(hi))) << (i * 16u);
+                    }
+                } else {
+                    for (u32 i = 0; i < 2u; ++i) {
+                        const int32_t a = static_cast<int32_t>(
+                            (vnRegs[r] >> (i * 32u)) & 0xFFFFFFFFu);
+                        const u64 bSrc = isQdmulhScalar ? vmRegs[0] : vmRegs[r];
+                        const u32 bIdx = isQdmulhScalar ? scalarIndex : i;
+                        const int32_t b = static_cast<int32_t>(
+                            (bSrc >> (bIdx * 32u)) & 0xFFFFFFFFu);
+                        __int128 val =
+                            static_cast<__int128>(2) *
+                            static_cast<__int128>(a) *
+                            static_cast<__int128>(b);
+                        if (isRound) {
+                            val += (static_cast<__int128>(1) << 31);
+                        }
+                        __int128 hi = (val >= 0)
+                            ? (val >> 32)
+                            : -((-val + ((static_cast<__int128>(1) << 32) - 1)) >> 32);
+                        const int32_t sat = signedSat32(
+                            hi > INT32_MAX ? static_cast<int64_t>(INT32_MAX) + 1
+                                           : (hi < INT32_MIN
+                                                  ? static_cast<int64_t>(INT32_MIN) - 1
+                                                  : static_cast<int64_t>(hi)),
+                            qc);
+                        outRegs[r] |=
+                            static_cast<u64>(static_cast<u32>(sat)) << (i * 32u);
+                    }
+                }
+            }
+
+            for (u32 r = 0; r < regCount; ++r) {
+                writeD(d + r, outRegs[r]);
+            }
+            setQCIfNeeded(qc);
+            logOnce(isRound ? kNeonVqrdmulh : kNeonVqdmulh,
+                    isRound ? "VQRDMULH" : "VQDMULH");
             cpu->Regs()[Reg::PC] = pc + 4u;
             return true;
         }
@@ -1979,6 +2298,10 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 cpu->Regs()[0] = guest_guarded_close_np(
                     static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1]);
                 break;
+            case SYS_guarded_kqueue_np: // 443
+                cpu->Regs()[0] = guest_guarded_kqueue_np(
+                    cpu->Regs()[0], cpu->Regs()[1]);
+                break;
             case SYS_openat: // 463
             case SYS_openat_nocancel: // 464
                 cpu->Regs()[0] = guest_openat(
@@ -2000,15 +2323,49 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                     static_cast<int>(cpu->Regs()[2]),
                     static_cast<int>(cpu->Regs()[3]));
                 break;
+            case SYS_fchmodat: // 467
+                cpu->Regs()[0] = guest_fchmodat(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
+                    static_cast<mode_t>(cpu->Regs()[2]),
+                    static_cast<int>(cpu->Regs()[3]));
+                break;
+            case SYS_fchownat: // 468
+                cpu->Regs()[0] = guest_fchownat(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
+                    static_cast<uid_t>(cpu->Regs()[2]),
+                    static_cast<gid_t>(cpu->Regs()[3]),
+                    static_cast<int>(cpu->Regs()[4]));
+                break;
+            case SYS_fstatat: // 469
+                cpu->Regs()[0] = guest_fstatat(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
+                    cpu->Regs()[2], static_cast<int>(cpu->Regs()[3]));
+                break;
             case SYS_fstatat64: // 470
                 cpu->Regs()[0] = guest_fstatat64(
                     static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
                     cpu->Regs()[2], static_cast<int>(cpu->Regs()[3]));
                 break;
+            case SYS_linkat: // 471
+                cpu->Regs()[0] = guest_linkat(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
+                    static_cast<int>(cpu->Regs()[2]), cpu->Regs()[3],
+                    static_cast<int>(cpu->Regs()[4]));
+                break;
             case SYS_unlinkat: // 472
                 cpu->Regs()[0] = guest_unlinkat(
                     static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
                     static_cast<int>(cpu->Regs()[2]));
+                break;
+            case SYS_readlinkat: // 473
+                cpu->Regs()[0] = static_cast<u32>(guest_readlinkat(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
+                    cpu->Regs()[2], cpu->Regs()[3]));
+                break;
+            case SYS_symlinkat: // 474
+                cpu->Regs()[0] = guest_symlinkat(
+                    cpu->Regs()[0], static_cast<int>(cpu->Regs()[1]),
+                    cpu->Regs()[2]);
                 break;
             case SYS_mkdirat: // 475
                 cpu->Regs()[0] = guest_mkdirat(
@@ -2394,6 +2751,71 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 break;
             case SYS_getattrlist:
                 cpu->Regs()[0] = guest_getattrlist(cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2], cpu->Regs()[3], cpu->Regs()[4]);
+                break;
+            case SYS_fgetattrlist: // 228
+                cpu->Regs()[0] = guest_fgetattrlist(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
+                    cpu->Regs()[2], cpu->Regs()[3], cpu->Regs()[4]);
+                break;
+            case SYS_setattrlist: // 221
+                cpu->Regs()[0] = guest_setattrlist(
+                    cpu->Regs()[0], cpu->Regs()[1],
+                    cpu->Regs()[2], cpu->Regs()[3], cpu->Regs()[4]);
+                break;
+            case SYS_fsetattrlist: // 229
+                cpu->Regs()[0] = guest_fsetattrlist(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1],
+                    cpu->Regs()[2], cpu->Regs()[3], cpu->Regs()[4]);
+                break;
+            case SYS_exchangedata: // 223
+                cpu->Regs()[0] = guest_exchangedata(
+                    cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2]);
+                break;
+            case SYS_sem_open: // 268
+                cpu->Regs()[0] = guest_sem_open(
+                    cpu->Regs()[0], static_cast<int>(cpu->Regs()[1]),
+                    static_cast<int>(cpu->Regs()[2]), cpu->Regs()[3]);
+                break;
+            case SYS_sem_close: // 269
+                cpu->Regs()[0] = guest_sem_close(cpu->Regs()[0]);
+                break;
+            case SYS_sem_unlink: // 270
+                cpu->Regs()[0] = guest_sem_unlink(cpu->Regs()[0]);
+                break;
+            case SYS_sem_wait: // 271
+                cpu->Regs()[0] = guest_sem_wait(cpu->Regs()[0], false);
+                break;
+            case SYS_sem_wait_nocancel: // 420
+                cpu->Regs()[0] = guest_sem_wait(cpu->Regs()[0], true);
+                break;
+            case SYS_sem_trywait: // 272
+                cpu->Regs()[0] = guest_sem_trywait(cpu->Regs()[0]);
+                break;
+            case SYS_sem_post: // 273
+                cpu->Regs()[0] = guest_sem_post(cpu->Regs()[0]);
+                break;
+            case SYS_mlock: // 203
+                cpu->Regs()[0] = guest_mlock(cpu->Regs()[0], cpu->Regs()[1]);
+                break;
+            case SYS_munlock: // 204
+                cpu->Regs()[0] = guest_munlock(cpu->Regs()[0], cpu->Regs()[1]);
+                break;
+            case SYS_mincore: // 78
+                cpu->Regs()[0] = guest_mincore(
+                    cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2]);
+                break;
+            case SYS_setitimer: // 83
+                cpu->Regs()[0] = guest_setitimer(
+                    static_cast<int>(cpu->Regs()[0]),
+                    cpu->Regs()[1], cpu->Regs()[2]);
+                break;
+            case SYS_getitimer: // 86
+                cpu->Regs()[0] = guest_getitimer(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1]);
+                break;
+            case SYS_kdebug_trace64: // 178
+            case SYS_kdebug_trace: // 180
+                cpu->Regs()[0] = return_with_carry_direct(0, false);
                 break;
             case SYS_shm_open:
                 cpu->Regs()[0] = guest_shm_open(cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2]);
