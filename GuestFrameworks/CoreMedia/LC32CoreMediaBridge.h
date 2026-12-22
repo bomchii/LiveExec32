@@ -48,6 +48,22 @@ typedef enum : uint32_t {
     LC32CMSampleBufferCreate,
     LC32CMSampleBufferSetDataBufferFromAudioBufferList,
     LC32CMSampleBufferSetDataReady,
+    LC32CMSampleBufferGetDataBuffer,
+    LC32CMBlockBufferGetDataLength,
+    LC32CMBlockBufferCopyDataBytes,
+    LC32CMBlockBufferIsRangeContiguous,
+    LC32CMSampleBufferGetNumSamples,
+    LC32CMSampleBufferGetTotalSampleSize,
+    LC32CMSampleBufferGetSampleSize,
+    LC32CMSampleBufferGetDuration,
+    LC32CMSampleBufferGetDecodeTimeStamp,
+    LC32CMSampleBufferGetFormatDescription,
+    LC32CMSampleBufferDataIsReady,
+    LC32CMSampleBufferInvalidate,
+    LC32CMAudioFormatDescriptionGetStreamBasicDescription,
+    LC32CMVideoFormatDescriptionGetDimensions,
+    LC32CMFormatDescriptionGetMediaType,
+    LC32CMFormatDescriptionGetMediaSubType,
 } LC32CoreMediaOpcode;
 
 #endif

@@ -324,9 +324,18 @@ typedef struct LC32SilentAudioUnit {
         [LC32SilentAudioMixerParameterCount];
     AudioUnitParameterValue mixerLinearGains[
         LC32SilentAudioMaximumMixerBuses];
+    AudioUnitParameterValue mixerPan[
+        LC32SilentAudioMaximumMixerBuses];
+    AudioUnitParameterValue mixerEnable[
+        LC32SilentAudioMaximumMixerBuses];
+    struct LC32SilentAudioUnit *mixerConnectedSources[
+        LC32SilentAudioMaximumMixerBuses];
+    UInt32 mixerConnectedSourceOutputs[
+        LC32SilentAudioMaximumMixerBuses];
     UInt32 mixerInputBusCount;
     struct LC32SilentAudioUnit *connectedMixer;
     AudioUnitParameterValue outputVolume;
+    AudioUnitParameterValue outputEnable;
     AURenderCallbackStruct renderCallback;
     LC32SilentAudioRenderNotify *renderNotifies;
     size_t renderNotifyCount;
@@ -381,8 +390,16 @@ enum {
 
 static uint8_t LC32SilentRemoteIOComponent;
 static uint8_t LC32SilentVoiceProcessingIOComponent;
+static uint8_t LC32SilentGenericOutputComponent;
 static uint8_t LC32SilentSpatialMixerComponent;
 static uint8_t LC32SilentAUConverterComponent;
+static uint8_t LC32SilentVarispeedComponent;
+static uint8_t LC32SilentNewTimePitchComponent;
+static uint8_t LC32SilentReverb2Component;
+static uint8_t LC32SilentAUiPodEQComponent;
+static uint8_t LC32SilentDynamicsProcessorComponent;
+static uint8_t LC32SilentLowPassFilterComponent;
+static uint8_t LC32SilentHighPassFilterComponent;
 static uint8_t LC32SilentMultiChannelMixerComponent;
 static uint32_t LC32PreferredIOBufferDurationBits;
 
@@ -418,10 +435,19 @@ static void LC32SilentAudioRelease(LC32SilentAudioUnit *unit) {
         return;
     }
     unit->magic = 0;
+    LC32SilentAudioUnit *connected = unit->connectedMixer;
+    unit->connectedMixer = NULL;
+    LC32SilentAudioUnit *sources[LC32SilentAudioMaximumMixerBuses];
+    memcpy(sources, unit->mixerConnectedSources, sizeof(sources));
+    memset(unit->mixerConnectedSources, 0, sizeof(unit->mixerConnectedSources));
     free(unit->renderNotifies);
     free(unit->propertyListeners);
     pthread_mutex_destroy(&unit->mutex);
     free(unit);
+    if(connected) LC32SilentAudioRelease(connected);
+    for(UInt32 bus = 0; bus < LC32SilentAudioMaximumMixerBuses; ++bus) {
+        if(sources[bus]) LC32SilentAudioRelease(sources[bus]);
+    }
 }
 
 /* The output unit owns its graph source until it is disconnected or disposed.
@@ -574,6 +600,49 @@ static void LC32SilentAudioInvokeRenderNotifies(
  * buffers at its output. This is deliberately a basic gain-only mix; the
  * important compatibility behavior is that every guest render callback is
  * driven with the native bus number and buffer layout. */
+static OSStatus LC32SilentAudioPullFromUnit(
+        LC32SilentAudioUnit *source,
+        AudioUnitRenderActionFlags *actionFlags,
+        const AudioTimeStamp *timeStamp,
+        UInt32 outputBus,
+        UInt32 numberFrames,
+        AudioBufferList *bufferList,
+        UInt32 depth) {
+    if(!source || !actionFlags || !timeStamp || !bufferList || depth > 8) {
+        if(actionFlags) *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
+        return noErr;
+    }
+    pthread_mutex_lock(&source->mutex);
+    if(source->magic != LC32SilentAudioUnitMagic || source->disposed) {
+        pthread_mutex_unlock(&source->mutex);
+        *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
+        return noErr;
+    }
+    const LC32SilentAudioUnitKind kind = source->kind;
+    const AURenderCallbackStruct callback = source->renderCallback;
+    LC32SilentAudioUnit *upstream = source->connectedMixer;
+    if(upstream) LC32SilentAudioRetain(upstream);
+    pthread_mutex_unlock(&source->mutex);
+
+    if(kind == LC32SilentAudioUnitKindAUConverter) {
+        OSStatus status = noErr;
+        if(callback.inputProc) {
+            status = callback.inputProc(callback.inputProcRefCon, actionFlags,
+                timeStamp, outputBus, numberFrames, bufferList);
+        } else if(upstream) {
+            status = LC32SilentAudioPullFromUnit(upstream, actionFlags,
+                timeStamp, 0, numberFrames, bufferList, depth + 1);
+        } else {
+            *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
+        }
+        if(upstream) LC32SilentAudioRelease(upstream);
+        return status;
+    }
+    if(upstream) LC32SilentAudioRelease(upstream);
+    *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
+    return noErr;
+}
+
 static OSStatus LC32SilentAudioRenderMixer(
         LC32SilentAudioPump *pump,
         AudioUnitRenderActionFlags *actionFlags,
@@ -581,6 +650,10 @@ static OSStatus LC32SilentAudioRenderMixer(
     LC32SilentAudioUnit *mixer = pump ? pump->sourceMixer : NULL;
     if(!mixer || !actionFlags || !timeStamp)
         return kAudio_ParamError;
+
+    LC32SilentAudioUnit *sourceSnapshot[LC32SilentAudioMaximumMixerBuses] = {0};
+    UInt32 sourceOutputSnapshot[LC32SilentAudioMaximumMixerBuses] = {0};
+    AudioUnitParameterValue panSnapshot[LC32SilentAudioMaximumMixerBuses] = {0};
 
     pthread_mutex_lock(&mixer->mutex);
     if(mixer->magic != LC32SilentAudioUnitMagic ||
@@ -591,14 +664,24 @@ static OSStatus LC32SilentAudioRenderMixer(
         pthread_mutex_unlock(&mixer->mutex);
         return kAudioUnitErr_Uninitialized;
     }
+    const BOOL isMultiChannel =
+        mixer->kind == LC32SilentAudioUnitKindMultiChannelMixer;
+    const Float32 masterGain = isMultiChannel
+        ? (mixer->outputEnable != 0.0f ? mixer->outputVolume : 0.0f)
+        : 1.0f;
     pump->mixerInputBusCount = mixer->mixerInputBusCount;
     for(UInt32 bus = 0; bus < pump->mixerInputBusCount; ++bus) {
         pump->mixerCallbackSnapshot[bus] =
             mixer->mixerRenderCallbacks[bus];
         pump->mixerLinearGainSnapshot[bus] =
             mixer->mixerLinearGains[bus];
-        pump->mixerEnableSnapshot[bus] =
-            mixer->mixerParameters[bus][k3DMixerParam_Enable];
+        pump->mixerEnableSnapshot[bus] = isMultiChannel
+            ? mixer->mixerEnable[bus]
+            : mixer->mixerParameters[bus][k3DMixerParam_Enable];
+        panSnapshot[bus] = isMultiChannel ? mixer->mixerPan[bus] : 0.0f;
+        sourceSnapshot[bus] = mixer->mixerConnectedSources[bus];
+        sourceOutputSnapshot[bus] = mixer->mixerConnectedSourceOutputs[bus];
+        if(sourceSnapshot[bus]) LC32SilentAudioRetain(sourceSnapshot[bus]);
     }
     pthread_mutex_unlock(&mixer->mutex);
 
@@ -607,20 +690,30 @@ static OSStatus LC32SilentAudioRenderMixer(
        !(pump->format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) ||
        pump->format.mBytesPerFrame != sizeof(Float32) ||
        pump->format.mChannelsPerFrame != 2) {
+        for(UInt32 bus = 0; bus < pump->mixerInputBusCount; ++bus)
+            if(sourceSnapshot[bus]) LC32SilentAudioRelease(sourceSnapshot[bus]);
         return kAudioUnitErr_FormatNotSupported;
     }
 
     Float32 *left = pump->bufferList->mBuffers[0].mData;
     Float32 *right = pump->bufferList->mBuffers[1].mData;
-    if(!left || !right) return kAudio_ParamError;
+    if(!left || !right) {
+        for(UInt32 bus = 0; bus < pump->mixerInputBusCount; ++bus)
+            if(sourceSnapshot[bus]) LC32SilentAudioRelease(sourceSnapshot[bus]);
+        return kAudio_ParamError;
+    }
 
     BOOL producedAudio = NO;
     OSStatus result = noErr;
     for(UInt32 bus = 0; bus < pump->mixerInputBusCount; ++bus) {
         const AURenderCallbackStruct callback =
             pump->mixerCallbackSnapshot[bus];
-        if(!callback.inputProc || pump->mixerEnableSnapshot[bus] == 0.0f)
+        LC32SilentAudioUnit *sourceUnit = sourceSnapshot[bus];
+        if((!callback.inputProc && !sourceUnit) ||
+           pump->mixerEnableSnapshot[bus] == 0.0f ||
+           masterGain == 0.0f) {
             continue;
+        }
 
         memset(pump->mixerInputData, 0, pump->mixerInputDataBytes);
         pump->mixerInputBufferList.mNumberBuffers = 1;
@@ -630,9 +723,13 @@ static OSStatus LC32SilentAudioRenderMixer(
             .mData = pump->mixerInputData,
         };
         AudioUnitRenderActionFlags busFlags = 0;
-        const OSStatus status = callback.inputProc(
-            callback.inputProcRefCon, &busFlags, timeStamp, bus,
-            pump->numberFrames, &pump->mixerInputBufferList);
+        const OSStatus status = sourceUnit
+            ? LC32SilentAudioPullFromUnit(sourceUnit, &busFlags, timeStamp,
+                sourceOutputSnapshot[bus], pump->numberFrames,
+                &pump->mixerInputBufferList, 1)
+            : callback.inputProc(callback.inputProcRefCon, &busFlags,
+                timeStamp, bus, pump->numberFrames,
+                &pump->mixerInputBufferList);
         if(status != noErr) {
             if(result == noErr) result = status;
             continue;
@@ -653,13 +750,20 @@ static OSStatus LC32SilentAudioRenderMixer(
             ? availableFrames : pump->numberFrames;
         const Float32 *input =
             pump->mixerInputBufferList.mBuffers[0].mData;
-        const Float32 gain = pump->mixerLinearGainSnapshot[bus];
+        const Float32 gain = pump->mixerLinearGainSnapshot[bus] * masterGain;
+        const Float32 pan = panSnapshot[bus];
+        const Float32 leftGain = gain * (pan <= 0.0f ? 1.0f : (1.0f - pan));
+        const Float32 rightGain = gain * (pan >= 0.0f ? 1.0f : (1.0f + pan));
         for(UInt32 frame = 0; frame < frames; ++frame) {
-            const Float32 sample = input[frame] * gain;
-            left[frame] += sample;
-            right[frame] += sample;
+            const Float32 sample = input[frame];
+            left[frame] += sample * leftGain;
+            right[frame] += sample * rightGain;
         }
         producedAudio = producedAudio || frames != 0;
+    }
+
+    for(UInt32 bus = 0; bus < pump->mixerInputBusCount; ++bus) {
+        if(sourceSnapshot[bus]) LC32SilentAudioRelease(sourceSnapshot[bus]);
     }
 
     if(!producedAudio) {
@@ -692,12 +796,22 @@ static OSStatus LC32SilentAudioRenderConverter(
         return kAudioUnitErr_Uninitialized;
     }
     const AURenderCallbackStruct callback = converter->renderCallback;
+    LC32SilentAudioUnit *upstream = converter->connectedMixer;
+    if(upstream) LC32SilentAudioRetain(upstream);
     pthread_mutex_unlock(&converter->mutex);
 
     if(!callback.inputProc) {
+        if(upstream) {
+            const OSStatus status = LC32SilentAudioPullFromUnit(upstream,
+                actionFlags, timeStamp, 0, pump->numberFrames,
+                pump->bufferList, 1);
+            LC32SilentAudioRelease(upstream);
+            return status;
+        }
         *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
         return noErr;
     }
+    if(upstream) LC32SilentAudioRelease(upstream);
     return callback.inputProc(
         callback.inputProcRefCon, actionFlags, timeStamp, 0,
         pump->numberFrames, pump->bufferList);
@@ -995,10 +1109,26 @@ AudioComponent AudioComponentFindNext(
             kAudioUnitType_Output, kAudioUnitSubType_RemoteIO},
         {(AudioComponent)&LC32SilentVoiceProcessingIOComponent,
             kAudioUnitType_Output, kAudioUnitSubType_VoiceProcessingIO},
+        {(AudioComponent)&LC32SilentGenericOutputComponent,
+            kAudioUnitType_Output, kAudioUnitSubType_GenericOutput},
         {(AudioComponent)&LC32SilentSpatialMixerComponent,
             kAudioUnitType_Mixer, kAudioUnitSubType_SpatialMixer},
         {(AudioComponent)&LC32SilentAUConverterComponent,
             kAudioUnitType_FormatConverter, kAudioUnitSubType_AUConverter},
+        {(AudioComponent)&LC32SilentVarispeedComponent,
+            kAudioUnitType_FormatConverter, kAudioUnitSubType_Varispeed},
+        {(AudioComponent)&LC32SilentNewTimePitchComponent,
+            kAudioUnitType_FormatConverter, kAudioUnitSubType_NewTimePitch},
+        {(AudioComponent)&LC32SilentReverb2Component,
+            kAudioUnitType_Effect, kAudioUnitSubType_Reverb2},
+        {(AudioComponent)&LC32SilentAUiPodEQComponent,
+            kAudioUnitType_Effect, kAudioUnitSubType_AUiPodEQ},
+        {(AudioComponent)&LC32SilentDynamicsProcessorComponent,
+            kAudioUnitType_Effect, kAudioUnitSubType_DynamicsProcessor},
+        {(AudioComponent)&LC32SilentLowPassFilterComponent,
+            kAudioUnitType_Effect, kAudioUnitSubType_LowPassFilter},
+        {(AudioComponent)&LC32SilentHighPassFilterComponent,
+            kAudioUnitType_Effect, kAudioUnitSubType_HighPassFilter},
         {(AudioComponent)&LC32SilentMultiChannelMixerComponent,
             kAudioUnitType_Mixer, kAudioUnitSubType_MultiChannelMixer},
     };
@@ -1043,11 +1173,19 @@ OSStatus AudioComponentInstanceNew(AudioComponent inComponent,
 
     LC32SilentAudioUnitKind kind;
     if(inComponent == (AudioComponent)&LC32SilentRemoteIOComponent ||
-       inComponent == (AudioComponent)&LC32SilentVoiceProcessingIOComponent) {
+       inComponent == (AudioComponent)&LC32SilentVoiceProcessingIOComponent ||
+       inComponent == (AudioComponent)&LC32SilentGenericOutputComponent) {
         kind = LC32SilentAudioUnitKindRemoteIO;
     } else if(inComponent == (AudioComponent)&LC32SilentSpatialMixerComponent) {
         kind = LC32SilentAudioUnitKindSpatialMixer;
-    } else if(inComponent == (AudioComponent)&LC32SilentAUConverterComponent) {
+    } else if(inComponent == (AudioComponent)&LC32SilentAUConverterComponent ||
+              inComponent == (AudioComponent)&LC32SilentVarispeedComponent ||
+              inComponent == (AudioComponent)&LC32SilentNewTimePitchComponent ||
+              inComponent == (AudioComponent)&LC32SilentReverb2Component ||
+              inComponent == (AudioComponent)&LC32SilentAUiPodEQComponent ||
+              inComponent == (AudioComponent)&LC32SilentDynamicsProcessorComponent ||
+              inComponent == (AudioComponent)&LC32SilentLowPassFilterComponent ||
+              inComponent == (AudioComponent)&LC32SilentHighPassFilterComponent) {
         kind = LC32SilentAudioUnitKindAUConverter;
     } else if(inComponent == (AudioComponent)&LC32SilentMultiChannelMixerComponent) {
         kind = LC32SilentAudioUnitKindMultiChannelMixer;
@@ -1065,6 +1203,7 @@ OSStatus AudioComponentInstanceNew(AudioComponent inComponent,
     silent->referenceCount = 1;
     silent->kind = kind;
     silent->outputVolume = 1.0f;
+    silent->outputEnable = 1.0f;
     silent->maxFramesPerSlice = LC32SilentAudioMaximumFrames;
     if(silent->kind == LC32SilentAudioUnitKindSpatialMixer ||
        silent->kind == LC32SilentAudioUnitKindMultiChannelMixer) {
@@ -1076,9 +1215,19 @@ OSStatus AudioComponentInstanceNew(AudioComponent inComponent,
             silent->mixerInputFormats[bus] =
                 LC32SilentAudioCanonicalFormat(1);
             silent->mixerLinearGains[bus] = 1.0f;
+            silent->mixerEnable[bus] = 1.0f;
+            silent->mixerPan[bus] = 0.0f;
             silent->mixerParameters[bus][k3DMixerParam_PlaybackRate] =
                 1.0f;
             silent->mixerParameters[bus][k3DMixerParam_Enable] = 1.0f;
+            if(silent->kind == LC32SilentAudioUnitKindMultiChannelMixer) {
+                silent->mixerParameters[bus][kMultiChannelMixerParam_Volume] =
+                    1.0f;
+                silent->mixerParameters[bus][kMultiChannelMixerParam_Enable] =
+                    1.0f;
+                silent->mixerParameters[bus][kMultiChannelMixerParam_Pan] =
+                    0.0f;
+            }
         }
     } else if(silent->kind == LC32SilentAudioUnitKindAUConverter) {
         silent->format = LC32SilentAudioCanonicalFormat(2);
@@ -1253,7 +1402,52 @@ static OSStatus LC32AudioUnitSetProperty(AudioUnit inUnit, AudioUnitPropertyID i
            inDataSize == sizeof(AURenderCallbackStruct)) {
             memcpy(&silent->mixerRenderCallbacks[inElement], inData,
                 sizeof(AURenderCallbackStruct));
+            LC32SilentAudioUnit *oldSource =
+                silent->mixerConnectedSources[inElement];
+            silent->mixerConnectedSources[inElement] = NULL;
+            silent->mixerConnectedSourceOutputs[inElement] = 0;
             pthread_mutex_unlock(&silent->mutex);
+            LC32SilentAudioRelease(oldSource);
+            return noErr;
+        }
+        if(inID == kAudioUnitProperty_MakeConnection &&
+           inScope == kAudioUnitScope_Input &&
+           inElement < silent->mixerInputBusCount &&
+           inDataSize == sizeof(AudioUnitConnection)) {
+            const AudioUnitConnection *connection = inData;
+            if(!connection->sourceAudioUnit) {
+                LC32SilentAudioUnit *oldSource =
+                    silent->mixerConnectedSources[inElement];
+                silent->mixerConnectedSources[inElement] = NULL;
+                silent->mixerConnectedSourceOutputs[inElement] = 0;
+                pthread_mutex_unlock(&silent->mutex);
+                LC32SilentAudioRelease(oldSource);
+                return noErr;
+            }
+            LC32SilentAudioUnit *source = LC32SilentAudioUnitForHandle(
+                connection->sourceAudioUnit);
+            if(!source || source == silent) {
+                pthread_mutex_unlock(&silent->mutex);
+                return kAudioUnitErr_InvalidPropertyValue;
+            }
+            LC32SilentAudioRetain(source);
+            pthread_mutex_lock(&source->mutex);
+            const BOOL disposed = source->disposed;
+            pthread_mutex_unlock(&source->mutex);
+            if(disposed) {
+                pthread_mutex_unlock(&silent->mutex);
+                LC32SilentAudioRelease(source);
+                return kAudioUnitErr_InvalidPropertyValue;
+            }
+            LC32SilentAudioUnit *oldSource =
+                silent->mixerConnectedSources[inElement];
+            silent->mixerConnectedSources[inElement] = source;
+            silent->mixerConnectedSourceOutputs[inElement] =
+                connection->sourceOutputNumber;
+            memset(&silent->mixerRenderCallbacks[inElement], 0,
+                sizeof(AURenderCallbackStruct));
+            pthread_mutex_unlock(&silent->mutex);
+            LC32SilentAudioRelease(oldSource);
             return noErr;
         }
         if(inID == kAudioUnitProperty_StreamFormat &&
@@ -1301,7 +1495,44 @@ static OSStatus LC32AudioUnitSetProperty(AudioUnit inUnit, AudioUnitPropertyID i
            inDataSize == sizeof(AURenderCallbackStruct)) {
             memcpy(&silent->renderCallback, inData,
                 sizeof(silent->renderCallback));
+            LC32SilentAudioUnit *oldSource =
+                LC32SilentAudioDisconnectMixerLocked(silent);
             pthread_mutex_unlock(&silent->mutex);
+            LC32SilentAudioRelease(oldSource);
+            return noErr;
+        }
+        if(inID == kAudioUnitProperty_MakeConnection &&
+           inScope == kAudioUnitScope_Input && inElement == 0 &&
+           inDataSize == sizeof(AudioUnitConnection)) {
+            const AudioUnitConnection *connection = inData;
+            if(!connection->sourceAudioUnit) {
+                LC32SilentAudioUnit *oldSource =
+                    LC32SilentAudioDisconnectMixerLocked(silent);
+                pthread_mutex_unlock(&silent->mutex);
+                LC32SilentAudioRelease(oldSource);
+                return noErr;
+            }
+            LC32SilentAudioUnit *source = LC32SilentAudioUnitForHandle(
+                connection->sourceAudioUnit);
+            if(!source || source == silent) {
+                pthread_mutex_unlock(&silent->mutex);
+                return kAudioUnitErr_InvalidPropertyValue;
+            }
+            LC32SilentAudioRetain(source);
+            pthread_mutex_lock(&source->mutex);
+            const BOOL disposed = source->disposed;
+            pthread_mutex_unlock(&source->mutex);
+            if(disposed) {
+                pthread_mutex_unlock(&silent->mutex);
+                LC32SilentAudioRelease(source);
+                return kAudioUnitErr_InvalidPropertyValue;
+            }
+            LC32SilentAudioUnit *oldSource =
+                LC32SilentAudioDisconnectMixerLocked(silent);
+            silent->connectedMixer = source;
+            memset(&silent->renderCallback, 0, sizeof(silent->renderCallback));
+            pthread_mutex_unlock(&silent->mutex);
+            LC32SilentAudioRelease(oldSource);
             return noErr;
         }
     }
@@ -1546,8 +1777,52 @@ OSStatus AudioUnitSetParameter(AudioUnit inUnit,
         pthread_mutex_unlock(&silent->mutex);
         return noErr;
     }
-    if((silent->kind == LC32SilentAudioUnitKindSpatialMixer ||
-        silent->kind == LC32SilentAudioUnitKindMultiChannelMixer) &&
+    if(silent->kind == LC32SilentAudioUnitKindMultiChannelMixer &&
+       isfinite(inValue)) {
+        if(inID == kMultiChannelMixerParam_Volume &&
+           inValue >= 0.0f && inValue <= 10.0f) {
+            if(inScope == kAudioUnitScope_Input &&
+               inElement < silent->mixerInputBusCount) {
+                silent->mixerParameters[inElement]
+                    [kMultiChannelMixerParam_Volume] = inValue;
+                silent->mixerLinearGains[inElement] = inValue;
+                pthread_mutex_unlock(&silent->mutex);
+                return noErr;
+            }
+            if(inScope == kAudioUnitScope_Output && inElement == 0) {
+                silent->outputVolume = inValue;
+                pthread_mutex_unlock(&silent->mutex);
+                return noErr;
+            }
+        } else if(inID == kMultiChannelMixerParam_Enable &&
+                  inValue >= 0.0f && inValue <= 1.0f) {
+            if(inScope == kAudioUnitScope_Input &&
+               inElement < silent->mixerInputBusCount) {
+                silent->mixerEnable[inElement] = inValue;
+                silent->mixerParameters[inElement]
+                    [kMultiChannelMixerParam_Enable] = inValue;
+                pthread_mutex_unlock(&silent->mutex);
+                return noErr;
+            }
+            if(inScope == kAudioUnitScope_Output && inElement == 0) {
+                silent->outputEnable = inValue;
+                pthread_mutex_unlock(&silent->mutex);
+                return noErr;
+            }
+        } else if(inID == kMultiChannelMixerParam_Pan &&
+                  inValue >= -1.0f && inValue <= 1.0f &&
+                  inScope == kAudioUnitScope_Input &&
+                  inElement < silent->mixerInputBusCount) {
+            silent->mixerPan[inElement] = inValue;
+            silent->mixerParameters[inElement]
+                [kMultiChannelMixerParam_Pan] = inValue;
+            pthread_mutex_unlock(&silent->mutex);
+            return noErr;
+        }
+        pthread_mutex_unlock(&silent->mutex);
+        return kAudioUnitErr_InvalidParameter;
+    }
+    if(silent->kind == LC32SilentAudioUnitKindSpatialMixer &&
        inScope == kAudioUnitScope_Input &&
        inElement < silent->mixerInputBusCount &&
        inID < LC32SilentAudioMixerParameterCount &&
@@ -1580,8 +1855,42 @@ OSStatus AudioUnitGetParameter(AudioUnit inUnit,
         pthread_mutex_unlock(&silent->mutex);
         return noErr;
     }
-    if((silent->kind == LC32SilentAudioUnitKindSpatialMixer ||
-        silent->kind == LC32SilentAudioUnitKindMultiChannelMixer) &&
+    if(silent->kind == LC32SilentAudioUnitKindMultiChannelMixer) {
+        if(inID == kMultiChannelMixerParam_Volume) {
+            if(inScope == kAudioUnitScope_Input &&
+               inElement < silent->mixerInputBusCount) {
+                *outValue = silent->mixerLinearGains[inElement];
+                pthread_mutex_unlock(&silent->mutex);
+                return noErr;
+            }
+            if(inScope == kAudioUnitScope_Output && inElement == 0) {
+                *outValue = silent->outputVolume;
+                pthread_mutex_unlock(&silent->mutex);
+                return noErr;
+            }
+        } else if(inID == kMultiChannelMixerParam_Enable) {
+            if(inScope == kAudioUnitScope_Input &&
+               inElement < silent->mixerInputBusCount) {
+                *outValue = silent->mixerEnable[inElement];
+                pthread_mutex_unlock(&silent->mutex);
+                return noErr;
+            }
+            if(inScope == kAudioUnitScope_Output && inElement == 0) {
+                *outValue = silent->outputEnable;
+                pthread_mutex_unlock(&silent->mutex);
+                return noErr;
+            }
+        } else if(inID == kMultiChannelMixerParam_Pan &&
+                  inScope == kAudioUnitScope_Input &&
+                  inElement < silent->mixerInputBusCount) {
+            *outValue = silent->mixerPan[inElement];
+            pthread_mutex_unlock(&silent->mutex);
+            return noErr;
+        }
+        pthread_mutex_unlock(&silent->mutex);
+        return kAudioUnitErr_InvalidParameter;
+    }
+    if(silent->kind == LC32SilentAudioUnitKindSpatialMixer &&
        inScope == kAudioUnitScope_Input &&
        inElement < silent->mixerInputBusCount &&
        inID < LC32SilentAudioMixerParameterCount) {
@@ -2873,4 +3182,245 @@ OSStatus ExtAudioFileSeek(ExtAudioFileRef file, SInt64 frameOffset) {
         LC32AudioToolboxOpExtAudioFileSeek,
         LC32_AUDIO_U32((uintptr_t)file),
         (uint64_t)frameOffset);
+}
+
+#pragma mark Wave 6 AudioToolbox additions
+
+OSStatus AudioConverterNewSpecific(
+        const AudioStreamBasicDescription *inSourceFormat,
+        const AudioStreamBasicDescription *inDestinationFormat,
+        UInt32 inNumberClassDescriptions,
+        const AudioClassDescription *inClassDescriptions,
+        AudioConverterRef *outAudioConverter) {
+    if(!outAudioConverter) return kAudio_ParamError;
+    *outAudioConverter = NULL;
+    if(!inSourceFormat || !inDestinationFormat ||
+       (inNumberClassDescriptions && !inClassDescriptions))
+        return kAudio_ParamError;
+    uint32_t token = 0;
+    const OSStatus status = (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioConverterNewSpecific,
+        LC32_AUDIO_U32((uintptr_t)inSourceFormat),
+        LC32_AUDIO_U32((uintptr_t)inDestinationFormat),
+        LC32_AUDIO_U32(inNumberClassDescriptions),
+        LC32_AUDIO_U32((uintptr_t)inClassDescriptions),
+        LC32_AUDIO_U32((uintptr_t)&token));
+    if(status == noErr && token)
+        *outAudioConverter = (AudioConverterRef)(uintptr_t)token;
+    return status;
+}
+
+OSStatus AudioConverterGetPropertyInfo(AudioConverterRef inAudioConverter,
+                                       AudioConverterPropertyID inPropertyID,
+                                       UInt32 *outSize,
+                                       Boolean *outWritable) {
+    if(!inAudioConverter) return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioConverterGetPropertyInfo,
+        LC32_AUDIO_U32((uintptr_t)inAudioConverter),
+        LC32_AUDIO_U32(inPropertyID),
+        LC32_AUDIO_U32((uintptr_t)outSize),
+        LC32_AUDIO_U32((uintptr_t)outWritable));
+}
+
+OSStatus AudioConverterGetProperty(AudioConverterRef inAudioConverter,
+                                   AudioConverterPropertyID inPropertyID,
+                                   UInt32 *ioPropertyDataSize,
+                                   void *outPropertyData) {
+    if(!inAudioConverter || !ioPropertyDataSize) return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioConverterGetProperty,
+        LC32_AUDIO_U32((uintptr_t)inAudioConverter),
+        LC32_AUDIO_U32(inPropertyID),
+        LC32_AUDIO_U32((uintptr_t)ioPropertyDataSize),
+        LC32_AUDIO_U32((uintptr_t)outPropertyData));
+}
+
+OSStatus AudioConverterSetProperty(AudioConverterRef inAudioConverter,
+                                   AudioConverterPropertyID inPropertyID,
+                                   UInt32 inPropertyDataSize,
+                                   const void *inPropertyData) {
+    if(!inAudioConverter || (inPropertyDataSize && !inPropertyData))
+        return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioConverterSetProperty,
+        LC32_AUDIO_U32((uintptr_t)inAudioConverter),
+        LC32_AUDIO_U32(inPropertyID),
+        LC32_AUDIO_U32(inPropertyDataSize),
+        LC32_AUDIO_U32((uintptr_t)inPropertyData));
+}
+
+OSStatus AudioConverterConvertBuffer(AudioConverterRef inAudioConverter,
+                                     UInt32 inInputDataSize,
+                                     const void *inInputData,
+                                     UInt32 *ioOutputDataSize,
+                                     void *outOutputData) {
+    if(!inAudioConverter || !ioOutputDataSize ||
+       (inInputDataSize && !inInputData) ||
+       (*ioOutputDataSize && !outOutputData))
+        return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioConverterConvertBuffer,
+        LC32_AUDIO_U32((uintptr_t)inAudioConverter),
+        LC32_AUDIO_U32(inInputDataSize),
+        LC32_AUDIO_U32((uintptr_t)inInputData),
+        LC32_AUDIO_U32((uintptr_t)ioOutputDataSize),
+        LC32_AUDIO_U32((uintptr_t)outOutputData));
+}
+
+OSStatus AudioConverterConvertComplexBuffer(AudioConverterRef inAudioConverter,
+                                            UInt32 inNumberPCMFrames,
+                                            const AudioBufferList *inInputData,
+                                            AudioBufferList *outOutputData) {
+    if(!inAudioConverter || !inInputData || !outOutputData)
+        return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioConverterConvertComplexBuffer,
+        LC32_AUDIO_U32((uintptr_t)inAudioConverter),
+        LC32_AUDIO_U32(inNumberPCMFrames),
+        LC32_AUDIO_U32((uintptr_t)inInputData),
+        LC32_AUDIO_U32((uintptr_t)outOutputData));
+}
+
+OSStatus AudioFormatGetPropertyInfo(AudioFormatPropertyID inPropertyID,
+                                    UInt32 inSpecifierSize,
+                                    const void *inSpecifier,
+                                    UInt32 *outPropertyDataSize) {
+    if((inSpecifierSize && !inSpecifier) || !outPropertyDataSize)
+        return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioFormatGetPropertyInfo,
+        LC32_AUDIO_U32(inPropertyID),
+        LC32_AUDIO_U32(inSpecifierSize),
+        LC32_AUDIO_U32((uintptr_t)inSpecifier),
+        LC32_AUDIO_U32((uintptr_t)outPropertyDataSize));
+}
+
+OSStatus AudioFormatGetProperty(AudioFormatPropertyID inPropertyID,
+                                UInt32 inSpecifierSize,
+                                const void *inSpecifier,
+                                UInt32 *ioPropertyDataSize,
+                                void *outPropertyData) {
+    if((inSpecifierSize && !inSpecifier) || !ioPropertyDataSize)
+        return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioFormatGetProperty,
+        LC32_AUDIO_U32(inPropertyID),
+        LC32_AUDIO_U32(inSpecifierSize),
+        LC32_AUDIO_U32((uintptr_t)inSpecifier),
+        LC32_AUDIO_U32((uintptr_t)ioPropertyDataSize),
+        LC32_AUDIO_U32((uintptr_t)outPropertyData));
+}
+
+OSStatus AudioUnitGetPropertyInfo(AudioUnit inUnit,
+                                  AudioUnitPropertyID inID,
+                                  AudioUnitScope inScope,
+                                  AudioUnitElement inElement,
+                                  UInt32 *outDataSize,
+                                  Boolean *outWritable) {
+    LC32SilentAudioUnit *silent = LC32SilentAudioUnitForHandle(inUnit);
+    if(silent) {
+        UInt32 size = 0;
+        Boolean writable = false;
+        OSStatus status = kAudioUnitErr_InvalidProperty;
+        if(inID == kAudioUnitProperty_MaximumFramesPerSlice &&
+           inScope == kAudioUnitScope_Global && inElement == 0) {
+            size = sizeof(UInt32);
+            writable = true;
+            status = noErr;
+        } else if(inID == kAudioUnitProperty_StreamFormat) {
+            size = sizeof(AudioStreamBasicDescription);
+            writable = true;
+            status = noErr;
+        } else if(inID == kAudioOutputUnitProperty_IsRunning &&
+                  silent->kind == LC32SilentAudioUnitKindRemoteIO &&
+                  inScope == kAudioUnitScope_Global && inElement == 0) {
+            size = sizeof(UInt32);
+            writable = false;
+            status = noErr;
+        } else if(inID == kAudioOutputUnitProperty_EnableIO &&
+                  silent->kind == LC32SilentAudioUnitKindRemoteIO &&
+                  inElement <= 1) {
+            size = sizeof(UInt32);
+            writable = true;
+            status = noErr;
+        } else if(inID == kAudioUnitProperty_ElementCount &&
+                  (silent->kind == LC32SilentAudioUnitKindSpatialMixer ||
+                   silent->kind == LC32SilentAudioUnitKindMultiChannelMixer) &&
+                  inScope == kAudioUnitScope_Input && inElement == 0) {
+            size = sizeof(UInt32);
+            writable = true;
+            status = noErr;
+        } else if(inID == kAudioUnitProperty_SetRenderCallback) {
+            size = sizeof(AURenderCallbackStruct);
+            writable = true;
+            status = noErr;
+        } else if(inID == kAudioUnitProperty_MakeConnection) {
+            size = sizeof(AudioUnitConnection);
+            writable = true;
+            status = noErr;
+        }
+        if(status == noErr) {
+            if(outDataSize) *outDataSize = size;
+            if(outWritable) *outWritable = writable;
+        }
+        return status;
+    }
+    if(!inUnit) return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioUnitGetPropertyInfo,
+        LC32_AUDIO_U32((uintptr_t)inUnit),
+        LC32_AUDIO_U32(inID),
+        LC32_AUDIO_U32(inScope),
+        LC32_AUDIO_U32(inElement),
+        LC32_AUDIO_U32((uintptr_t)outDataSize),
+        LC32_AUDIO_U32((uintptr_t)outWritable));
+}
+
+OSStatus AudioUnitReset(AudioUnit inUnit, AudioUnitScope inScope,
+                        AudioUnitElement inElement) {
+    LC32SilentAudioUnit *silent = LC32SilentAudioUnitForHandle(inUnit);
+    if(silent) return noErr;
+    if(!inUnit) return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioUnitReset,
+        LC32_AUDIO_U32((uintptr_t)inUnit),
+        LC32_AUDIO_U32(inScope),
+        LC32_AUDIO_U32(inElement));
+}
+
+OSStatus ExtAudioFileGetPropertyInfo(ExtAudioFileRef inExtAudioFile,
+                                     ExtAudioFilePropertyID inPropertyID,
+                                     UInt32 *outSize,
+                                     Boolean *outWritable) {
+    if(!inExtAudioFile) return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpExtAudioFileGetPropertyInfo,
+        LC32_AUDIO_U32((uintptr_t)inExtAudioFile),
+        LC32_AUDIO_U32(inPropertyID),
+        LC32_AUDIO_U32((uintptr_t)outSize),
+        LC32_AUDIO_U32((uintptr_t)outWritable));
+}
+
+OSStatus ExtAudioFileTell(ExtAudioFileRef inExtAudioFile,
+                          SInt64 *outFrameOffset) {
+    if(!inExtAudioFile || !outFrameOffset) return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpExtAudioFileTell,
+        LC32_AUDIO_U32((uintptr_t)inExtAudioFile),
+        LC32_AUDIO_U32((uintptr_t)outFrameOffset));
+}
+
+OSStatus AudioFileSetProperty(AudioFileID inAudioFile,
+                              AudioFilePropertyID inPropertyID,
+                              UInt32 inDataSize,
+                              const void *inPropertyData) {
+    if(!inAudioFile || (inDataSize && !inPropertyData))
+        return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioFileSetProperty,
+        LC32_AUDIO_U32((uintptr_t)inAudioFile),
+        LC32_AUDIO_U32(inPropertyID),
+        LC32_AUDIO_U32(inDataSize),
+        LC32_AUDIO_U32((uintptr_t)inPropertyData));
 }

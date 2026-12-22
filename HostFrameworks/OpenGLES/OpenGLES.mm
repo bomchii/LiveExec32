@@ -69,6 +69,15 @@ constexpr GLenum kGlRgba16F = 0x881Au;
 constexpr GLenum kGlRgb16F = 0x881Bu;
 constexpr GLenum kGlR16F = 0x822Du;
 constexpr GLenum kGlRg16F = 0x822Fu;
+constexpr GLenum kGlRgba32F = 0x8814u;
+constexpr GLenum kGlRgb32F = 0x8815u;
+constexpr GLenum kGlR32F = 0x822Eu;
+constexpr GLenum kGlRg32F = 0x8230u;
+constexpr GLenum kGlBgraExt = 0x80E1u;
+constexpr GLenum kGlSrgbExt = 0x8C40u;
+constexpr GLenum kGlSrgb8 = 0x8C41u;
+constexpr GLenum kGlSrgbAlphaExt = 0x8C42u;
+constexpr GLenum kGlSrgb8Alpha8 = 0x8C43u;
 constexpr GLenum kGlRed = 0x1903u;
 constexpr GLenum kGlRg = 0x8227u;
 constexpr GLenum kGlTextureCompareModeExt = 0x884Cu;
@@ -805,6 +814,7 @@ bool PixelBytesPerPixel(GLenum format, GLenum type, size_t &bytesPerPixel,
 #ifdef GL_RGB_INTEGER
         case GL_RGB_INTEGER:
 #endif
+        case kGlSrgbExt:
             components = 3;
             break;
         case GL_RGBA:
@@ -816,6 +826,7 @@ bool PixelBytesPerPixel(GLenum format, GLenum type, size_t &bytesPerPixel,
 #else
         case 0x80E1:
 #endif
+        case kGlSrgbAlphaExt:
             components = 4;
             break;
 #ifdef GL_DEPTH_STENCIL
@@ -1556,7 +1567,8 @@ BOOL ReconcileDrawableStorage(EAGLContext *context, NSUInteger target,
         NSString *format = layer.drawableProperties[kEAGLDrawablePropertyColorFormat];
         if(!result && layer && (!format ||
                 [format isEqual:kEAGLColorFormatRGBA8] ||
-                [format isEqual:kEAGLColorFormatRGB565])) {
+                [format isEqual:kEAGLColorFormatRGB565] ||
+                [format isEqual:kEAGLColorFormatSRGBA8])) {
             if(previous && (CurrentContextIsES1()
                     ? glIsRenderbufferOES(previous) : glIsRenderbuffer(previous))) {
                 // Old engines can allocate a fresh buffer on every layout,
@@ -1693,6 +1705,7 @@ struct MappedBufferEntry {
     size_t length = 0;
     bool writable = false;
     bool flushExplicit = false;
+    bool uploadWithSubDataOnUnmap = false;
 };
 
 std::mutex mappedBufferMutex;
@@ -1870,7 +1883,9 @@ GLenum TranslateHalfFloatTypeForCurrentContext(GLenum type) {
 }
 
 GLenum PromoteRenderbufferInternalFormat(GLenum internalformat) {
-    if(internalformat == GL_RGBA) return kGlRgba8Oes;
+    if(internalformat == GL_RGBA || internalformat == kGlBgraExt) {
+        return kGlRgba8Oes;
+    }
     if(internalformat == GL_RGB) return kGlRgb8Oes;
     return internalformat;
 }
@@ -1902,6 +1917,45 @@ void NormalizeTexImageInternalFormatForES3(GLint &internalformat,
             internalformat = static_cast<GLint>(kGlDepthComponent24Oes);
         } else if(type == GL_FLOAT) {
             internalformat = static_cast<GLint>(kGlDepthComponent32F);
+        }
+        return;
+    }
+    if(ifmt == kGlSrgbExt) {
+        internalformat = static_cast<GLint>(kGlSrgb8);
+        return;
+    }
+    if(ifmt == kGlSrgbAlphaExt) {
+        internalformat = static_cast<GLint>(kGlSrgb8Alpha8);
+        return;
+    }
+    if(type == GL_FLOAT) {
+        switch(ifmt) {
+            case GL_RGBA:
+                internalformat = static_cast<GLint>(kGlRgba32F);
+                break;
+            case GL_RGB:
+                internalformat = static_cast<GLint>(kGlRgb32F);
+                break;
+            case GL_LUMINANCE_ALPHA:
+                internalformat = static_cast<GLint>(kGlRg32F);
+                if(format == GL_LUMINANCE_ALPHA) format = kGlRg;
+                break;
+            case GL_LUMINANCE:
+                internalformat = static_cast<GLint>(kGlR32F);
+                if(format == GL_LUMINANCE) format = kGlRed;
+                break;
+            case GL_ALPHA:
+                internalformat = static_cast<GLint>(kGlR32F);
+                if(format == GL_ALPHA) format = kGlRed;
+                break;
+            case kGlRed:
+                internalformat = static_cast<GLint>(kGlR32F);
+                break;
+            case kGlRg:
+                internalformat = static_cast<GLint>(kGlRg32F);
+                break;
+            default:
+                break;
         }
         return;
     }
@@ -3127,22 +3181,65 @@ uint32_t DispatchMapBuffer(const LC32OpenGLESCall &call, bool range) {
             return 0;
         }
         const GLenum access = SlotU32(call, 1);
+        bool uploadWithSubDataOnUnmap = false;
         if(guestPointer && signedLength > 0 &&
            access == GL_WRITE_ONLY_OES) {
-            GLvoid *snapshot = glMapBufferRangeEXT(target, 0,
-                signedLength, GL_MAP_READ_BIT_EXT);
-            if(!snapshot) return 0;
-            const bool copied = WriteGuestBytes(guestPointer, snapshot,
-                static_cast<size_t>(signedLength));
-            const GLboolean unmapped = glUnmapBufferOES(target);
-            if(!copied) return 0;
-            if(unmapped == GL_FALSE) {
-                SetBridgeError(GL_INVALID_OPERATION);
-                return 0;
+            bool snapshotted = false;
+            if(!CurrentContextIsES1()) {
+                PreservePendingGLErrors();
+                GLvoid *snapshot = glMapBufferRangeEXT(target, 0,
+                    signedLength, GL_MAP_READ_BIT_EXT);
+                if(snapshot) {
+                    const bool copied = WriteGuestBytes(guestPointer, snapshot,
+                        static_cast<size_t>(signedLength));
+                    const GLboolean unmapped = glUnmapBufferOES(target);
+                    if(!copied) return 0;
+                    if(unmapped == GL_FALSE) {
+                        SetBridgeError(GL_INVALID_OPERATION);
+                        return 0;
+                    }
+                    snapshotted = true;
+                } else {
+                    (void)glGetError();
+                }
+            }
+            if(!snapshotted) {
+                std::vector<uint8_t> zeros(static_cast<size_t>(signedLength), 0);
+                if(!WriteGuestBytes(guestPointer, zeros.data(), zeros.size())) {
+                    return 0;
+                }
             }
         }
-        nativePointer = glMapBufferOES(target, access);
-        writable = access == GL_WRITE_ONLY_OES;
+        if(CurrentContextIsES1() && access == GL_WRITE_ONLY_OES) {
+            uploadWithSubDataOnUnmap = true;
+            writable = true;
+        } else {
+            nativePointer = glMapBufferOES(target, access);
+            writable = access == GL_WRITE_ONLY_OES;
+            if(!nativePointer && access == GL_WRITE_ONLY_OES) {
+                (void)glGetError();
+                uploadWithSubDataOnUnmap = true;
+            }
+        }
+        if(!nativePointer && !uploadWithSubDataOnUnmap) return 0;
+
+        if(!guestPointer) {
+            if(nativePointer) glUnmapBufferOES(target);
+            SetBridgeError(signedLength > 0 ? GL_OUT_OF_MEMORY
+                                            : GL_INVALID_OPERATION);
+            return 0;
+        }
+
+        try {
+            mappedBuffers.push_back({sharegroupKey, target, buffer, nativePointer,
+                guestPointer, static_cast<size_t>(signedLength), writable,
+                flushExplicit, uploadWithSubDataOnUnmap});
+        } catch(const std::bad_alloc &) {
+            if(nativePointer) glUnmapBufferOES(target);
+            SetBridgeError(GL_OUT_OF_MEMORY);
+            return 0;
+        }
+        return 1;
     }
     if(!nativePointer) return 0;
 
@@ -6574,6 +6671,9 @@ bool PatchFragmentShaderShadowSamplers(std::string &src,
                 if([value isEqual:@"EAGLColorFormat8888"] ||
                         [value isEqual:@"EAGLColorFormatRGBA8"]) {
                     normalizedValue = kEAGLColorFormatRGBA8;
+                } else if([value isEqual:kEAGLColorFormatSRGBA8] ||
+                        [value isEqual:@"EAGLColorFormatSRGBA8"]) {
+                    normalizedValue = kEAGLColorFormatSRGBA8;
                 } else if([value isEqual:kEAGLColorFormatRGB565] ||
                         [value isEqual:@"EAGLColorFormat565"] ||
                         [value isEqual:@"EAGLColorFormatRGB565"]) {
@@ -7194,6 +7294,8 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                             width, height);
                     }
                     MarkBoundRenderbufferSingleSampleMsaa(target);
+                    RecordBoundRenderbufferStorageFormat(target, internalformat,
+                        width, height);
                 } else if(msaaError != GL_NO_ERROR) {
                     SetBridgeError(msaaError);
                 } else {
@@ -8858,18 +8960,39 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                     buffer);
                 if(mapped != mappedBuffers.end()) {
                     guestPointer = mapped->guestPointer;
-                    if(mapped->writable && !mapped->flushExplicit &&
-                       mapped->length) {
-                        std::vector<uint8_t> bytes;
-                        copySucceeded = ReadGuestBytes(mapped->guestPointer,
-                            mapped->length, bytes);
-                        if(copySucceeded)
-                            memcpy(mapped->nativePointer, bytes.data(),
-                                mapped->length);
-                    }
+                    const bool uploadWithSubData = mapped->uploadWithSubDataOnUnmap;
+                    const bool writable = mapped->writable;
+                    const bool flushExplicit = mapped->flushExplicit;
+                    const size_t length = mapped->length;
+                    GLvoid *nativePointer = mapped->nativePointer;
                     mappedBuffers.erase(mapped);
+                    if(uploadWithSubData) {
+                        if(writable && length) {
+                            std::vector<uint8_t> bytes;
+                            copySucceeded = ReadGuestBytes(guestPointer,
+                                length, bytes);
+                            if(copySucceeded) {
+                                glBufferSubData(U(0), 0,
+                                    static_cast<GLsizeiptr>(length),
+                                    bytes.data());
+                                result = GL_TRUE;
+                            }
+                        } else {
+                            result = GL_TRUE;
+                        }
+                    } else {
+                        if(writable && !flushExplicit && length) {
+                            std::vector<uint8_t> bytes;
+                            copySucceeded = ReadGuestBytes(guestPointer,
+                                length, bytes);
+                            if(copySucceeded && nativePointer)
+                                memcpy(nativePointer, bytes.data(), length);
+                        }
+                        result = glUnmapBufferOES(U(0));
+                    }
+                } else {
+                    result = glUnmapBufferOES(U(0));
                 }
-                result = glUnmapBufferOES(U(0));
             }
             WriteGuestArray(U(1), &guestPointer, 1);
             return copySucceeded ? result : GL_FALSE;
@@ -8940,6 +9063,10 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                 GLenum format = U(7);
                 const GLenum type =
                     TranslateHalfFloatTypeForCurrentContext(U(8));
+                if(static_cast<GLenum>(internalformat) == kGlBgraExt &&
+                   format == kGlBgraExt) {
+                    internalformat = GL_RGBA;
+                }
                 NormalizeTexImageInternalFormatForES3(
                     internalformat, format, type);
                 glTexImage3D(U(0), I(1), internalformat, I(3), I(4), I(5), I(6),

@@ -23,7 +23,7 @@ struct OpaqueAUGraph {
     LC32GraphNode *nodes;
     LC32GraphInput *inputs;
     AUNode nextID;
-    Boolean open, initialized, running;
+    Boolean open, initialized, running, dirty;
 };
 
 static LC32GraphNode *FindNode(AUGraph graph, AUNode id) {
@@ -48,6 +48,24 @@ static OSStatus ApplyInput(AUGraph graph, LC32GraphInput *input) {
         scope, input->input, &input->callback, sizeof(input->callback));
 }
 
+static void ClearInputOnUnit(AUGraph graph, const LC32GraphInput *input) {
+    LC32GraphNode *destination = FindNode(graph, input->destination);
+    if(!destination || !destination->unit) return;
+    if(input->source) {
+        AudioUnitConnection connection = {NULL, 0, input->input};
+        (void)AudioUnitSetProperty(destination->unit,
+            kAudioUnitProperty_MakeConnection, kAudioUnitScope_Input,
+            input->input, &connection, sizeof(connection));
+    } else {
+        AudioUnitScope scope = destination->description.componentType == kAudioUnitType_Output
+            ? kAudioUnitScope_Global : kAudioUnitScope_Input;
+        AURenderCallbackStruct empty = {NULL, NULL};
+        (void)AudioUnitSetProperty(destination->unit,
+            kAudioUnitProperty_SetRenderCallback, scope, input->input,
+            &empty, sizeof(empty));
+    }
+}
+
 OSStatus NewAUGraph(AUGraph *outGraph) {
     if(!outGraph) return kAudio_ParamError;
     *outGraph = calloc(1, sizeof(**outGraph));
@@ -58,7 +76,6 @@ OSStatus NewAUGraph(AUGraph *outGraph) {
 
 OSStatus AUGraphAddNode(AUGraph graph, const AudioComponentDescription *description, AUNode *outNode) {
     if(!graph || !description || !outNode) return kAudio_ParamError;
-    if(graph->initialized) return kAUGraphErr_CannotDoInCurrentContext;
     AudioComponent component = AudioComponentFindNext(NULL, description);
     if(!component) return kAUGraphErr_InvalidAudioUnit;
     if(graph->nextID == INT32_MAX) return kAudio_MemFullError;
@@ -73,7 +90,38 @@ OSStatus AUGraphAddNode(AUGraph graph, const AudioComponentDescription *descript
     LC32GraphNode **tail = &graph->nodes;
     while(*tail) tail = &(*tail)->next;
     *tail = node;
+    graph->dirty = true;
     *outNode = node->id;
+    return noErr;
+}
+
+OSStatus AUGraphRemoveNode(AUGraph graph, AUNode inNode) {
+    if(!graph) return kAudio_ParamError;
+    LC32GraphNode **link = &graph->nodes;
+    while(*link && (*link)->id != inNode) link = &(*link)->next;
+    if(!*link) return kAUGraphErr_NodeNotFound;
+
+    LC32GraphInput **inputLink = &graph->inputs;
+    while(*inputLink) {
+        LC32GraphInput *input = *inputLink;
+        if(input->source == inNode || input->destination == inNode) {
+            if(graph->open && input->destination != inNode)
+                ClearInputOnUnit(graph, input);
+            *inputLink = input->next;
+            free(input);
+        } else {
+            inputLink = &input->next;
+        }
+    }
+
+    LC32GraphNode *node = *link;
+    *link = node->next;
+    if(node->unit) {
+        if(graph->initialized) (void)AudioUnitUninitialize(node->unit);
+        (void)AudioComponentInstanceDispose(node->unit);
+    }
+    free(node);
+    graph->dirty = true;
     return noErr;
 }
 
@@ -105,7 +153,6 @@ OSStatus AUGraphGetIndNode(AUGraph graph, UInt32 index, AUNode *id) {
 
 static OSStatus SetInput(AUGraph graph, const LC32GraphInput *value) {
     if(!graph) return kAudio_ParamError;
-    if(graph->initialized) return kAUGraphErr_CannotDoInCurrentContext;
     if(!FindNode(graph, value->destination) ||
        (value->source && !FindNode(graph, value->source))) return kAUGraphErr_NodeNotFound;
     if(value->source == value->destination) return kAUGraphErr_InvalidConnection;
@@ -122,6 +169,7 @@ static OSStatus SetInput(AUGraph graph, const LC32GraphInput *value) {
     LC32GraphInput *next = input->next;
     *input = *value;
     input->next = next;
+    graph->dirty = true;
     return noErr;
 }
 
@@ -133,11 +181,71 @@ OSStatus AUGraphConnectNodeInput(AUGraph graph, AUNode source, UInt32 output,
     return SetInput(graph, &connection);
 }
 
+OSStatus AUGraphDisconnectNodeInput(AUGraph graph, AUNode inDestNode,
+        UInt32 inDestInputNumber) {
+    if(!graph) return kAudio_ParamError;
+    if(!FindNode(graph, inDestNode)) return kAUGraphErr_NodeNotFound;
+    LC32GraphInput **link = &graph->inputs;
+    while(*link) {
+        LC32GraphInput *input = *link;
+        if(input->destination == inDestNode &&
+           input->input == inDestInputNumber) {
+            if(graph->open) ClearInputOnUnit(graph, input);
+            *link = input->next;
+            free(input);
+            graph->dirty = true;
+            return noErr;
+        }
+        link = &input->next;
+    }
+    return noErr;
+}
+
+OSStatus AUGraphClearConnections(AUGraph graph) {
+    if(!graph) return kAudio_ParamError;
+    while(graph->inputs) {
+        LC32GraphInput *input = graph->inputs;
+        if(graph->open) ClearInputOnUnit(graph, input);
+        graph->inputs = input->next;
+        free(input);
+    }
+    graph->dirty = true;
+    return noErr;
+}
+
 OSStatus AUGraphSetNodeInputCallback(AUGraph graph, AUNode destination, UInt32 input,
         const AURenderCallbackStruct *callback) {
     if(!callback) return kAudio_ParamError;
     LC32GraphInput connection = {.destination = destination, .input = input, .callback = *callback};
     return SetInput(graph, &connection);
+}
+
+OSStatus AUGraphUpdate(AUGraph graph, Boolean *outIsUpdated) {
+    if(!graph) return kAudio_ParamError;
+    OSStatus result = noErr;
+    if(graph->open) {
+        for(LC32GraphInput *input = graph->inputs; input; input = input->next) {
+            result = ApplyInput(graph, input);
+            if(result) break;
+        }
+        if(!result && graph->initialized) {
+            for(LC32GraphNode *node = graph->nodes; node; node = node->next) {
+                if(node->unit) {
+                    result = AudioUnitInitialize(node->unit);
+                    if(result) break;
+                }
+            }
+        }
+    }
+    if(outIsUpdated) *outIsUpdated = result == noErr;
+    if(result == noErr) graph->dirty = false;
+    return result;
+}
+
+OSStatus AUGraphGetCPULoad(AUGraph graph, Float32 *outAverageCPULoad) {
+    if(!graph || !outAverageCPULoad) return kAudio_ParamError;
+    *outAverageCPULoad = 0.0f;
+    return noErr;
 }
 
 OSStatus AUGraphOpen(AUGraph graph) {

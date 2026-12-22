@@ -1961,3 +1961,301 @@ bool CGRectContainsRect(CGRect a, CGRect b) {
         CGRectGetMinY(b) >= CGRectGetMinY(a) &&
         CGRectGetMaxY(b) <= CGRectGetMaxY(a);
 }
+
+#pragma mark Wave 6 CoreGraphics additions
+
+void CGPathAddArc(CGMutablePathRef path, const CGAffineTransform *m,
+                  CGFloat x, CGFloat y, CGFloat radius,
+                  CGFloat startAngle, CGFloat endAngle, bool clockwise) {
+    if(!path) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpPathAddArc,
+        LC32_CG_HOST(path), LC32_CG_U32(m != NULL),
+        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
+        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
+        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0,
+        LC32_CG_F32(x), LC32_CG_F32(y), LC32_CG_F32(radius),
+        LC32_CG_F32(startAngle), LC32_CG_F32(endAngle),
+        LC32_CG_U32(clockwise != false));
+}
+
+void CGPathAddRelativeArc(CGMutablePathRef path, const CGAffineTransform *m,
+                          CGFloat x, CGFloat y, CGFloat radius,
+                          CGFloat startAngle, CGFloat delta) {
+    if(!path) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpPathAddRelativeArc,
+        LC32_CG_HOST(path), LC32_CG_U32(m != NULL),
+        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
+        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
+        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0,
+        LC32_CG_F32(x), LC32_CG_F32(y), LC32_CG_F32(radius),
+        LC32_CG_F32(startAngle), LC32_CG_F32(delta));
+}
+
+void CGPathAddLines(CGMutablePathRef path, const CGAffineTransform *m,
+                    const CGPoint *points, size_t count) {
+    if(!path || !points || !count) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpPathAddLines,
+        LC32_CG_HOST(path), LC32_CG_U32(m != NULL),
+        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
+        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
+        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0,
+        LC32_CG_U32((uintptr_t)points), LC32_CG_U32(count));
+}
+
+void CGPathAddRects(CGMutablePathRef path, const CGAffineTransform *m,
+                    const CGRect *rects, size_t count) {
+    if(!path || !rects || !count) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpPathAddRects,
+        LC32_CG_HOST(path), LC32_CG_U32(m != NULL),
+        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
+        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
+        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0,
+        LC32_CG_U32((uintptr_t)rects), LC32_CG_U32(count));
+}
+
+void CGPathAddPath(CGMutablePathRef path1, const CGAffineTransform *m,
+                   CGPathRef path2) {
+    if(!path1 || !path2) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpPathAddPath,
+        LC32_CG_HOST(path1), LC32_CG_U32(m != NULL),
+        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
+        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
+        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0,
+        LC32_CG_HOST(path2));
+}
+
+void CGPathAddRoundedRect(CGMutablePathRef path, const CGAffineTransform *m,
+                          CGRect rect, CGFloat cornerWidth,
+                          CGFloat cornerHeight) {
+    if(!path) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpPathAddRoundedRect,
+        LC32_CG_HOST(path), LC32_CG_U32(m != NULL),
+        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
+        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
+        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0,
+        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
+        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height),
+        LC32_CG_F32(cornerWidth), LC32_CG_F32(cornerHeight));
+}
+
+CGPathRef CGPathCreateWithRect(CGRect rect, const CGAffineTransform *m) {
+    return (CGPathRef)LC32_CG_CALL(LC32CoreGraphicsOpPathCreateWithRect,
+        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
+        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height),
+        LC32_CG_U32(m != NULL),
+        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
+        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
+        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0);
+}
+
+CGPathRef CGPathCreateWithEllipseInRect(CGRect rect,
+                                        const CGAffineTransform *m) {
+    return (CGPathRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpPathCreateWithEllipseInRect,
+        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
+        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height),
+        LC32_CG_U32(m != NULL),
+        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
+        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
+        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0);
+}
+
+CGPathRef CGPathCreateWithRoundedRect(CGRect rect, CGFloat cornerWidth,
+                                      CGFloat cornerHeight,
+                                      const CGAffineTransform *m) {
+    return (CGPathRef)LC32_CG_CALL(LC32CoreGraphicsOpPathCreateWithRoundedRect,
+        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
+        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height),
+        LC32_CG_F32(cornerWidth), LC32_CG_F32(cornerHeight),
+        LC32_CG_U32(m != NULL),
+        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
+        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
+        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0);
+}
+
+CGPathRef CGPathCreateCopyByTransformingPath(CGPathRef path,
+                                             const CGAffineTransform *m) {
+    if(!path) return NULL;
+    return (CGPathRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpPathCreateCopyByTransformingPath,
+        LC32_CG_HOST(path), LC32_CG_U32(m != NULL),
+        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
+        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
+        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0);
+}
+
+CGMutablePathRef CGPathCreateMutableCopyByTransformingPath(
+        CGPathRef path, const CGAffineTransform *m) {
+    if(!path) return NULL;
+    return (CGMutablePathRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpPathCreateMutableCopyByTransformingPath,
+        LC32_CG_HOST(path), LC32_CG_U32(m != NULL),
+        m ? LC32_CG_F32(m->a) : 0, m ? LC32_CG_F32(m->b) : 0,
+        m ? LC32_CG_F32(m->c) : 0, m ? LC32_CG_F32(m->d) : 0,
+        m ? LC32_CG_F32(m->tx) : 0, m ? LC32_CG_F32(m->ty) : 0);
+}
+
+void CGContextSetLineDash(CGContextRef context, CGFloat phase,
+                          const CGFloat *lengths, size_t count) {
+    if(!context) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpContextSetLineDash,
+        LC32_CG_HOST(context), LC32_CG_F32(phase),
+        LC32_CG_U32((uintptr_t)lengths), LC32_CG_U32(count));
+}
+
+void CGContextFillRects(CGContextRef context, const CGRect *rects,
+                        size_t count) {
+    if(!context || !rects || !count) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpContextFillRects,
+        LC32_CG_HOST(context), LC32_CG_U32((uintptr_t)rects),
+        LC32_CG_U32(count));
+}
+
+void CGContextStrokeRectWithWidth(CGContextRef context, CGRect rect,
+                                  CGFloat width) {
+    if(!context) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpContextStrokeRectWithWidth,
+        LC32_CG_HOST(context),
+        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
+        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height),
+        LC32_CG_F32(width));
+}
+
+void CGContextClipToRects(CGContextRef context, const CGRect *rects,
+                          size_t count) {
+    if(!context || !rects || !count) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpContextClipToRects,
+        LC32_CG_HOST(context), LC32_CG_U32((uintptr_t)rects),
+        LC32_CG_U32(count));
+}
+
+void CGContextAddRects(CGContextRef context, const CGRect *rects,
+                       size_t count) {
+    if(!context || !rects || !count) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpContextAddRects,
+        LC32_CG_HOST(context), LC32_CG_U32((uintptr_t)rects),
+        LC32_CG_U32(count));
+}
+
+void CGContextBeginTransparencyLayerWithRect(CGContextRef context, CGRect rect,
+                                             CFDictionaryRef auxInfo) {
+    if(!context) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpContextBeginTransparencyLayerWithRect,
+        LC32_CG_HOST(context),
+        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
+        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height),
+        LC32_CG_HOST(auxInfo));
+}
+
+CGContextRef CGBitmapContextCreateWithData(
+        void *data, size_t width, size_t height, size_t bitsPerComponent,
+        size_t bytesPerRow, CGColorSpaceRef space, CGBitmapInfo bitmapInfo,
+        CGBitmapContextReleaseDataCallback releaseCallback, void *releaseInfo) {
+    return (CGContextRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpBitmapContextCreateWithData,
+        LC32_CG_U32((uintptr_t)data), LC32_CG_U32(width),
+        LC32_CG_U32(height), LC32_CG_U32(bitsPerComponent),
+        LC32_CG_U32(bytesPerRow), LC32_CG_HOST(space),
+        LC32_CG_U32(bitmapInfo), LC32_CG_U32((uintptr_t)releaseCallback),
+        LC32_CG_U32((uintptr_t)releaseInfo));
+}
+
+CGColorSpaceRef CGColorSpaceCreateIndexed(CGColorSpaceRef baseSpace,
+                                          size_t lastIndex,
+                                          const unsigned char *colorTable) {
+    if(!baseSpace || !colorTable) return NULL;
+    return (CGColorSpaceRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpColorSpaceCreateIndexed,
+        LC32_CG_HOST(baseSpace), LC32_CG_U32(lastIndex),
+        LC32_CG_U32((uintptr_t)colorTable));
+}
+
+CGDataConsumerRef CGDataConsumerCreateWithCFData(CFMutableDataRef data) {
+    return data ? (CGDataConsumerRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpDataConsumerCreateWithCFData,
+        LC32_CG_HOST(data)) : NULL;
+}
+
+CGDataConsumerRef CGDataConsumerCreateWithURL(CFURLRef url) {
+    return url ? (CGDataConsumerRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpDataConsumerCreateWithURL,
+        LC32_CG_HOST(url)) : NULL;
+}
+
+CGDataConsumerRef CGDataConsumerRetain(CGDataConsumerRef consumer) {
+    return consumer ? (CGDataConsumerRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpDataConsumerRetain,
+        LC32_CG_HOST(consumer)) : NULL;
+}
+
+void CGDataConsumerRelease(CGDataConsumerRef consumer) {
+    if(!consumer) return;
+    const uint64_t hostConsumer = LC32_CG_HOST(consumer);
+    [(id)consumer LC32_releaseGuestOwnershipOnly];
+    LC32_CG_CALL(LC32CoreGraphicsOpDataConsumerRelease, hostConsumer);
+}
+
+CGPDFDocumentRef CGPDFDocumentCreateWithURL(CFURLRef url) {
+    return url ? (CGPDFDocumentRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpPDFDocumentCreateWithURL,
+        LC32_CG_HOST(url)) : NULL;
+}
+
+CGPDFDocumentRef CGPDFDocumentCreateWithProvider(CGDataProviderRef provider) {
+    return provider ? (CGPDFDocumentRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpPDFDocumentCreateWithProvider,
+        LC32_CG_HOST(provider)) : NULL;
+}
+
+size_t CGPDFDocumentGetNumberOfPages(CGPDFDocumentRef document) {
+    return document ? (size_t)LC32_CG_CALL(
+        LC32CoreGraphicsOpPDFDocumentGetNumberOfPages,
+        LC32_CG_HOST(document)) : 0;
+}
+
+CGPDFPageRef CGPDFDocumentGetPage(CGPDFDocumentRef document,
+                                  size_t pageNumber) {
+    return document ? (CGPDFPageRef)(uintptr_t)LC32_CG_CALL(
+        LC32CoreGraphicsOpPDFDocumentGetPage,
+        LC32_CG_HOST(document), LC32_CG_U32(pageNumber)) : NULL;
+}
+
+CGPDFDocumentRef CGPDFDocumentRetain(CGPDFDocumentRef document) {
+    return document ? (CGPDFDocumentRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpPDFDocumentRetain,
+        LC32_CG_HOST(document)) : NULL;
+}
+
+void CGPDFDocumentRelease(CGPDFDocumentRef document) {
+    if(!document) return;
+    const uint64_t hostDocument = LC32_CG_HOST(document);
+    [(id)document LC32_releaseGuestOwnershipOnly];
+    LC32_CG_CALL(LC32CoreGraphicsOpPDFDocumentRelease, hostDocument);
+}
+
+CGRect CGPDFPageGetBoxRect(CGPDFPageRef page, CGPDFBox box) {
+    CGRect rect = CGRectZero;
+    if(page) LC32_CG_CALL(LC32CoreGraphicsOpPDFPageGetBoxRect,
+        LC32_CG_HOST(page), LC32_CG_U32(box),
+        LC32_CG_U32((uintptr_t)&rect));
+    return rect;
+}
+
+CGAffineTransform CGPDFPageGetDrawingTransform(CGPDFPageRef page, CGPDFBox box,
+                                               CGRect rect, int rotate,
+                                               bool preserveAspectRatio) {
+    CGAffineTransform result = CGAffineTransformIdentity;
+    if(page) LC32_CG_CALL(LC32CoreGraphicsOpPDFPageGetDrawingTransform,
+        LC32_CG_HOST(page), LC32_CG_U32(box),
+        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
+        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height),
+        LC32_CG_U32(rotate), LC32_CG_U32(preserveAspectRatio != false),
+        LC32_CG_U32((uintptr_t)&result));
+    return result;
+}
+
+void CGContextDrawPDFPage(CGContextRef context, CGPDFPageRef page) {
+    if(!context || !page) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpContextDrawPDFPage,
+        LC32_CG_HOST(context), LC32_CG_HOST(page));
+}

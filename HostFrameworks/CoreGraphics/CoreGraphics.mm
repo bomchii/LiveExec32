@@ -33,6 +33,8 @@ struct BitmapBacking {
     size_t guestByteCount = 0;
     size_t mappedGuestByteCount = 0;
     bool ownsGuestData = false;
+    u32 guestReleaseCallback = 0;
+    u32 guestReleaseInfo = 0;
     std::unique_ptr<uint8_t[]> bytes;
 };
 
@@ -359,6 +361,38 @@ bool ReadGuestPoints(u32 guestAddress, size_t count,
     return true;
 }
 
+bool ReadGuestRects(u32 guestAddress, size_t count,
+                    std::vector<CGRect> &hostRects) {
+    hostRects.clear();
+    if(!guestAddress || !count || count > kMaximumPathPoints / 2) {
+        return false;
+    }
+
+    const size_t componentCount = count * 4;
+    const size_t byteCount = componentCount * sizeof(float);
+    if(static_cast<uint64_t>(guestAddress) + byteCount >
+            static_cast<uint64_t>(UINT32_MAX) + 1) {
+        return false;
+    }
+
+    std::vector<float> guestValues(componentCount);
+    if(Dynarmic_mem_1read(guestAddress, byteCount,
+            reinterpret_cast<char *>(guestValues.data())) != 0) {
+        return false;
+    }
+
+    hostRects.resize(count);
+    for(size_t index = 0; index < count; ++index) {
+        const size_t base = index * 4;
+        hostRects[index] = CGRectMake(
+            static_cast<CGFloat>(guestValues[base]),
+            static_cast<CGFloat>(guestValues[base + 1]),
+            static_cast<CGFloat>(guestValues[base + 2]),
+            static_cast<CGFloat>(guestValues[base + 3]));
+    }
+    return true;
+}
+
 // Geometry is CGFloat/double on the host and tightly packed float on ARM32.
 bool WriteGuestGeometry(u32 address, const CGFloat *values, size_t count) {
     if(!address || count > 6 || static_cast<uint64_t>(address) +
@@ -434,6 +468,44 @@ void SyncBitmapBacking(CGContextRef context,
     }
 }
 
+void SyncGuestToHostBitmapBacking(CGContextRef context,
+                                  BitmapBacking *backing) {
+    if(!backing || !backing->guestData || !backing->guestByteCount ||
+       !backing->bytes) return;
+    if(context) CGContextFlush(context);
+    auto *data = backing->bytes.get();
+    if(backing->guestBytesPerRow == backing->hostBytesPerRow) {
+        (void)Dynarmic_mem_1read(backing->guestData,
+            backing->guestByteCount, reinterpret_cast<char *>(data));
+        return;
+    }
+    for(size_t row = 0; row < backing->height; ++row) {
+        const u32 guestRow = backing->guestData +
+            static_cast<u32>(row * backing->guestBytesPerRow);
+        (void)Dynarmic_mem_1read(guestRow, backing->guestBytesPerRow,
+            reinterpret_cast<char *>(data + row * backing->hostBytesPerRow));
+    }
+}
+
+void InvokeBitmapReleaseCallback(u32 callback, u32 releaseInfo, u32 guestData) {
+    if(!callback) return;
+    u32 args[] = {releaseInfo, guestData};
+    if(Dynarmic_guest_thread_is_registered()) {
+        (void)LC32InvokeGuestC(callback, false, 2, args);
+        return;
+    }
+    LC32GuestBlockCallbackDescriptor descriptor = {};
+    descriptor.kind = LC32GuestBlockCallbackKindFunction;
+    descriptor.guestInvoke = callback;
+    descriptor.argumentCount = 2;
+    descriptor.resultKind = LC32GuestBlockValueVoid;
+    descriptor.arguments[0].kind = LC32GuestBlockValueUnsigned32;
+    descriptor.arguments[0].value = releaseInfo;
+    descriptor.arguments[1].kind = LC32GuestBlockValueUnsigned32;
+    descriptor.arguments[1].value = guestData;
+    (void)Dynarmic_submit_guest_function_callback(&descriptor);
+}
+
 void ReleaseBitmapBacking(void *releaseInfo, void *) {
     auto *backing = static_cast<BitmapBacking *>(releaseInfo);
     if(!backing) return;
@@ -461,6 +533,10 @@ void ReleaseBitmapBacking(void *releaseInfo, void *) {
         if(iterator != bitmapBackings.end() && iterator->second == backing)
             bitmapBackings.erase(iterator);
     }
+    if(backing->guestReleaseCallback && !backing->ownsGuestData) {
+        InvokeBitmapReleaseCallback(backing->guestReleaseCallback,
+            backing->guestReleaseInfo, backing->guestData);
+    }
     if(backing->ownsGuestData && backing->guestData != 0 &&
             backing->mappedGuestByteCount > 0) {
         (void)Dynarmic_munmap(backing->guestData,
@@ -482,8 +558,11 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
     if(!ReadCoreGraphicsCall(guestCall, call)) return 0;
 
     switch(static_cast<LC32CoreGraphicsOpcode>(opcode)) {
-        case LC32CoreGraphicsOpBitmapContextCreate: {
-            if(!RequireCoreGraphicsSlots(call, 7)) return 0;
+        case LC32CoreGraphicsOpBitmapContextCreate:
+        case LC32CoreGraphicsOpBitmapContextCreateWithData: {
+            const bool hasRelease =
+                opcode == LC32CoreGraphicsOpBitmapContextCreateWithData;
+            if(!RequireCoreGraphicsSlots(call, hasRelease ? 9 : 7)) return 0;
             const size_t width = SlotU32(call, 1);
             const size_t height = SlotU32(call, 2);
             const size_t bytesPerRow = SlotU32(call, 4);
@@ -594,6 +673,10 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
                 return 0;
             }
             if(backing) {
+                if(hasRelease) {
+                    backing->guestReleaseCallback = SlotU32(call, 7);
+                    backing->guestReleaseInfo = SlotU32(call, 8);
+                }
                 backing->context = context;
                 std::lock_guard<std::mutex> lock(bitmapBackingsMutex);
                 bitmapBackings.emplace(context, backing);
@@ -620,8 +703,10 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             if(!RequireCoreGraphicsSlots(call, 5)) return 0;
             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
             if(!context) return 0;
+            BitmapBacking *backing = FindBitmapBacking(context);
+            SyncGuestToHostBitmapBacking(context, backing);
             CGContextClearRect(context, SlotRect(call, 1));
-            SyncBitmapBacking(context, FindBitmapBacking(context));
+            SyncBitmapBacking(context, backing);
             return 0;
         }
         case LC32CoreGraphicsOpContextDrawImage:
@@ -630,11 +715,13 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
             CGImageRef image = SlotHostObject<CGImageRef>(call, 5);
             if(!context || !image) return 0;
+            BitmapBacking *backing = FindBitmapBacking(context);
+            SyncGuestToHostBitmapBacking(context, backing);
             if(opcode == LC32CoreGraphicsOpContextDrawTiledImage)
                 CGContextDrawTiledImage(context, SlotRect(call, 1), image);
             else
                 CGContextDrawImage(context, SlotRect(call, 1), image);
-            SyncBitmapBacking(context, FindBitmapBacking(context));
+            SyncBitmapBacking(context, backing);
             return 0;
         }
         case LC32CoreGraphicsOpContextRelease: {
@@ -1310,6 +1397,7 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             if(!RequireCoreGraphicsSlots(call, 1)) return 0;
             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
             if(!context) return 0;
+            SyncGuestToHostBitmapBacking(context, FindBitmapBacking(context));
             CGImageRef image = CGBitmapContextCreateImage(context);
             return image ? LC32GuestObjectForOwnedHostObject(image) : 0;
         }
@@ -1492,14 +1580,17 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
                     CGContextClip(context);
                     break;
                 case LC32CoreGraphicsOpContextFlush:
+                    SyncGuestToHostBitmapBacking(context, FindBitmapBacking(context));
                     CGContextFlush(context);
                     SyncBitmapBacking(context, FindBitmapBacking(context));
                     break;
                 case LC32CoreGraphicsOpContextFillPath:
+                    SyncGuestToHostBitmapBacking(context, FindBitmapBacking(context));
                     CGContextFillPath(context);
                     SyncBitmapBacking(context, FindBitmapBacking(context));
                     break;
                 case LC32CoreGraphicsOpContextStrokePath:
+                    SyncGuestToHostBitmapBacking(context, FindBitmapBacking(context));
                     CGContextStrokePath(context);
                     SyncBitmapBacking(context, FindBitmapBacking(context));
                     break;
@@ -1512,9 +1603,11 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             if(!RequireCoreGraphicsSlots(call, 2)) return 0;
             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
             if(!context) return 0;
+            BitmapBacking *backing = FindBitmapBacking(context);
+            SyncGuestToHostBitmapBacking(context, backing);
             CGContextDrawPath(context,
                 static_cast<CGPathDrawingMode>(SlotU32(call, 1)));
-            SyncBitmapBacking(context, FindBitmapBacking(context));
+            SyncBitmapBacking(context, backing);
             return 1;
         }
         case LC32CoreGraphicsOpContextMoveToPoint:
@@ -1624,10 +1717,12 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
                     CGContextAddRect(context, rect);
                     break;
                 case LC32CoreGraphicsOpContextFillRect:
+                    SyncGuestToHostBitmapBacking(context, FindBitmapBacking(context));
                     CGContextFillRect(context, rect);
                     SyncBitmapBacking(context, FindBitmapBacking(context));
                     break;
                 case LC32CoreGraphicsOpContextStrokeRect:
+                    SyncGuestToHostBitmapBacking(context, FindBitmapBacking(context));
                     CGContextStrokeRect(context, rect);
                     SyncBitmapBacking(context, FindBitmapBacking(context));
                     break;
@@ -1671,11 +1766,13 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             const u32 validOptions = kCGGradientDrawsBeforeStartLocation |
                 kCGGradientDrawsAfterEndLocation;
             if(!context || !gradient || (options & ~validOptions)) return 0;
+            BitmapBacking *backing = FindBitmapBacking(context);
+            SyncGuestToHostBitmapBacking(context, backing);
             CGContextDrawLinearGradient(context, gradient,
                 CGPointMake(SlotCGFloat(call, 2), SlotCGFloat(call, 3)),
                 CGPointMake(SlotCGFloat(call, 4), SlotCGFloat(call, 5)),
                 static_cast<CGGradientDrawingOptions>(options));
-            SyncBitmapBacking(context, FindBitmapBacking(context));
+            SyncBitmapBacking(context, backing);
             return 1;
         }
         case LC32CoreGraphicsOpContextDrawRadialGradient: {
@@ -1688,13 +1785,15 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             const u32 validOptions = kCGGradientDrawsBeforeStartLocation |
                 kCGGradientDrawsAfterEndLocation;
             if(options & ~validOptions) return 0;
+            BitmapBacking *backing = FindBitmapBacking(context);
+            SyncGuestToHostBitmapBacking(context, backing);
             CGContextDrawRadialGradient(context, gradient,
                 CGPointMake(SlotCGFloat(call, 2), SlotCGFloat(call, 3)),
                 SlotCGFloat(call, 4),
                 CGPointMake(SlotCGFloat(call, 5), SlotCGFloat(call, 6)),
                 SlotCGFloat(call, 7),
                 static_cast<CGGradientDrawingOptions>(options));
-            SyncBitmapBacking(context, FindBitmapBacking(context));
+            SyncBitmapBacking(context, backing);
             return 1;
         }
         case LC32CoreGraphicsOpContextAddEllipseInRect:
@@ -1713,10 +1812,12 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
                     CGContextClipToRect(context, rect);
                     break;
                 case LC32CoreGraphicsOpContextFillEllipseInRect:
+                    SyncGuestToHostBitmapBacking(context, FindBitmapBacking(context));
                     CGContextFillEllipseInRect(context, rect);
                     SyncBitmapBacking(context, FindBitmapBacking(context));
                     break;
                 case LC32CoreGraphicsOpContextStrokeEllipseInRect:
+                    SyncGuestToHostBitmapBacking(context, FindBitmapBacking(context));
                     CGContextStrokeEllipseInRect(context, rect);
                     SyncBitmapBacking(context, FindBitmapBacking(context));
                     break;
@@ -2324,8 +2425,10 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             if(!RequireCoreGraphicsSlots(call, 1)) return 0;
             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
             if(!context) return 0;
+            BitmapBacking *backing = FindBitmapBacking(context);
+            SyncGuestToHostBitmapBacking(context, backing);
             CGContextEOFillPath(context);
-            SyncBitmapBacking(context, FindBitmapBacking(context));
+            SyncBitmapBacking(context, backing);
             return 1;
         }
         case LC32CoreGraphicsOpContextReplacePathWithStrokedPath: {
@@ -2339,8 +2442,10 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             if(!RequireCoreGraphicsSlots(call, 1)) return 0;
             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
             if(!context) return 0;
+            BitmapBacking *backing = FindBitmapBacking(context);
+            SyncGuestToHostBitmapBacking(context, backing);
             CGContextSynchronize(context);
-            SyncBitmapBacking(context, FindBitmapBacking(context));
+            SyncBitmapBacking(context, backing);
             return 1;
         }
         case LC32CoreGraphicsOpContextSetFlatness: {
@@ -2549,6 +2654,324 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             CGPathRef path = SlotHostObject<CGPathRef>(call, 0);
             return path && WriteGuestRect(
                 SlotU32(call, 1), CGPathGetBoundingBox(path));
+        }
+        case LC32CoreGraphicsOpPathAddArc: {
+            if(!RequireCoreGraphicsSlots(call, 14)) return 0;
+            CGMutablePathRef path = SlotHostObject<CGMutablePathRef>(call, 0);
+            CGAffineTransform storage;
+            const CGAffineTransform *transform = nullptr;
+            if(!path || !SlotOptionalTransform(call, 1, 2, storage, transform))
+                return 0;
+            CGPathAddArc(path, transform,
+                SlotCGFloat(call, 8), SlotCGFloat(call, 9),
+                SlotCGFloat(call, 10), SlotCGFloat(call, 11),
+                SlotCGFloat(call, 12), SlotU32(call, 13) != 0);
+            return 1;
+        }
+        case LC32CoreGraphicsOpPathAddRelativeArc: {
+            if(!RequireCoreGraphicsSlots(call, 13)) return 0;
+            CGMutablePathRef path = SlotHostObject<CGMutablePathRef>(call, 0);
+            CGAffineTransform storage;
+            const CGAffineTransform *transform = nullptr;
+            if(!path || !SlotOptionalTransform(call, 1, 2, storage, transform))
+                return 0;
+            CGPathAddRelativeArc(path, transform,
+                SlotCGFloat(call, 8), SlotCGFloat(call, 9),
+                SlotCGFloat(call, 10), SlotCGFloat(call, 11),
+                SlotCGFloat(call, 12));
+            return 1;
+        }
+        case LC32CoreGraphicsOpPathAddLines: {
+            if(!RequireCoreGraphicsSlots(call, 10)) return 0;
+            CGMutablePathRef path = SlotHostObject<CGMutablePathRef>(call, 0);
+            CGAffineTransform storage;
+            const CGAffineTransform *transform = nullptr;
+            std::vector<CGPoint> points;
+            if(!path || !SlotOptionalTransform(call, 1, 2, storage, transform) ||
+               !ReadGuestPoints(SlotU32(call, 8), SlotU32(call, 9), points))
+                return 0;
+            CGPathAddLines(path, transform, points.data(), points.size());
+            return 1;
+        }
+        case LC32CoreGraphicsOpPathAddRects: {
+            if(!RequireCoreGraphicsSlots(call, 10)) return 0;
+            CGMutablePathRef path = SlotHostObject<CGMutablePathRef>(call, 0);
+            CGAffineTransform storage;
+            const CGAffineTransform *transform = nullptr;
+            std::vector<CGRect> rects;
+            if(!path || !SlotOptionalTransform(call, 1, 2, storage, transform) ||
+               !ReadGuestRects(SlotU32(call, 8), SlotU32(call, 9), rects))
+                return 0;
+            CGPathAddRects(path, transform, rects.data(), rects.size());
+            return 1;
+        }
+        case LC32CoreGraphicsOpPathAddPath: {
+            if(!RequireCoreGraphicsSlots(call, 9)) return 0;
+            CGMutablePathRef path1 = SlotHostObject<CGMutablePathRef>(call, 0);
+            CGPathRef path2 = SlotHostObject<CGPathRef>(call, 8);
+            CGAffineTransform storage;
+            const CGAffineTransform *transform = nullptr;
+            if(!path1 || !path2 ||
+               !SlotOptionalTransform(call, 1, 2, storage, transform))
+                return 0;
+            CGPathAddPath(path1, transform, path2);
+            return 1;
+        }
+        case LC32CoreGraphicsOpPathAddRoundedRect: {
+            if(!RequireCoreGraphicsSlots(call, 14)) return 0;
+            CGMutablePathRef path = SlotHostObject<CGMutablePathRef>(call, 0);
+            CGAffineTransform storage;
+            const CGAffineTransform *transform = nullptr;
+            if(!path || !SlotOptionalTransform(call, 1, 2, storage, transform))
+                return 0;
+            CGPathAddRoundedRect(path, transform, SlotRect(call, 8),
+                SlotCGFloat(call, 12), SlotCGFloat(call, 13));
+            return 1;
+        }
+        case LC32CoreGraphicsOpPathCreateWithRect: {
+            if(!RequireCoreGraphicsSlots(call, 11)) return 0;
+            CGAffineTransform storage;
+            const CGAffineTransform *transform = nullptr;
+            if(!SlotOptionalTransform(call, 4, 5, storage, transform)) return 0;
+            CGPathRef path = CGPathCreateWithRect(SlotRect(call, 0), transform);
+            return path ? LC32GuestObjectForOwnedHostObject(path) : 0;
+        }
+        case LC32CoreGraphicsOpPathCreateWithEllipseInRect: {
+            if(!RequireCoreGraphicsSlots(call, 11)) return 0;
+            CGAffineTransform storage;
+            const CGAffineTransform *transform = nullptr;
+            if(!SlotOptionalTransform(call, 4, 5, storage, transform)) return 0;
+            CGPathRef path = CGPathCreateWithEllipseInRect(
+                SlotRect(call, 0), transform);
+            return path ? LC32GuestObjectForOwnedHostObject(path) : 0;
+        }
+        case LC32CoreGraphicsOpPathCreateWithRoundedRect: {
+            if(!RequireCoreGraphicsSlots(call, 13)) return 0;
+            CGAffineTransform storage;
+            const CGAffineTransform *transform = nullptr;
+            if(!SlotOptionalTransform(call, 6, 7, storage, transform)) return 0;
+            CGPathRef path = CGPathCreateWithRoundedRect(SlotRect(call, 0),
+                SlotCGFloat(call, 4), SlotCGFloat(call, 5), transform);
+            return path ? LC32GuestObjectForOwnedHostObject(path) : 0;
+        }
+        case LC32CoreGraphicsOpPathCreateCopyByTransformingPath:
+        case LC32CoreGraphicsOpPathCreateMutableCopyByTransformingPath: {
+            if(!RequireCoreGraphicsSlots(call, 8)) return 0;
+            CGPathRef path = SlotHostObject<CGPathRef>(call, 0);
+            CGAffineTransform storage;
+            const CGAffineTransform *transform = nullptr;
+            if(!path || !SlotOptionalTransform(call, 1, 2, storage, transform))
+                return 0;
+            CGPathRef copy =
+                (opcode == LC32CoreGraphicsOpPathCreateCopyByTransformingPath)
+                ? CGPathCreateCopyByTransformingPath(path, transform)
+                : CGPathCreateMutableCopyByTransformingPath(path, transform);
+            return copy ? LC32GuestObjectForOwnedHostObject(copy) : 0;
+        }
+        case LC32CoreGraphicsOpContextSetLineDash: {
+            if(!RequireCoreGraphicsSlots(call, 4)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            if(!context) return 0;
+            const CGFloat phase = SlotCGFloat(call, 1);
+            const u32 guestLengths = SlotU32(call, 2);
+            const size_t count = SlotU32(call, 3);
+            if(!count || !guestLengths) {
+                CGContextSetLineDash(context, phase, nullptr, 0);
+                return 1;
+            }
+            if(count > 65536) return 0;
+            const size_t byteCount = count * sizeof(float);
+            if(static_cast<uint64_t>(guestLengths) + byteCount >
+               static_cast<uint64_t>(UINT32_MAX) + 1) return 0;
+            std::vector<float> guestValues(count);
+            if(Dynarmic_mem_1read(guestLengths, byteCount,
+                    reinterpret_cast<char *>(guestValues.data())) != 0)
+                return 0;
+            std::vector<CGFloat> hostLengths(count);
+            for(size_t i = 0; i < count; ++i)
+                hostLengths[i] = static_cast<CGFloat>(guestValues[i]);
+            CGContextSetLineDash(context, phase, hostLengths.data(), count);
+            return 1;
+        }
+        case LC32CoreGraphicsOpContextFillRects: {
+            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            std::vector<CGRect> rects;
+            if(!context || !ReadGuestRects(SlotU32(call, 1),
+                    SlotU32(call, 2), rects)) return 0;
+            BitmapBacking *backing = FindBitmapBacking(context);
+            SyncGuestToHostBitmapBacking(context, backing);
+            CGContextFillRects(context, rects.data(), rects.size());
+            SyncBitmapBacking(context, backing);
+            return 1;
+        }
+        case LC32CoreGraphicsOpContextStrokeRectWithWidth: {
+            if(!RequireCoreGraphicsSlots(call, 6)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            if(!context) return 0;
+            BitmapBacking *backing = FindBitmapBacking(context);
+            SyncGuestToHostBitmapBacking(context, backing);
+            CGContextStrokeRectWithWidth(context, SlotRect(call, 1),
+                SlotCGFloat(call, 5));
+            SyncBitmapBacking(context, backing);
+            return 1;
+        }
+        case LC32CoreGraphicsOpContextClipToRects: {
+            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            std::vector<CGRect> rects;
+            if(!context || !ReadGuestRects(SlotU32(call, 1),
+                    SlotU32(call, 2), rects)) return 0;
+            CGContextClipToRects(context, rects.data(), rects.size());
+            return 1;
+        }
+        case LC32CoreGraphicsOpContextAddRects: {
+            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            std::vector<CGRect> rects;
+            if(!context || !ReadGuestRects(SlotU32(call, 1),
+                    SlotU32(call, 2), rects)) return 0;
+            CGContextAddRects(context, rects.data(), rects.size());
+            return 1;
+        }
+        case LC32CoreGraphicsOpContextBeginTransparencyLayerWithRect: {
+            if(!RequireCoreGraphicsSlots(call, 6)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            CFDictionaryRef auxInfo = SlotHostObject<CFDictionaryRef>(call, 5);
+            if(!context || (auxInfo &&
+                CFGetTypeID(auxInfo) != CFDictionaryGetTypeID()))
+                return 0;
+            CGContextBeginTransparencyLayerWithRect(context,
+                SlotRect(call, 1), auxInfo);
+            return 1;
+        }
+        case LC32CoreGraphicsOpColorSpaceCreateIndexed: {
+            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
+            CGColorSpaceRef baseSpace = SlotHostObject<CGColorSpaceRef>(call, 0);
+            const size_t lastIndex = SlotU32(call, 1);
+            const u32 guestTable = SlotU32(call, 2);
+            if(!baseSpace || lastIndex > 255 || !guestTable) return 0;
+            const size_t components = CGColorSpaceGetNumberOfComponents(baseSpace);
+            if(!components || components > 16) return 0;
+            const size_t byteCount = (lastIndex + 1) * components;
+            if(static_cast<uint64_t>(guestTable) + byteCount >
+               static_cast<uint64_t>(UINT32_MAX) + 1) return 0;
+            std::vector<unsigned char> table(byteCount);
+            if(Dynarmic_mem_1read(guestTable, byteCount,
+                    reinterpret_cast<char *>(table.data())) != 0)
+                return 0;
+            CGColorSpaceRef space = CGColorSpaceCreateIndexed(
+                baseSpace, lastIndex, table.data());
+            return space ? LC32GuestObjectForOwnedHostObject(space) : 0;
+        }
+        case LC32CoreGraphicsOpDataConsumerCreateWithCFData: {
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CFMutableDataRef data = SlotHostObject<CFMutableDataRef>(call, 0);
+            if(!data || CFGetTypeID(data) != CFDataGetTypeID()) return 0;
+            CGDataConsumerRef consumer = CGDataConsumerCreateWithCFData(data);
+            return consumer ? LC32GuestObjectForOwnedHostObject(consumer) : 0;
+        }
+        case LC32CoreGraphicsOpDataConsumerCreateWithURL: {
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CFURLRef url = SlotHostObject<CFURLRef>(call, 0);
+            if(!url || CFGetTypeID(url) != CFURLGetTypeID()) return 0;
+            CGDataConsumerRef consumer = CGDataConsumerCreateWithURL(url);
+            return consumer ? LC32GuestObjectForOwnedHostObject(consumer) : 0;
+        }
+        case LC32CoreGraphicsOpDataConsumerRetain:
+        case LC32CoreGraphicsOpDataConsumerRelease: {
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CGDataConsumerRef consumer =
+                SlotHostObject<CGDataConsumerRef>(call, 0);
+            if(!consumer ||
+               CFGetTypeID(consumer) != CGDataConsumerGetTypeID()) return 0;
+            if(opcode == LC32CoreGraphicsOpDataConsumerRetain)
+                return LC32GuestObjectForOwnedHostObject(
+                    CGDataConsumerRetain(consumer));
+            CGDataConsumerRelease(consumer);
+            return 0;
+        }
+        case LC32CoreGraphicsOpPDFDocumentCreateWithURL: {
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CFURLRef url = SlotHostObject<CFURLRef>(call, 0);
+            if(!url || CFGetTypeID(url) != CFURLGetTypeID()) return 0;
+            CGPDFDocumentRef document = CGPDFDocumentCreateWithURL(url);
+            return document ? LC32GuestObjectForOwnedHostObject(document) : 0;
+        }
+        case LC32CoreGraphicsOpPDFDocumentCreateWithProvider: {
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CGDataProviderRef provider =
+                SlotHostObject<CGDataProviderRef>(call, 0);
+            if(!provider ||
+               CFGetTypeID(provider) != CGDataProviderGetTypeID()) return 0;
+            CGPDFDocumentRef document =
+                CGPDFDocumentCreateWithProvider(provider);
+            return document ? LC32GuestObjectForOwnedHostObject(document) : 0;
+        }
+        case LC32CoreGraphicsOpPDFDocumentGetNumberOfPages: {
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CGPDFDocumentRef document =
+                SlotHostObject<CGPDFDocumentRef>(call, 0);
+            if(!document ||
+               CFGetTypeID(document) != CGPDFDocumentGetTypeID()) return 0;
+            return static_cast<u32>(CGPDFDocumentGetNumberOfPages(document));
+        }
+        case LC32CoreGraphicsOpPDFDocumentGetPage: {
+            if(!RequireCoreGraphicsSlots(call, 2)) return 0;
+            CGPDFDocumentRef document =
+                SlotHostObject<CGPDFDocumentRef>(call, 0);
+            if(!document ||
+               CFGetTypeID(document) != CGPDFDocumentGetTypeID()) return 0;
+            CGPDFPageRef page = CGPDFDocumentGetPage(
+                document, static_cast<size_t>(SlotU32(call, 1)));
+            return page ? [(id)page guest_self] : 0;
+        }
+        case LC32CoreGraphicsOpPDFDocumentRetain:
+        case LC32CoreGraphicsOpPDFDocumentRelease: {
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CGPDFDocumentRef document =
+                SlotHostObject<CGPDFDocumentRef>(call, 0);
+            if(!document ||
+               CFGetTypeID(document) != CGPDFDocumentGetTypeID()) return 0;
+            if(opcode == LC32CoreGraphicsOpPDFDocumentRetain)
+                return LC32GuestObjectForOwnedHostObject(
+                    CGPDFDocumentRetain(document));
+            CGPDFDocumentRelease(document);
+            return 0;
+        }
+        case LC32CoreGraphicsOpPDFPageGetBoxRect: {
+            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
+            CGPDFPageRef page = SlotHostObject<CGPDFPageRef>(call, 0);
+            if(!page || CFGetTypeID(page) != CGPDFPageGetTypeID()) return 0;
+            const CGRect rect = CGPDFPageGetBoxRect(
+                page, static_cast<CGPDFBox>(SlotU32(call, 1)));
+            return WriteGuestRect(SlotU32(call, 2), rect);
+        }
+        case LC32CoreGraphicsOpPDFPageGetDrawingTransform: {
+            if(!RequireCoreGraphicsSlots(call, 9)) return 0;
+            CGPDFPageRef page = SlotHostObject<CGPDFPageRef>(call, 0);
+            if(!page || CFGetTypeID(page) != CGPDFPageGetTypeID()) return 0;
+            const CGAffineTransform transform = CGPDFPageGetDrawingTransform(
+                page, static_cast<CGPDFBox>(SlotU32(call, 1)),
+                SlotRect(call, 2), static_cast<int>(SlotU32(call, 6)),
+                SlotU32(call, 7) != 0);
+            const CGFloat values[] = {
+                transform.a, transform.b, transform.c,
+                transform.d, transform.tx, transform.ty,
+            };
+            return WriteGuestGeometry(SlotU32(call, 8), values, 6);
+        }
+        case LC32CoreGraphicsOpContextDrawPDFPage: {
+            if(!RequireCoreGraphicsSlots(call, 2)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            CGPDFPageRef page = SlotHostObject<CGPDFPageRef>(call, 1);
+            if(!context || !page ||
+               CFGetTypeID(page) != CGPDFPageGetTypeID()) return 0;
+            BitmapBacking *backing = FindBitmapBacking(context);
+            SyncGuestToHostBitmapBacking(context, backing);
+            CGContextDrawPDFPage(context, page);
+            SyncBitmapBacking(context, backing);
+            return 1;
         }
     }
     return 0;

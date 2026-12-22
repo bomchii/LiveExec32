@@ -115,6 +115,19 @@ typedef enum : uint32_t {
     LC32AudioToolboxOpAudioServicesGetProperty = 74,
     LC32AudioToolboxOpAudioServicesSetProperty = 75,
     LC32AudioToolboxOpAudioSessionGetPropertySize = 76,
+    LC32AudioToolboxOpAudioConverterGetPropertyInfo = 77,
+    LC32AudioToolboxOpAudioConverterGetProperty = 78,
+    LC32AudioToolboxOpAudioConverterSetProperty = 79,
+    LC32AudioToolboxOpAudioConverterConvertBuffer = 80,
+    LC32AudioToolboxOpAudioConverterConvertComplexBuffer = 81,
+    LC32AudioToolboxOpAudioConverterNewSpecific = 82,
+    LC32AudioToolboxOpAudioFormatGetPropertyInfo = 83,
+    LC32AudioToolboxOpAudioFormatGetProperty = 84,
+    LC32AudioToolboxOpAudioUnitGetPropertyInfo = 85,
+    LC32AudioToolboxOpAudioUnitReset = 86,
+    LC32AudioToolboxOpExtAudioFileGetPropertyInfo = 87,
+    LC32AudioToolboxOpExtAudioFileTell = 88,
+    LC32AudioToolboxOpAudioFileSetProperty = 89,
 } LC32AudioToolboxOpcode;
 
 #endif

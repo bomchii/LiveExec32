@@ -182,6 +182,147 @@ extern "C" u32 LC32_CoreMedia_Dispatch(u32 operation, u32 guestCall) {
             };
             return Dynarmic_mem_1write(output, sizeof(wire), (char *)&wire) == 0;
         }
+        case LC32CMSampleBufferGetDataBuffer: {
+            if(call.slotCount != 1) return 0;
+            auto sampleBuffer = SampleBuffer(call);
+            CMBlockBufferRef blockBuffer = sampleBuffer
+                ? CMSampleBufferGetDataBuffer(sampleBuffer) : nullptr;
+            return blockBuffer ? [(id)blockBuffer guest_self] : 0;
+        }
+        case LC32CMBlockBufferGetDataLength: {
+            if(call.slotCount != 1) return 0;
+            auto blockBuffer = Object<CMBlockBufferRef>(call.slots[0]);
+            if(!blockBuffer) return 0;
+            const size_t length = CMBlockBufferGetDataLength(blockBuffer);
+            return length > UINT32_MAX ? 0 : u32(length);
+        }
+        case LC32CMBlockBufferCopyDataBytes: {
+            if(call.slotCount != 4)
+                return u32(kCMBlockBufferBadLengthParameterErr);
+            auto blockBuffer = Object<CMBlockBufferRef>(call.slots[0]);
+            const size_t offset = size_t(call.slots[1]);
+            const size_t length = size_t(call.slots[2]);
+            const u32 destination = u32(call.slots[3]);
+            if(!blockBuffer)
+                return u32(kCMBlockBufferStructureAllocationFailedErr);
+            if(length > MaxBytes || (length && !Range(destination, length)))
+                return u32(kCMBlockBufferBadLengthParameterErr);
+            if(!length)
+                return u32(CMBlockBufferCopyDataBytes(blockBuffer, offset, 0,
+                    nullptr));
+            std::vector<uint8_t> bytes(length);
+            const OSStatus status = CMBlockBufferCopyDataBytes(blockBuffer,
+                offset, length, bytes.data());
+            if(status != kCMBlockBufferNoErr) return u32(status);
+            if(Dynarmic_mem_1write(destination, length, (char *)bytes.data()))
+                return u32(kCMBlockBufferBadPointerParameterErr);
+            return u32(kCMBlockBufferNoErr);
+        }
+        case LC32CMBlockBufferIsRangeContiguous: {
+            if(call.slotCount != 3) return 0;
+            auto blockBuffer = Object<CMBlockBufferRef>(call.slots[0]);
+            if(!blockBuffer) return 0;
+            return CMBlockBufferIsRangeContiguous(blockBuffer,
+                size_t(call.slots[1]), size_t(call.slots[2])) ? 1 : 0;
+        }
+        case LC32CMSampleBufferGetNumSamples: {
+            if(call.slotCount != 1) return 0;
+            auto sampleBuffer = SampleBuffer(call);
+            if(!sampleBuffer) return 0;
+            return u32(int32_t(CMSampleBufferGetNumSamples(sampleBuffer)));
+        }
+        case LC32CMSampleBufferGetTotalSampleSize: {
+            if(call.slotCount != 1) return 0;
+            auto sampleBuffer = SampleBuffer(call);
+            if(!sampleBuffer) return 0;
+            const size_t total = CMSampleBufferGetTotalSampleSize(sampleBuffer);
+            return total > UINT32_MAX ? 0 : u32(total);
+        }
+        case LC32CMSampleBufferGetSampleSize: {
+            if(call.slotCount != 2) return 0;
+            auto sampleBuffer = SampleBuffer(call);
+            if(!sampleBuffer) return 0;
+            const size_t size = CMSampleBufferGetSampleSize(sampleBuffer,
+                static_cast<CMItemIndex>(int64_t(call.slots[1])));
+            return size > UINT32_MAX ? 0 : u32(size);
+        }
+        case LC32CMSampleBufferGetDuration: {
+            if(call.slotCount != 2 || call.slots[1] > UINT32_MAX) return 0;
+            const u32 output = u32(call.slots[1]);
+            if(!Range(output, sizeof(LC32CoreMediaTime))) return 0;
+            auto sampleBuffer = SampleBuffer(call);
+            const CMTime time = sampleBuffer
+                ? CMSampleBufferGetDuration(sampleBuffer) : kCMTimeInvalid;
+            LC32CoreMediaTime wire = {
+                time.value, time.timescale, time.flags, time.epoch,
+            };
+            return Dynarmic_mem_1write(output, sizeof(wire), (char *)&wire) == 0;
+        }
+        case LC32CMSampleBufferGetDecodeTimeStamp: {
+            if(call.slotCount != 2 || call.slots[1] > UINT32_MAX) return 0;
+            const u32 output = u32(call.slots[1]);
+            if(!Range(output, sizeof(LC32CoreMediaTime))) return 0;
+            auto sampleBuffer = SampleBuffer(call);
+            const CMTime time = sampleBuffer
+                ? CMSampleBufferGetDecodeTimeStamp(sampleBuffer)
+                : kCMTimeInvalid;
+            LC32CoreMediaTime wire = {
+                time.value, time.timescale, time.flags, time.epoch,
+            };
+            return Dynarmic_mem_1write(output, sizeof(wire), (char *)&wire) == 0;
+        }
+        case LC32CMSampleBufferGetFormatDescription: {
+            if(call.slotCount != 1) return 0;
+            auto sampleBuffer = SampleBuffer(call);
+            CMFormatDescriptionRef format = sampleBuffer
+                ? CMSampleBufferGetFormatDescription(sampleBuffer) : nullptr;
+            return format ? [(id)format guest_self] : 0;
+        }
+        case LC32CMSampleBufferDataIsReady: {
+            if(call.slotCount != 1) return 0;
+            auto sampleBuffer = SampleBuffer(call);
+            return sampleBuffer && CMSampleBufferDataIsReady(sampleBuffer) ? 1 : 0;
+        }
+        case LC32CMSampleBufferInvalidate: {
+            if(call.slotCount != 1 || !call.slots[0])
+                return u32(kCMSampleBufferError_RequiredParameterMissing);
+            return u32(CMSampleBufferInvalidate(SampleBuffer(call)));
+        }
+        case LC32CMAudioFormatDescriptionGetStreamBasicDescription: {
+            if(call.slotCount != 2 || call.slots[1] > UINT32_MAX) return 0;
+            const u32 output = u32(call.slots[1]);
+            if(!Range(output, sizeof(AudioStreamBasicDescription))) return 0;
+            auto desc = Object<CMAudioFormatDescriptionRef>(call.slots[0]);
+            const AudioStreamBasicDescription *asbd = desc
+                ? CMAudioFormatDescriptionGetStreamBasicDescription(desc)
+                : nullptr;
+            if(!asbd) return 0;
+            static_assert(sizeof(AudioStreamBasicDescription) == 40);
+            return Dynarmic_mem_1write(output, sizeof(*asbd),
+                (char *)const_cast<AudioStreamBasicDescription *>(asbd)) == 0;
+        }
+        case LC32CMVideoFormatDescriptionGetDimensions: {
+            if(call.slotCount != 2 || call.slots[1] > UINT32_MAX) return 0;
+            const u32 output = u32(call.slots[1]);
+            if(!Range(output, sizeof(CMVideoDimensions))) return 0;
+            auto desc = Object<CMVideoFormatDescriptionRef>(call.slots[0]);
+            const CMVideoDimensions dims = desc
+                ? CMVideoFormatDescriptionGetDimensions(desc)
+                : CMVideoDimensions{0, 0};
+            static_assert(sizeof(CMVideoDimensions) == 8);
+            return Dynarmic_mem_1write(output, sizeof(dims),
+                (char *)const_cast<CMVideoDimensions *>(&dims)) == 0;
+        }
+        case LC32CMFormatDescriptionGetMediaType: {
+            if(call.slotCount != 1) return 0;
+            auto desc = Object<CMFormatDescriptionRef>(call.slots[0]);
+            return desc ? u32(CMFormatDescriptionGetMediaType(desc)) : 0;
+        }
+        case LC32CMFormatDescriptionGetMediaSubType: {
+            if(call.slotCount != 1) return 0;
+            auto desc = Object<CMFormatDescriptionRef>(call.slots[0]);
+            return desc ? u32(CMFormatDescriptionGetMediaSubType(desc)) : 0;
+        }
         default:
             return 0;
     }

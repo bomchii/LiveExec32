@@ -1,5 +1,7 @@
 #import <CoreMedia/CoreMedia.h>
+#import <Foundation/Foundation.h>
 #import <LC32/LC32.h>
+#import <objc/runtime.h>
 #import "LC32CoreMediaBridge.h"
 
 #include <pthread.h>
@@ -98,4 +100,192 @@ CMTime CMSampleBufferGetPresentationTimeStamp(CMSampleBufferRef sampleBuffer) {
     if(!Dispatch(LC32CMSampleBufferGetPresentationTimeStamp, slots, 2))
         return kCMTimeInvalid;
     return (CMTime){time.value, time.timescale, time.flags, time.epoch};
+}
+
+static char LC32BlockBufferDataKey;
+static char LC32AudioFormatASBDKey;
+
+CMBlockBufferRef CMSampleBufferGetDataBuffer(CMSampleBufferRef sbuf) {
+    if(!sbuf) return NULL;
+    const uint64_t slots[] = {Host(sbuf)};
+    // Borrowed reference: do not retain or apply Create/Copy ownership.
+    return (CMBlockBufferRef)(uintptr_t)Dispatch(
+        LC32CMSampleBufferGetDataBuffer, slots, 1);
+}
+
+size_t CMBlockBufferGetDataLength(CMBlockBufferRef theBuffer) {
+    if(!theBuffer) return 0;
+    const uint64_t slots[] = {Host(theBuffer)};
+    return (size_t)Dispatch(LC32CMBlockBufferGetDataLength, slots, 1);
+}
+
+OSStatus CMBlockBufferCopyDataBytes(CMBlockBufferRef theSourceBuffer,
+                                    size_t offsetToData,
+                                    size_t dataLength,
+                                    void *destination) {
+    if(!theSourceBuffer) return kCMBlockBufferStructureAllocationFailedErr;
+    const uint64_t slots[] = {
+        Host(theSourceBuffer),
+        (uint64_t)offsetToData,
+        (uint64_t)dataLength,
+        (uint32_t)(uintptr_t)destination,
+    };
+    return (OSStatus)Dispatch(LC32CMBlockBufferCopyDataBytes, slots, 4);
+}
+
+OSStatus CMBlockBufferGetDataPointer(CMBlockBufferRef theBuffer,
+                                     size_t offset,
+                                     size_t *lengthAtOffsetOut,
+                                     size_t *totalLengthOut,
+                                     char **dataPointerOut) {
+    if(lengthAtOffsetOut) *lengthAtOffsetOut = 0;
+    if(totalLengthOut) *totalLengthOut = 0;
+    if(dataPointerOut) *dataPointerOut = NULL;
+    if(!theBuffer) return kCMBlockBufferStructureAllocationFailedErr;
+
+    const size_t totalLength = CMBlockBufferGetDataLength(theBuffer);
+    if(offset > totalLength) return kCMBlockBufferBadOffsetParameterErr;
+    if(totalLengthOut) *totalLengthOut = totalLength;
+    if(lengthAtOffsetOut) *lengthAtOffsetOut = totalLength - offset;
+    if(!totalLength) return kCMBlockBufferNoErr;
+
+    NSData *cached = nil;
+    @synchronized((id)theBuffer) {
+        cached = objc_getAssociatedObject((id)theBuffer,
+            &LC32BlockBufferDataKey);
+        if(!cached || cached.length != totalLength) {
+            NSMutableData *copy = [NSMutableData dataWithLength:totalLength];
+            if(!copy) return kCMBlockBufferStructureAllocationFailedErr;
+            const OSStatus status = CMBlockBufferCopyDataBytes(
+                theBuffer, 0, totalLength, copy.mutableBytes);
+            if(status != kCMBlockBufferNoErr) return status;
+            objc_setAssociatedObject((id)theBuffer, &LC32BlockBufferDataKey,
+                copy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            cached = copy;
+        }
+    }
+    if(dataPointerOut) *dataPointerOut = (char *)cached.bytes + offset;
+    return kCMBlockBufferNoErr;
+}
+
+Boolean CMBlockBufferIsRangeContiguous(CMBlockBufferRef theBuffer,
+                                       size_t offset,
+                                       size_t length) {
+    if(!theBuffer) return false;
+    const uint64_t slots[] = {
+        Host(theBuffer),
+        (uint64_t)offset,
+        (uint64_t)length,
+    };
+    return Dispatch(LC32CMBlockBufferIsRangeContiguous, slots, 3) != 0;
+}
+
+CMItemCount CMSampleBufferGetNumSamples(CMSampleBufferRef sbuf) {
+    if(!sbuf) return 0;
+    const uint64_t slots[] = {Host(sbuf)};
+    return (CMItemCount)(int32_t)Dispatch(
+        LC32CMSampleBufferGetNumSamples, slots, 1);
+}
+
+size_t CMSampleBufferGetTotalSampleSize(CMSampleBufferRef sbuf) {
+    if(!sbuf) return 0;
+    const uint64_t slots[] = {Host(sbuf)};
+    return (size_t)Dispatch(LC32CMSampleBufferGetTotalSampleSize, slots, 1);
+}
+
+size_t CMSampleBufferGetSampleSize(CMSampleBufferRef sbuf,
+                                   CMItemIndex sampleIndex) {
+    if(!sbuf) return 0;
+    const uint64_t slots[] = {Host(sbuf), (uint64_t)(int64_t)sampleIndex};
+    return (size_t)Dispatch(LC32CMSampleBufferGetSampleSize, slots, 2);
+}
+
+CMTime CMSampleBufferGetDuration(CMSampleBufferRef sbuf) {
+    LC32CoreMediaTime time = {0};
+    const uint64_t slots[] = {
+        Host(sbuf), (uint32_t)(uintptr_t)&time,
+    };
+    if(!Dispatch(LC32CMSampleBufferGetDuration, slots, 2))
+        return kCMTimeInvalid;
+    return (CMTime){time.value, time.timescale, time.flags, time.epoch};
+}
+
+CMTime CMSampleBufferGetDecodeTimeStamp(CMSampleBufferRef sbuf) {
+    LC32CoreMediaTime time = {0};
+    const uint64_t slots[] = {
+        Host(sbuf), (uint32_t)(uintptr_t)&time,
+    };
+    if(!Dispatch(LC32CMSampleBufferGetDecodeTimeStamp, slots, 2))
+        return kCMTimeInvalid;
+    return (CMTime){time.value, time.timescale, time.flags, time.epoch};
+}
+
+CMFormatDescriptionRef CMSampleBufferGetFormatDescription(
+        CMSampleBufferRef sbuf) {
+    if(!sbuf) return NULL;
+    const uint64_t slots[] = {Host(sbuf)};
+    // Borrowed reference: do not retain or apply Create/Copy ownership.
+    return (CMFormatDescriptionRef)(uintptr_t)Dispatch(
+        LC32CMSampleBufferGetFormatDescription, slots, 1);
+}
+
+Boolean CMSampleBufferDataIsReady(CMSampleBufferRef sbuf) {
+    if(!sbuf) return false;
+    const uint64_t slots[] = {Host(sbuf)};
+    return Dispatch(LC32CMSampleBufferDataIsReady, slots, 1) != 0;
+}
+
+OSStatus CMSampleBufferInvalidate(CMSampleBufferRef sbuf) {
+    if(!sbuf) return kCMSampleBufferError_RequiredParameterMissing;
+    const uint64_t slots[] = {Host(sbuf)};
+    return (OSStatus)Dispatch(LC32CMSampleBufferInvalidate, slots, 1);
+}
+
+const AudioStreamBasicDescription *
+CMAudioFormatDescriptionGetStreamBasicDescription(
+        CMAudioFormatDescriptionRef desc) {
+    if(!desc) return NULL;
+    NSData *cached = nil;
+    @synchronized((id)desc) {
+        cached = objc_getAssociatedObject((id)desc, &LC32AudioFormatASBDKey);
+        if(!cached) {
+            AudioStreamBasicDescription asbd = {0};
+            const uint64_t slots[] = {
+                Host(desc), (uint32_t)(uintptr_t)&asbd,
+            };
+            if(!Dispatch(LC32CMAudioFormatDescriptionGetStreamBasicDescription,
+                    slots, 2)) {
+                return NULL;
+            }
+            cached = [NSData dataWithBytes:&asbd length:sizeof(asbd)];
+            if(!cached) return NULL;
+            objc_setAssociatedObject((id)desc, &LC32AudioFormatASBDKey,
+                cached, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    return (const AudioStreamBasicDescription *)cached.bytes;
+}
+
+CMVideoDimensions CMVideoFormatDescriptionGetDimensions(
+        CMVideoFormatDescriptionRef videoDesc) {
+    CMVideoDimensions dims = {0, 0};
+    if(!videoDesc) return dims;
+    const uint64_t slots[] = {
+        Host(videoDesc), (uint32_t)(uintptr_t)&dims,
+    };
+    (void)Dispatch(LC32CMVideoFormatDescriptionGetDimensions, slots, 2);
+    return dims;
+}
+
+CMMediaType CMFormatDescriptionGetMediaType(CMFormatDescriptionRef desc) {
+    if(!desc) return 0;
+    const uint64_t slots[] = {Host(desc)};
+    return (CMMediaType)Dispatch(LC32CMFormatDescriptionGetMediaType, slots, 1);
+}
+
+FourCharCode CMFormatDescriptionGetMediaSubType(CMFormatDescriptionRef desc) {
+    if(!desc) return 0;
+    const uint64_t slots[] = {Host(desc)};
+    return (FourCharCode)Dispatch(
+        LC32CMFormatDescriptionGetMediaSubType, slots, 1);
 }
