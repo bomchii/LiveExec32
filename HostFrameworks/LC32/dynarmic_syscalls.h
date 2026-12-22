@@ -65,6 +65,8 @@ int guest_statfs64(u32 guest_path, u32 guest_buffer);
 int guest_fstatfs64(int fildes, u32 guest_buffer);
 int guest_statfs(u32 guest_path, u32 guest_buffer);
 int guest_fstatfs(int fildes, u32 guest_buffer);
+int guest_getfsstat64(u32 guest_buffer, int bufsize, int flags);
+int guest_getfsstat(u32 guest_buffer, int bufsize, int flags);
 void guest_stat_copy(struct stat *host_buf, struct stat_32 *host_buf_32);
 int guest_msync(u32 guest_addr, size_t len, int flags);
 int guest_getrusage(int who, u32 guest_rusage);
@@ -80,6 +82,9 @@ LC32_DYNARMIC_HIDDEN int guest_kevent(
     int kqueue_descriptor, u32 guest_changes,
     int change_count, u32 guest_events, int event_count,
     u32 guest_timeout);
+int guest_kevent64(int kqueue_descriptor, u32 guest_changes,
+                   int change_count, u32 guest_events, int event_count,
+                   unsigned int flags, u32 guest_timeout);
 int guest_kevent_qos(int kqueue_descriptor, u32 guest_changes,
                      int change_count, u32 guest_events, int event_count,
                      u32 guest_data_out, u32 data_available,

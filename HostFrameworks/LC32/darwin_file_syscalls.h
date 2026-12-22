@@ -51,6 +51,9 @@ ssize_t guest_pwrite(int syscall_number, int fildes,
                      off_t offset);
 
 int guest_aio_read(u32 guest_control_block);
+int guest_aio_write(u32 guest_control_block);
+int guest_aio_suspend(u32 guest_list, int nent, u32 guest_timeout);
+int guest_aio_cancel(int fildes, u32 guest_control_block);
 int guest_aio_error(u32 guest_control_block);
 int guest_aio_return(u32 guest_control_block);
 void ClearGuestAioOperations();

@@ -471,6 +471,13 @@ static bool HandleGuestSysctlByName(
             value, sizeof(value), guest_oldp, guest_oldlenp);
         return true;
     }
+    if (strcmp(name, "kern.usrstack") == 0 ||
+            strcmp(name, "kern.usrstack32") == 0) {
+        const uint32_t value = 0x80100000u;
+        *outResult = WriteGuestSysctlValue(
+            &value, sizeof(value), guest_oldp, guest_oldlenp);
+        return true;
+    }
     if (strcmp(name, "kern.version") == 0) {
         const char value[] =
             "Darwin Kernel Version 16.7.0: Mon Jun 19 20:09:20 PDT 2017; "
@@ -502,6 +509,11 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
             else if(host_name[1] == KERN_OSRELEASE) mappedName = "kern.osrelease";
             else if(host_name[1] == KERN_OSVERSION) mappedName = "kern.osversion";
             else if(host_name[1] == KERN_HOSTNAME) mappedName = "kern.hostname";
+#ifdef KERN_USRSTACK32
+            else if(host_name[1] == KERN_USRSTACK32) mappedName = "kern.usrstack";
+#else
+            else if(host_name[1] == 35) mappedName = "kern.usrstack";
+#endif
         } else if(host_name[0] == CTL_HW) {
             if(host_name[1] == HW_MACHINE) mappedName = "hw.machine";
             else if(host_name[1] == HW_MODEL) mappedName = "hw.model";
@@ -557,7 +569,9 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
      */
     constexpr int GuestCtlKern = 1;
     constexpr int GuestKernProc = 14;
+    constexpr int GuestKernProcAll = 0;
     constexpr int GuestKernProcPid = 1;
+    constexpr int GuestKernProcUid = 3;
     constexpr u32 GuestKinfoProc32Size = 492;
     constexpr size_t GuestExternProcFlagOffset = 16;
     constexpr size_t GuestExternProcStatusOffset = 20;
@@ -565,9 +579,9 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
     constexpr size_t GuestExternProcOriginalParentPidOffset = 28;
     constexpr int GuestProcessFlagLp64 = 0x00000004;
     constexpr int GuestProcessFlagTraced = 0x00000800;
-    if(namelen == 4 && host_name[0] == GuestCtlKern &&
-            host_name[1] == GuestKernProc &&
-            host_name[2] == GuestKernProcPid && !guest_newp && newlen == 0) {
+
+    auto writeTranslatedKinfoProc32 = [&](const int *queryName,
+            u_int queryNamelen, bool emptyResult) -> int {
         if(guest_oldp && !guest_oldlenp) {
             return return_with_carry_direct(EFAULT, true);
         }
@@ -579,10 +593,20 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
             return return_with_carry_direct(EFAULT, true);
         }
 
+        if(emptyResult) {
+            u32 zeroLength = 0;
+            if(guest_oldlenp && Dynarmic_mem_1write(
+                    guest_oldlenp, sizeof(zeroLength),
+                    reinterpret_cast<char *>(&zeroLength)) != 0) {
+                return return_with_carry_direct(EFAULT, true);
+            }
+            return return_with_carry_direct(0, false);
+        }
+
         struct kinfo_proc hostProcess = {};
         size_t hostLength = sizeof(hostProcess);
         const int hostResult = syscallRetCarry(
-            SYS_sysctl, host_name, namelen,
+            SYS_sysctl, queryName, queryNamelen,
             &hostProcess, &hostLength, nullptr, 0, 0);
         if(threadHandle.cpsr->hasCarry()) return hostResult;
 
@@ -624,6 +648,26 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
             return return_with_carry_direct(EFAULT, true);
         }
         return return_with_carry_direct(0, false);
+    };
+
+    if(namelen == 4 && host_name[0] == GuestCtlKern &&
+            host_name[1] == GuestKernProc &&
+            host_name[2] == GuestKernProcPid && !guest_newp && newlen == 0) {
+        return writeTranslatedKinfoProc32(host_name, namelen, false);
+    }
+    if(namelen >= 3 && namelen <= 4 && host_name[0] == GuestCtlKern &&
+            host_name[1] == GuestKernProc &&
+            (host_name[2] == GuestKernProcAll ||
+             (host_name[2] == GuestKernProcUid && namelen == 4)) &&
+            !guest_newp && newlen == 0) {
+        const bool emptyResult = host_name[2] == GuestKernProcUid &&
+            static_cast<uid_t>(host_name[3]) != getuid() &&
+            static_cast<uid_t>(host_name[3]) != geteuid();
+        int selfName[4] = {
+            GuestCtlKern, GuestKernProc, GuestKernProcPid,
+            static_cast<int>(getpid())
+        };
+        return writeTranslatedKinfoProc32(selfName, 4, emptyResult);
     }
 
     GuestSysctlStorage storage;
@@ -2061,7 +2105,7 @@ guest_mach_msg_trap(u32 guest_msg,
             }
             if (Dynarmic_mem_1write(
                     guestPage, sizeof(cpuTicks),
-                    reinterpret_cast<const char *>(cpuTicks.data())) != 0) {
+                    reinterpret_cast<char *>(cpuTicks.data())) != 0) {
                 (void)Dynarmic_munmap(guestPage, DYN_PAGE_SIZE);
                 writeError(KERN_FAILURE);
                 break;
@@ -5311,6 +5355,74 @@ int guest_fstatfs(int fildes, u32 guest_buf) {
     return result;
 }
 
+static int QuerySanitizedRootStatfs64(struct statfs &hostBuf) {
+    hostBuf = {};
+    char hostRoot[PATH_MAX] = {};
+    if (sharedHandle.fs != nullptr &&
+            sharedHandle.fs->pathGuestToHost("/", hostRoot) &&
+            hostRoot[0] != '\0') {
+        if (statfs(hostRoot, &hostBuf) == 0) {
+            strlcpy(hostBuf.f_mntonname, "/", sizeof(hostBuf.f_mntonname));
+            SanitizeGuestStatfs64(hostBuf);
+            return 0;
+        }
+    }
+    if (statfs("/", &hostBuf) != 0) {
+        return errno != 0 ? errno : EIO;
+    }
+    strlcpy(hostBuf.f_mntonname, "/", sizeof(hostBuf.f_mntonname));
+    SanitizeGuestStatfs64(hostBuf);
+    return 0;
+}
+
+int guest_getfsstat64(u32 guest_buf, int bufsize, int flags) {
+    (void)flags;
+    if (guest_buf == 0) {
+        return return_with_carry_direct(1, false);
+    }
+    if (bufsize < 0) {
+        return return_with_carry_direct(EINVAL, true);
+    }
+    if (static_cast<size_t>(bufsize) < sizeof(struct statfs)) {
+        return return_with_carry_direct(0, false);
+    }
+    struct statfs host_buf = {};
+    const int err = QuerySanitizedRootStatfs64(host_buf);
+    if (err != 0) {
+        return return_with_carry_direct(err, true);
+    }
+    if (!write_guest_memory_with_permissions(
+            guest_buf, &host_buf, sizeof(host_buf), PROT_WRITE)) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+    return return_with_carry_direct(1, false);
+}
+
+int guest_getfsstat(u32 guest_buf, int bufsize, int flags) {
+    (void)flags;
+    if (guest_buf == 0) {
+        return return_with_carry_direct(1, false);
+    }
+    if (bufsize < 0) {
+        return return_with_carry_direct(EINVAL, true);
+    }
+    if (static_cast<size_t>(bufsize) < sizeof(Statfs32)) {
+        return return_with_carry_direct(0, false);
+    }
+    struct statfs host_buf = {};
+    const int err = QuerySanitizedRootStatfs64(host_buf);
+    if (err != 0) {
+        return return_with_carry_direct(err, true);
+    }
+    Statfs32 guest_statfs_buf = {};
+    CopyStatfs64ToLegacy32(host_buf, guest_statfs_buf);
+    if (!write_guest_memory_with_permissions(
+            guest_buf, &guest_statfs_buf, sizeof(guest_statfs_buf), PROT_WRITE)) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+    return return_with_carry_direct(1, false);
+}
+
 int guest_msync(u32 guest_addr, size_t len, int flags) {
     (void)flags;
     if (!GuestAddressRangeIsValid32(guest_addr, len)) {
@@ -5711,6 +5823,126 @@ int guest_workq_kernreturn(int options, u32 item, int arg2, int arg3) {
         default:
             return return_with_carry_direct(EINVAL, true);
     }
+}
+
+int guest_kevent64(int kqueueDescriptor, u32 guestChanges,
+        int changeCount, u32 guestEvents, int eventCount,
+        unsigned int flags, u32 guestTimeout) {
+    static_assert(sizeof(struct kevent64_s) == 48,
+        "unexpected Darwin kevent64_s layout");
+
+    changeCount = std::max(changeCount, 0);
+    eventCount = std::max(eventCount, 0);
+    constexpr int MaximumStagedKevents = 4096;
+    if (changeCount > MaximumStagedKevents ||
+            eventCount > MaximumStagedKevents) {
+        return return_with_carry_direct(EINVAL, true);
+    }
+
+    std::vector<struct kevent64_s> changeStorage;
+    std::vector<struct kevent64_s> eventStorage;
+    try {
+        changeStorage.resize(static_cast<size_t>(changeCount));
+        eventStorage.resize(static_cast<size_t>(eventCount));
+    } catch (const std::exception &) {
+        return return_with_carry_direct(ENOMEM, true);
+    }
+
+    if (changeCount != 0 && (guestChanges == 0 ||
+            !read_guest_memory_with_permissions(
+                guestChanges, changeStorage.data(),
+                changeStorage.size() * sizeof(struct kevent64_s),
+                PROT_READ))) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+
+    struct timespec hostTimeout = {};
+    const struct timespec *hostTimeoutPointer = nullptr;
+    if (guestTimeout != 0) {
+        timespec_32 guestTimespec = {};
+        if (!read_guest_memory_with_permissions(
+                guestTimeout, &guestTimespec,
+                sizeof(guestTimespec), PROT_READ)) {
+            return return_with_carry_direct(EFAULT, true);
+        }
+        if (guestTimespec.tv_sec < 0 || guestTimespec.tv_nsec < 0 ||
+                guestTimespec.tv_nsec >= 1000000000) {
+            return return_with_carry_direct(EINVAL, true);
+        }
+        hostTimeout.tv_sec = guestTimespec.tv_sec;
+        hostTimeout.tv_nsec = guestTimespec.tv_nsec;
+        hostTimeoutPointer = &hostTimeout;
+    }
+
+    const bool potentiallyBlocking =
+        eventCount > 0 &&
+        (flags & KEVENT_FLAG_IMMEDIATE) == 0 &&
+        (hostTimeoutPointer == nullptr || hostTimeout.tv_sec != 0 ||
+         hostTimeout.tv_nsec != 0);
+
+    const auto invokeHost = [&](const struct timespec *timeout,
+                                unsigned int callFlags,
+                                bool includeChanges = true) -> int {
+        errno = 0;
+        const int rv = ::kevent64(
+            kqueueDescriptor,
+            includeChanges && changeCount != 0 ? changeStorage.data() : nullptr,
+            includeChanges ? changeCount : 0,
+            eventCount != 0 ? eventStorage.data() : nullptr,
+            eventCount,
+            callFlags,
+            timeout);
+        if (rv < 0) {
+            return return_with_carry_direct(errno != 0 ? errno : EIO, true);
+        }
+        return return_with_carry_direct(rv, false);
+    };
+
+    const auto invokeBlockingHost = [&](bool includeChanges = true) -> int {
+        const bool workqueueMayBlock = NativeGuestWorkqueueIsCurrent();
+        if (workqueueMayBlock) {
+            NativeGuestWorkqueueHostBlockEnter();
+        }
+        const int hostResult = debugger_aware_host_wait(
+            [&] {
+                return invokeHost(hostTimeoutPointer, flags, includeChanges);
+            },
+            return_with_carry_direct(EINTR, true));
+        if (workqueueMayBlock) {
+            NativeGuestWorkqueueHostBlockExit();
+        }
+        return hostResult;
+    };
+
+    int result = 0;
+    if (potentiallyBlocking && GuestThreadCanYieldBeforeBlocking()) {
+        const struct timespec immediate = {};
+        result = invokeHost(&immediate, flags | KEVENT_FLAG_IMMEDIATE, true);
+        if (!threadHandle.cpsr->hasCarry() && result == 0) {
+            if (GuestThreadYieldBeforeBlocking()) {
+                return return_with_carry_direct(EINTR, true);
+            }
+            result = invokeBlockingHost(false);
+        }
+    } else if (potentiallyBlocking) {
+        result = invokeBlockingHost(true);
+    } else {
+        result = invokeHost(hostTimeoutPointer, flags, true);
+    }
+
+    if (threadHandle.cpsr->hasCarry() || result <= 0) {
+        return result;
+    }
+    if (result > eventCount || guestEvents == 0) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+    if (!write_guest_memory_with_permissions(
+            guestEvents, eventStorage.data(),
+            static_cast<size_t>(result) * sizeof(struct kevent64_s),
+            PROT_WRITE)) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+    return result;
 }
 
 int guest_kevent_qos(int kq, u32 changelist, int nchanges,

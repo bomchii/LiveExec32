@@ -188,6 +188,22 @@ for source_dir in \
     framework_names="$framework_names $framework_name"
 done
 
+ensure_compatibility_symlink() {
+    link_path=$1
+    link_target=$2
+    if [ -L "$link_path" ]; then
+        if [ "$(readlink "$link_path")" != "$link_target" ]; then
+            echo "Unexpected compatibility symlink: $link_path" >&2
+            exit 1
+        fi
+    elif [ -e "$link_path" ]; then
+        echo "Refusing to replace non-symlink path: $link_path" >&2
+        exit 1
+    else
+        ln -s "$link_target" "$link_path"
+    fi
+}
+
 for framework_name in $framework_names; do
     source_dir="$REPO_ROOT/GuestFrameworks/$framework_name"
     if [ ! -d "$source_dir" ]; then
@@ -195,12 +211,17 @@ for framework_name in $framework_names; do
     fi
     source_binary="$BUILD_ROOT/$framework_name.framework/$framework_name"
 
+    relative_binary=""
     case "$framework_name" in
         AVFAudio)
             relative_bundle=System/Library/Frameworks/AVFAudio.framework
             ;;
         FileProvider)
             relative_bundle=System/Library/PrivateFrameworks/FileProvider.framework
+            ;;
+        IOKit)
+            relative_bundle=System/Library/Frameworks/IOKit.framework
+            relative_binary="$relative_bundle/Versions/A/$framework_name"
             ;;
         LC32)
             relative_bundle=System/Library/Frameworks/LC32.framework
@@ -209,6 +230,9 @@ for framework_name in $framework_names; do
             relative_bundle="System/Library/Frameworks/$framework_name.framework"
             ;;
     esac
+    if [ -z "$relative_binary" ]; then
+        relative_binary="$relative_bundle/$framework_name"
+    fi
 
     if [ "$framework_name" = LC32 ]; then
         source_plist="$REPO_ROOT/GuestFrameworks/LC32/Info.plist"
@@ -221,9 +245,9 @@ for framework_name in $framework_names; do
         source_plist="$FRAMEWORK_INFO_ROOT/$framework_name.plist"
     fi
 
-    expected_id="/$relative_bundle/$framework_name"
+    expected_id="/$relative_binary"
     destination_bundle="$RAMDISK_ROOT/$relative_bundle"
-    destination_binary="$destination_bundle/$framework_name"
+    destination_binary="$RAMDISK_ROOT/$relative_binary"
 
     if [ ! -f "$source_binary" ]; then
         echo "Missing built framework: $source_binary" >&2
@@ -244,7 +268,7 @@ for framework_name in $framework_names; do
         exit 1
     fi
 
-    install -d -m 0755 "$destination_bundle"
+    install -d -m 0755 "$destination_bundle" "$(dirname "$destination_binary")"
     if [ "$source_plist" != "$destination_bundle/Info.plist" ]; then
         install -m 0644 "$source_plist" "$destination_bundle/Info.plist"
     fi
@@ -256,6 +280,12 @@ for framework_name in $framework_names; do
 
     framework_count=$((framework_count + 1))
 done
+
+iokit_bundle="$RAMDISK_ROOT/System/Library/Frameworks/IOKit.framework"
+if [ -f "$iokit_bundle/Versions/A/IOKit" ]; then
+    ensure_compatibility_symlink "$iokit_bundle/Versions/Current" A
+    ensure_compatibility_symlink "$iokit_bundle/IOKit" Versions/A/IOKit
+fi
 
 avfaudio_link="$RAMDISK_ROOT/System/Library/Frameworks/AVFoundation.framework/libAVFAudio.dylib"
 avfaudio_target=Frameworks/AVFAudio.framework/AVFAudio
@@ -307,22 +337,6 @@ install -m 0644 "$charset_alias_source" "$RAMDISK_ROOT/usr/lib/charset.alias"
 install -d -m 0755 "$RAMDISK_ROOT/usr/local/OpenSourceLicenses"
 install -m 0644 "$libiconv_license_source" \
     "$RAMDISK_ROOT/usr/local/OpenSourceLicenses/libiconv.txt"
-
-ensure_compatibility_symlink() {
-    link_path=$1
-    link_target=$2
-    if [ -L "$link_path" ]; then
-        if [ "$(readlink "$link_path")" != "$link_target" ]; then
-            echo "Unexpected libiconv compatibility symlink: $link_path" >&2
-            exit 1
-        fi
-    elif [ -e "$link_path" ]; then
-        echo "Refusing to replace non-symlink path: $link_path" >&2
-        exit 1
-    else
-        ln -s "$link_target" "$link_path"
-    fi
-}
 
 ensure_compatibility_symlink \
     "$RAMDISK_ROOT/usr/lib/libiconv.2.4.0.dylib" libiconv.2.dylib

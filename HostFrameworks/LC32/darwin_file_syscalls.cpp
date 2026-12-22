@@ -2,6 +2,7 @@
 #include "dynarmic_syscalls.h"
 #include "darwin_file_syscalls.h"
 
+#include <aio.h>
 #include <limits.h>
 #include <poll.h>
 #include <stddef.h>
@@ -49,6 +50,7 @@ static_assert(offsetof(GuestAiocb, fileDescriptor) == 0 &&
 struct GuestAioCompletion {
     int error = EINPROGRESS;
     int32_t result = -1;
+    int fileDescriptor = -1;
 };
 
 std::mutex guestAioOperationsMutex;
@@ -838,7 +840,8 @@ int guest_aio_read(u32 guest_control_block) {
         std::lock_guard<std::mutex> lock(guestAioOperationsMutex);
         try {
             const auto inserted = guestAioOperations.emplace(
-                guest_control_block, GuestAioCompletion{});
+                guest_control_block,
+                GuestAioCompletion{EINPROGRESS, -1, controlBlock.fileDescriptor});
             if (!inserted.second) {
                 return return_with_carry_direct(EAGAIN, true);
             }
@@ -898,6 +901,236 @@ int guest_aio_read(u32 guest_control_block) {
         }
     }
     return return_with_carry_direct(0, false);
+}
+
+int guest_aio_write(u32 guest_control_block) {
+    GuestAiocb controlBlock = {};
+    if (!read_guest_memory_with_permissions(
+            guest_control_block, &controlBlock,
+            sizeof(controlBlock), PROT_READ)) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+
+    if (controlBlock.notificationType != SIGEV_NONE) {
+        return return_with_carry_direct(EINVAL, true);
+    }
+    const off_t offset = GuestAiocbOffset(controlBlock);
+    if (controlBlock.buffer == 0 || offset < 0) {
+        return return_with_carry_direct(EINVAL, true);
+    }
+    if (controlBlock.byteCount > INT_MAX) {
+        return return_with_carry_direct(EINVAL, true);
+    }
+    if (controlBlock.byteCount > LC32MaximumStagedIOBytes) {
+        return return_with_carry_direct(EAGAIN, true);
+    }
+
+    errno = 0;
+    const int descriptorFlags = fcntl(
+        controlBlock.fileDescriptor, F_GETFL);
+    if (descriptorFlags == -1) {
+        return return_with_carry_direct(
+            errno != 0 ? errno : EBADF, true);
+    }
+    if ((descriptorFlags & O_ACCMODE) == O_RDONLY) {
+        return return_with_carry_direct(EBADF, true);
+    }
+    struct stat descriptorStatus = {};
+    if (fstat(controlBlock.fileDescriptor, &descriptorStatus) != 0) {
+        return return_with_carry_direct(
+            errno != 0 ? errno : EBADF, true);
+    }
+    if (S_ISFIFO(descriptorStatus.st_mode) ||
+            S_ISSOCK(descriptorStatus.st_mode)) {
+        return return_with_carry_direct(ESPIPE, true);
+    }
+
+    std::vector<char> buffer;
+    try {
+        buffer.resize(controlBlock.byteCount);
+    } catch (const std::bad_alloc &) {
+        return return_with_carry_direct(EAGAIN, true);
+    }
+    if (controlBlock.byteCount != 0 && !read_guest_memory_with_permissions(
+            controlBlock.buffer, buffer.data(),
+            buffer.size(), PROT_READ)) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(guestAioOperationsMutex);
+        try {
+            const auto inserted = guestAioOperations.emplace(
+                guest_control_block,
+                GuestAioCompletion{EINPROGRESS, -1, controlBlock.fileDescriptor});
+            if (!inserted.second) {
+                return return_with_carry_direct(EAGAIN, true);
+            }
+        } catch (const std::bad_alloc &) {
+            return return_with_carry_direct(EAGAIN, true);
+        }
+    }
+
+    const bool appendMode = (descriptorFlags & O_APPEND) != 0;
+    struct HostResult {
+        ssize_t value;
+        int error;
+    };
+    const bool workqueue_may_block = NativeGuestWorkqueueIsCurrent();
+    if (workqueue_may_block) {
+        NativeGuestWorkqueueHostBlockEnter();
+    }
+    const HostResult hostResult = debugger_aware_host_wait(
+        [&] {
+            errno = 0;
+            const ssize_t value = appendMode
+                ? write(controlBlock.fileDescriptor,
+                    buffer.empty() ? nullptr : buffer.data(),
+                    buffer.size())
+                : pwrite(controlBlock.fileDescriptor,
+                    buffer.empty() ? nullptr : buffer.data(),
+                    buffer.size(), offset);
+            return HostResult{
+                value,
+                value < 0 ? (errno != 0 ? errno : EIO) : 0,
+            };
+        },
+        HostResult{-1, EINTR});
+    if (workqueue_may_block) {
+        NativeGuestWorkqueueHostBlockExit();
+    }
+
+    int completionError = hostResult.error;
+    int32_t completionResult = -1;
+    if (completionError == 0) {
+        if (hostResult.value < 0 || hostResult.value > INT32_MAX) {
+            completionError = EIO;
+        } else {
+            completionResult = static_cast<int32_t>(hostResult.value);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(guestAioOperationsMutex);
+        auto operation = guestAioOperations.find(guest_control_block);
+        if (operation != guestAioOperations.end()) {
+            operation->second.error = completionError;
+            operation->second.result = completionResult;
+        }
+    }
+    return return_with_carry_direct(0, false);
+}
+
+int guest_aio_suspend(u32 guest_list, int nent, u32 guest_timeout) {
+    constexpr int MaximumAioSuspendEntries = 1024;
+    if (nent < 0 || nent > MaximumAioSuspendEntries) {
+        return return_with_carry_direct(EINVAL, true);
+    }
+    if (nent == 0) {
+        return return_with_carry_direct(0, false);
+    }
+
+    bool hasTimeout = false;
+    std::chrono::steady_clock::time_point deadline = {};
+    if (guest_timeout != 0) {
+        timespec_32 guestTimeout = {};
+        if (!read_guest_memory_with_permissions(
+                guest_timeout, &guestTimeout,
+                sizeof(guestTimeout), PROT_READ)) {
+            return return_with_carry_direct(EFAULT, true);
+        }
+        if (guestTimeout.tv_sec < 0 || guestTimeout.tv_nsec < 0 ||
+                guestTimeout.tv_nsec >= 1000000000) {
+            return return_with_carry_direct(EINVAL, true);
+        }
+        hasTimeout = true;
+        deadline = std::chrono::steady_clock::now() +
+            std::chrono::seconds(guestTimeout.tv_sec) +
+            std::chrono::nanoseconds(guestTimeout.tv_nsec);
+    }
+
+    std::vector<u32> entries(static_cast<size_t>(nent), 0);
+    if (!read_guest_memory_with_permissions(
+            guest_list, entries.data(),
+            entries.size() * sizeof(u32), PROT_READ)) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+
+    auto hasInProgressOnly = [&] {
+        std::lock_guard<std::mutex> lock(guestAioOperationsMutex);
+        bool sawInProgress = false;
+        for (u32 entry : entries) {
+            if (entry == 0) {
+                continue;
+            }
+            const auto it = guestAioOperations.find(entry);
+            if (it == guestAioOperations.end()) {
+                return false;
+            }
+            if (it->second.error != EINPROGRESS) {
+                return false;
+            }
+            sawInProgress = true;
+        }
+        return sawInProgress;
+    };
+
+    if (!hasInProgressOnly()) {
+        return return_with_carry_direct(0, false);
+    }
+
+    const bool workqueue_may_block = NativeGuestWorkqueueIsCurrent();
+    if (workqueue_may_block) {
+        NativeGuestWorkqueueHostBlockEnter();
+    }
+    const int waitResult = debugger_aware_host_wait(
+        [&] {
+            while (hasInProgressOnly()) {
+                if (hasTimeout &&
+                        std::chrono::steady_clock::now() >= deadline) {
+                    return return_with_carry_direct(EAGAIN, true);
+                }
+                struct timespec sleepInterval = {0, 1000000};
+                nanosleep(&sleepInterval, nullptr);
+            }
+            return return_with_carry_direct(0, false);
+        },
+        return_with_carry_direct(EINTR, true));
+    if (workqueue_may_block) {
+        NativeGuestWorkqueueHostBlockExit();
+    }
+    return waitResult;
+}
+
+int guest_aio_cancel(int fildes, u32 guest_control_block) {
+    errno = 0;
+    if (fcntl(fildes, F_GETFL) == -1) {
+        return return_with_carry_direct(
+            errno != 0 ? errno : EBADF, true);
+    }
+
+    std::lock_guard<std::mutex> lock(guestAioOperationsMutex);
+    if (guest_control_block != 0) {
+        const auto operation = guestAioOperations.find(guest_control_block);
+        if (operation == guestAioOperations.end()) {
+            return return_with_carry_direct(AIO_ALLDONE, false);
+        }
+        if (operation->second.fileDescriptor != fildes) {
+            return return_with_carry_direct(EINVAL, true);
+        }
+        if (operation->second.error == EINPROGRESS) {
+            return return_with_carry_direct(AIO_NOTCANCELED, false);
+        }
+        return return_with_carry_direct(AIO_ALLDONE, false);
+    }
+
+    for (const auto &entry : guestAioOperations) {
+        if (entry.second.fileDescriptor == fildes &&
+                entry.second.error == EINPROGRESS) {
+            return return_with_carry_direct(AIO_NOTCANCELED, false);
+        }
+    }
+    return return_with_carry_direct(AIO_ALLDONE, false);
 }
 
 int guest_aio_error(u32 guest_control_block) {

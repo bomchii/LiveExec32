@@ -1769,6 +1769,8 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
         LC32ApplyEnvFileIfPresent(
             "/private/var/idroid/lc32-env/" + bundleID + ".env", &envFileKeys);
     }
+    LC32ApplyEnvFileIfPresent(
+        "/private/var/idroid/lc32-env/global.env", &envFileKeys);
     LC32ApplyBuiltInBundleQuirks(bundleID);
 
     /* Publish the executable only after its load commands have populated the
@@ -1889,10 +1891,12 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
         }
     }
     sharedHandle.ucb->MemoryWrite32(commpage + 0x38, memoryLimitBytes); // max memory size
-    // TODO: mach time stuff
-    //sharedHandle.ucb->MemoryWrite64(commpage + 0x40, 0x4141414141414141); // FIXME
-    //sharedHandle.ucb->MemoryWrite64(commpage + 0x80, 0x41414141); // FIXME
-    sharedHandle.ucb->MemoryWrite64(commpage + 0x84, 1); // dev firmware
+    // _COMM_PAGE_TIME_DATA_START (+0x40) stays zeroed from MAP_ANONYMOUS
+    // (nt_generation=0, gtod_generation=0) so libc falls back safely.
+    const uint32_t approxTime = static_cast<uint32_t>(time(nullptr));
+    sharedHandle.ucb->MemoryWrite32(commpage + 0x80, approxTime); // _COMM_PAGE_APPROX_TIME
+    sharedHandle.ucb->MemoryWrite32(commpage + 0x84, 0);          // zero upper word (no overlap with +0x88)
+    sharedHandle.ucb->MemoryWrite8(commpage + 0x88, 0);           // _COMM_PAGE_APPROX_TIME_SUPPORTED = 0
     
     // allocate stack guards and stack buffer for dyld
     constexpr u32 InvalidGuestMapping = static_cast<u32>(-1);

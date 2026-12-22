@@ -2185,6 +2185,7 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                     case SYS_proc_info:
                     case SYS_bsdthread_register:
                     case SYS_guarded_open_dprotected_np:
+                    case SYS_kevent64:
                         spilledWords = 1;
                         break;
                     case SYS_kevent_qos:
@@ -2496,6 +2497,18 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 break;
             case SYS_aio_read:
                 cpu->Regs()[0] = guest_aio_read(cpu->Regs()[0]);
+                break;
+            case SYS_aio_write: // 319
+                cpu->Regs()[0] = guest_aio_write(cpu->Regs()[0]);
+                break;
+            case SYS_aio_suspend: // 315
+                cpu->Regs()[0] = guest_aio_suspend(
+                    cpu->Regs()[0], static_cast<int>(cpu->Regs()[1]),
+                    cpu->Regs()[2]);
+                break;
+            case SYS_aio_cancel: // 316
+                cpu->Regs()[0] = guest_aio_cancel(
+                    static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1]);
                 break;
             case SYS_connect: // 98
             case SYS_connect_nocancel: // 409
@@ -3034,6 +3047,20 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 cpu->Regs()[0] = guest_fstatfs(
                     static_cast<int>(cpu->Regs()[0]), cpu->Regs()[1]);
                 break;
+            case SYS_getfsstat: // 18
+                cpu->Regs()[0] = guest_getfsstat(
+                    cpu->Regs()[0], static_cast<int>(cpu->Regs()[1]),
+                    static_cast<int>(cpu->Regs()[2]));
+                break;
+            case SYS_getfsstat64: // 347
+                cpu->Regs()[0] = guest_getfsstat64(
+                    cpu->Regs()[0], static_cast<int>(cpu->Regs()[1]),
+                    static_cast<int>(cpu->Regs()[2]));
+                break;
+            case SYS_getattrlistbulk: // 461
+                cpu->Regs()[0] =
+                    return_with_carry_direct(ENOTSUP, true);
+                break;
             case SYS_fsgetpath: // 427
                 cpu->Regs()[0] =
                     return_with_carry_direct(ENOTSUP, true);
@@ -3082,6 +3109,14 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                     cpu->Regs()[1], static_cast<int>(cpu->Regs()[2]),
                     cpu->Regs()[3], static_cast<int>(cpu->Regs()[4]),
                     cpu->Regs()[5]);
+                break;
+            case SYS_kevent64: // 369
+                /* r4/r5/r6 hold nevents, flags, and timeout in armv7 SVC ABI. */
+                cpu->Regs()[0] = guest_kevent64(
+                    static_cast<int>(cpu->Regs()[0]),
+                    cpu->Regs()[1], static_cast<int>(cpu->Regs()[2]),
+                    cpu->Regs()[3], static_cast<int>(cpu->Regs()[4]),
+                    cpu->Regs()[5], cpu->Regs()[6]);
                 break;
             case SYS_bsdthread_register:
                 cpu->Regs()[0] = guest_bsdthread_register(cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2], cpu->Regs()[3], cpu->Regs()[4], cpu->Regs()[5] | ((u64)cpu->Regs()[6] << 32));

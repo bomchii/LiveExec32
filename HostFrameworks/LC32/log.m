@@ -44,6 +44,11 @@ __attribute__((constructor)) void logToFileIfNeeded() {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *home = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask]
         .lastObject.path;
+    if(!home.length) {
+        fprintf(stderr, "LC32: WARNING: Documents directory unavailable; continuing with stderr logging.\n");
+        return;
+    }
+    [fm createDirectoryAtPath:home withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *currName = [home stringByAppendingPathComponent:@"LiveExec32.log"];
     NSString *oldName = [home stringByAppendingPathComponent:@"LiveExec32.old.log"];
     [fm removeItemAtPath:oldName error:nil];
@@ -56,7 +61,9 @@ __attribute__((constructor)) void logToFileIfNeeded() {
     NSFileHandle *file = [NSFileHandle fileHandleForWritingAtPath:currName];
 
     if(!file) {
-        assert(0 && "Failed to open LiveExec32.log. Check oslog for more details.");
+        fprintf(stderr, "LC32: WARNING: Failed to open %s; continuing with stderr logging.\n",
+            currName.UTF8String ?: "LiveExec32.log");
+        return;
     }
 
     setvbuf(stdout, 0, _IOLBF, 0); // make stdout line-buffered
