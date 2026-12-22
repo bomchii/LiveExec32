@@ -36,6 +36,7 @@ _LC32InvokeHostMessageIndirect:
 .global _LC32InvokeHostMessageFloat
 .global _LC32InvokeHostMessageDouble
 .global _LC32InvokeHostMessageTwoDoubles
+.global _LC32InvokeHostMessageThreeDoubles
 .global _LC32InvokeHostMessageTwoU64
 .global _LC32InvokeHostMessageFourDoubles
 .global _LC32InvokeHostMessageSixDoubles
@@ -43,6 +44,7 @@ _LC32InvokeHostMessageInteger:
 _LC32InvokeHostMessageFloat:
 _LC32InvokeHostMessageDouble:
 _LC32InvokeHostMessageTwoDoubles:
+_LC32InvokeHostMessageThreeDoubles:
 _LC32InvokeHostMessageTwoU64:
 _LC32InvokeHostMessageFourDoubles:
 _LC32InvokeHostMessageSixDoubles:

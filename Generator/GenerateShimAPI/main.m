@@ -1675,6 +1675,69 @@ static BOOL LC32ValidateFrameworkMap(NSDictionary *frameworkMap,
     return YES;
 }
 
+static BOOL LC32ShouldSkipAutoHostFrameworkLoader(NSString *frameworkName) {
+    static NSSet<NSString *> *skipSet = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        skipSet = [[NSSet alloc] initWithArray:@[
+            @"AdSupport",
+            @"AddressBook",
+            @"AddressBookUI",
+            @"AssetsLibrary",
+            @"CoreBluetooth",
+            @"EventKit",
+            @"FileProvider",
+            @"IOKit",
+            @"LC32",
+            @"NewsstandKit",
+            @"Photos",
+            @"Social",
+            @"Twitter",
+            @"iAd",
+            @"CoreFoundation",
+            @"Foundation",
+            @"UIKit",
+            @"CoreGraphics",
+            @"QuartzCore",
+            @"OpenGLES",
+            @"AudioToolbox",
+            @"OpenAL",
+            @"CFNetwork",
+            @"Security",
+            @"GameKit",
+            @"CoreMedia",
+            @"CoreVideo",
+            @"CoreText",
+            @"ImageIO",
+            @"Accelerate",
+        ]];
+    });
+    return [skipSet containsObject:frameworkName];
+}
+
+static BOOL LC32WriteHostFrameworkLoader(NSString *frameworkName,
+                                         NSString *outputPath,
+                                         NSError **error) {
+    if(LC32ShouldSkipAutoHostFrameworkLoader(frameworkName)) {
+        return YES;
+    }
+    NSString *source = [NSString stringWithFormat:
+        @"// Generated file\n"
+         "#import <LC32/LC32.h>\n"
+         "\n"
+         "__attribute__((constructor))\n"
+         "static void LC32AutoLoadHostFramework(void) {\n"
+         "    (void)LC32LoadHostFramework(\"%@\");\n"
+         "}\n",
+        frameworkName];
+    NSString *filePath =
+        [outputPath stringByAppendingPathComponent:@"LC32HostFrameworkLoader.m"];
+    return [source writeToFile:filePath
+                    atomically:YES
+                      encoding:NSUTF8StringEncoding
+                         error:error];
+}
+
 static BOOL LC32WriteClass(ClassBuilder *classBuilder,
                            NSString *outputPath,
                            NSError **error) {
@@ -1927,6 +1990,21 @@ int main(int argc, char **argv) {
                         }
                         [createdFrameworks addObject:destinationFramework];
                         frameworkCount++;
+
+                        error = nil;
+                        if(![NSFileManager.defaultManager
+                                fileExistsAtPath:[outputPath
+                                    stringByAppendingPathComponent:
+                                        @"LC32HostFrameworkLoader.m"]] &&
+                           !LC32WriteHostFrameworkLoader(
+                               destinationFramework, outputPath, &error)) {
+                            fprintf(stderr,
+                                    "Could not write host framework loader "
+                                    "for %s: %s\n",
+                                    destinationFramework.UTF8String,
+                                    error.localizedDescription.UTF8String);
+                            writeFailureCount++;
+                        }
                     }
 
                     NSDictionary *methodSignatures = classes[className];

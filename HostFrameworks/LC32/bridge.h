@@ -23,6 +23,14 @@ typedef struct LC32_SixDoubles {
     double value[6];
 } TEMP_SixDoubles;
 
+typedef struct {
+    double first, second, third;
+} LC32HostMessageThreeDoubles;
+
+struct LC32HostMessageInvocation;
+LC32HostMessageThreeDoubles LC32InvokeHostMessageThreeDoubles(
+    const struct LC32HostMessageInvocation *invocation);
+
 void LC32_objc_msgSend_stret(/* LC32_stret stret, SEL sel, ... */);
 void LC32_objc_msgSendSuper_stret(/* LC32_stret stret, SEL sel, ... */);
 

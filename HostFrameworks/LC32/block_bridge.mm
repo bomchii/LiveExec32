@@ -33,7 +33,21 @@ constexpr u32 BlockHasCopyDispose = 1U << 25;
 constexpr u32 BlockHasSignature = 1U << 30;
 constexpr size_t MaxLogicalArguments = 5;
 constexpr size_t MaxHostArgumentSlots = 8;
-constexpr size_t MaxGuestArgumentWords = 16;
+constexpr size_t MaxGuestArgumentWords = 32;
+
+struct LC32CMTime24 {
+    int64_t value;
+    int32_t timescale;
+    uint32_t flags;
+    int64_t epoch;
+};
+static_assert(sizeof(LC32CMTime24) == 24, "unexpected CMTime size");
+static_assert(offsetof(LC32CMTime24, timescale) == 8,
+              "unexpected CMTime timescale offset");
+static_assert(offsetof(LC32CMTime24, flags) == 12,
+              "unexpected CMTime flags offset");
+static_assert(offsetof(LC32CMTime24, epoch) == 16,
+              "unexpected CMTime epoch offset");
 
 static pthread_once_t GuestBlockTraceOnce = PTHREAD_ONCE_INIT;
 static bool GuestBlockTraceIsEnabled;
@@ -60,13 +74,16 @@ enum class BlockValueKind : uint32_t {
     Unsigned64 = LC32GuestBlockValueUnsigned64,
     Range = LC32GuestBlockValueRange,
     CharPointer = LC32GuestBlockValueCharPointer,
-    // Host-direct-only indirect pointer encodings. These are not part of the
-    // fixed LC32GuestBlockCallbackDescriptor guest-executor ABI.
+    // Host-direct-only encodings. These are not part of the fixed
+    // LC32GuestBlockCallbackDescriptor guest-executor ABI.
     ObjectPointer = 100,
     Signed32Pointer = 101,
     Unsigned32Pointer = 102,
     Signed64Pointer = 103,
     Unsigned64Pointer = 104,
+    Float = 105,
+    Double = 106,
+    CMTime = 107,
 };
 
 static bool IsPointerValueKind(BlockValueKind kind) {
@@ -83,17 +100,14 @@ static bool IsPointerValueKind(BlockValueKind kind) {
     }
 }
 
-static bool IsHostOnlyPointerKind(BlockValueKind kind) {
-    switch(kind) {
-        case BlockValueKind::ObjectPointer:
-        case BlockValueKind::Signed32Pointer:
-        case BlockValueKind::Unsigned32Pointer:
-        case BlockValueKind::Signed64Pointer:
-        case BlockValueKind::Unsigned64Pointer:
-            return true;
-        default:
-            return false;
-    }
+static bool IsHostOnlyValueKind(BlockValueKind kind) {
+    return static_cast<uint32_t>(kind) >= 100;
+}
+
+static bool IsFloatingOrCMTimeKind(BlockValueKind kind) {
+    return kind == BlockValueKind::Float ||
+           kind == BlockValueKind::Double ||
+           kind == BlockValueKind::CMTime;
 }
 
 struct BlockSignature {
@@ -247,6 +261,21 @@ static bool ConsumeRangeType(const char *&cursor) {
     return false;
 }
 
+static bool ConsumeCMTimeType(const char *&cursor) {
+    static constexpr const char *Encodings[] = {
+        "{?=qiIq}",
+        "{CMTime=qiIq}",
+    };
+    for(const char *encoding : Encodings) {
+        const size_t length = strlen(encoding);
+        if(strncmp(cursor, encoding, length) == 0) {
+            cursor += length;
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool ConsumeValueType(const char *&cursor, bool allowVoid,
                              BlockValueKind &kind) {
     SkipQualifiers(cursor);
@@ -289,6 +318,14 @@ static bool ConsumeValueType(const char *&cursor, bool allowVoid,
             return true;
         case 'Q':
             kind = BlockValueKind::Unsigned64;
+            cursor++;
+            return true;
+        case 'f':
+            kind = BlockValueKind::Float;
+            cursor++;
+            return true;
+        case 'd':
+            kind = BlockValueKind::Double;
             cursor++;
             return true;
         case '*':
@@ -336,9 +373,15 @@ static bool ConsumeValueType(const char *&cursor, bool allowVoid,
             }
         }
         case '{':
-            if(!ConsumeRangeType(cursor)) return false;
-            kind = BlockValueKind::Range;
-            return true;
+            if(ConsumeRangeType(cursor)) {
+                kind = BlockValueKind::Range;
+                return true;
+            }
+            if(ConsumeCMTimeType(cursor)) {
+                kind = BlockValueKind::CMTime;
+                return true;
+            }
+            return false;
         default:
             return false;
     }
@@ -461,6 +504,19 @@ public:
         }
     }
 
+    bool AllocateReturnBuffer(u32 size, u32 &guestPointer) {
+        if(!size || (size % sizeof(u64)) != 0) return false;
+        u32 &stackPointer = threadHandle.jit->Regs()[Reg::SP];
+        stackPointer -= size;
+        std::array<char, sizeof(LC32CMTime24)> zeros = {};
+        if(size > zeros.size() ||
+           Dynarmic_mem_1write(stackPointer, size, zeros.data()) != 0) {
+            return false;
+        }
+        guestPointer = stackPointer;
+        return true;
+    }
+
     bool Add(BlockValueKind kind, void *hostPointer, u32 &guestPointer) {
         if(!hostPointer) {
             guestPointer = 0;
@@ -555,10 +611,13 @@ static u64 NormalizeGuestResult(BlockValueKind kind, u64 result) {
             return static_cast<u64>(static_cast<int64_t>(
                 static_cast<int32_t>(result)));
         case BlockValueKind::Unsigned32:
+        case BlockValueKind::Float:
             return static_cast<u32>(result);
         case BlockValueKind::Signed64:
         case BlockValueKind::Unsigned64:
+        case BlockValueKind::Double:
             return result;
+        case BlockValueKind::CMTime:
         case BlockValueKind::Range:
         case BlockValueKind::CharPointer:
         case BlockValueKind::ObjectPointer:
@@ -704,21 +763,48 @@ static u32 CompleteTypedGuestBlock(u32 guestDescriptor) {
 }
 
 static u64 InvokeGuestBlockDirect(const GuestBlockContext &context,
-                                  const u64 *hostArguments) {
+                                  const u64 *hostArguments,
+                                  LC32CMTime24 *structResult = nullptr) {
     std::array<u32, MaxGuestArgumentWords> guestArguments = {};
-    size_t guestWordCount = 1;
+    size_t guestWordCount = 0;
     size_t hostSlot = 0;
-    guestArguments[0] = context.block;
     GuestPointerStorage pointerStorage;
+    const bool returnsCMTime =
+        context.signature.result == BlockValueKind::CMTime;
+    u32 sretGuestPointer = 0;
+    if(returnsCMTime) {
+        // On Darwin ARM32, 24-byte non-HFA struct returns use a hidden sret
+        // pointer in r0, shifting the block pointer to r1.
+        if(!pointerStorage.AllocateReturnBuffer(
+                sizeof(LC32CMTime24), sretGuestPointer)) {
+            return 0;
+        }
+        guestArguments[guestWordCount++] = sretGuestPointer;
+    }
+    guestArguments[guestWordCount++] = context.block;
 
     for(size_t index = 0; index < context.signature.argumentCount; index++) {
         const BlockValueKind kind = context.signature.arguments[index];
+        // Darwin ARM32 softfp aligns 64-bit scalars/doubles/CMTime to 4 bytes
+        // and passes them consecutively across r0-r3 and the stack.
         if(kind == BlockValueKind::Signed64 ||
-           kind == BlockValueKind::Unsigned64) {
+           kind == BlockValueKind::Unsigned64 ||
+           kind == BlockValueKind::Double) {
             if(guestWordCount + 2 > guestArguments.size()) return 0;
             const u64 value = hostArguments[hostSlot++];
             guestArguments[guestWordCount++] = static_cast<u32>(value);
             guestArguments[guestWordCount++] = static_cast<u32>(value >> 32);
+            continue;
+        }
+        if(kind == BlockValueKind::CMTime) {
+            constexpr size_t timeWords = sizeof(LC32CMTime24) / sizeof(u32);
+            if(guestWordCount + timeWords > guestArguments.size()) return 0;
+            const LC32CMTime24 *timeValue = reinterpret_cast<const LC32CMTime24 *>(
+                static_cast<uintptr_t>(hostArguments[hostSlot++]));
+            if(!timeValue) return 0;
+            memcpy(&guestArguments[guestWordCount], timeValue,
+                   sizeof(LC32CMTime24));
+            guestWordCount += timeWords;
             continue;
         }
         if(kind == BlockValueKind::Range) {
@@ -751,6 +837,7 @@ static u64 InvokeGuestBlockDirect(const GuestBlockContext &context,
             case BlockValueKind::SignedChar:
             case BlockValueKind::Signed32:
             case BlockValueKind::Unsigned32:
+            case BlockValueKind::Float:
                 value = static_cast<u32>(hostArguments[hostSlot++]);
                 break;
             case BlockValueKind::CharPointer:
@@ -772,20 +859,41 @@ static u64 InvokeGuestBlockDirect(const GuestBlockContext &context,
 
     const bool returns64 =
         context.signature.result == BlockValueKind::Signed64 ||
-        context.signature.result == BlockValueKind::Unsigned64;
+        context.signature.result == BlockValueKind::Unsigned64 ||
+        context.signature.result == BlockValueKind::Double;
     const u64 result = LC32InvokeGuestC(
         context.literal.invoke, returns64,
         static_cast<int>(guestWordCount), guestArguments.data());
+    if(returnsCMTime) {
+        if(structResult) {
+            LC32CMTime24 value = {};
+            if(Dynarmic_mem_1read(sretGuestPointer, sizeof(value),
+                    reinterpret_cast<char *>(&value)) == 0) {
+                *structResult = value;
+            }
+        }
+        return 0;
+    }
     return NormalizeGuestResult(context.signature.result, result);
 }
 
 static u64 InvokeGuestBlock(const GuestBlockContext &context,
-                            const u64 *hostArguments) {
+                            const u64 *hostArguments,
+                            LC32CMTime24 *structResult = nullptr) {
     TraceGuestBlockInvocation("invoke", context, hostArguments);
     if(Dynarmic_guest_thread_is_registered()) {
-        const u64 result = InvokeGuestBlockDirect(context, hostArguments);
+        const u64 result = InvokeGuestBlockDirect(
+            context, hostArguments, structResult);
         TraceGuestBlockInvocation("return", context, nullptr, result);
         return result;
+    }
+
+    if(IsHostOnlyValueKind(context.signature.result)) {
+        fprintf(stderr,
+            "LC32: guest block 0x%x with host-direct-only return signature "
+            "%s cannot execute on an unregistered host thread\n",
+            context.block, context.encoding);
+        return 0;
     }
 
     LC32GuestBlockCallbackDescriptor descriptor = {};
@@ -799,9 +907,9 @@ static u64 InvokeGuestBlock(const GuestBlockContext &context,
     size_t hostSlot = 0;
     for(size_t index = 0; index < context.signature.argumentCount; index++) {
         const BlockValueKind kind = context.signature.arguments[index];
-        if(IsHostOnlyPointerKind(kind)) {
+        if(IsHostOnlyValueKind(kind)) {
             fprintf(stderr,
-                "LC32: guest block 0x%x with indirect pointer signature %s "
+                "LC32: guest block 0x%x with host-direct-only signature %s "
                 "cannot execute on an unregistered host thread\n",
                 context.block, context.encoding);
             return 0;
@@ -904,8 +1012,231 @@ static u64 InvokeGuestBlock(const GuestBlockContext &context,
     return result;
 }
 
+static inline u64 PackFloatBits(float value) {
+    uint32_t bits = 0;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+static inline float UnpackFloatBits(u64 bits) {
+    const uint32_t low = static_cast<uint32_t>(bits);
+    float value = 0.0f;
+    memcpy(&value, &low, sizeof(value));
+    return value;
+}
+
+static inline u64 PackDoubleBits(double value) {
+    u64 bits = 0;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+static inline double UnpackDoubleBits(u64 bits) {
+    double value = 0.0;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static inline u64 PackCMTimePointer(const LC32CMTime24 *value) {
+    return static_cast<u64>(reinterpret_cast<uintptr_t>(value));
+}
+
+static bool SignatureUsesFloatingOrCMTime(const BlockSignature &signature) {
+    if(IsFloatingOrCMTimeKind(signature.result)) return true;
+    for(size_t index = 0; index < signature.argumentCount; index++) {
+        if(IsFloatingOrCMTimeKind(signature.arguments[index])) return true;
+    }
+    return false;
+}
+
+static char SignatureTypeCode(BlockValueKind kind) {
+    switch(kind) {
+        case BlockValueKind::Float: return 'F';
+        case BlockValueKind::Double: return 'D';
+        case BlockValueKind::CMTime: return 'T';
+        case BlockValueKind::Range: return 'R';
+        default: return 'I';
+    }
+}
+
+static id CreateTypedHostBlock(std::shared_ptr<GuestBlockContext> context) {
+    // Emit exact ARM64 Objective-C block literals for signatures containing
+    // float/double/CMTime so Clang uses the matching s/d/x/x8 registers
+    // without touching block invoke pointers (PAC-safe).
+    const BlockSignature &sig = context->signature;
+    char shape[16] = {};
+    size_t pos = 0;
+    shape[pos++] = SignatureTypeCode(sig.result);
+    shape[pos++] = ':';
+    for(size_t index = 0; index < sig.argumentCount; index++) {
+        shape[pos++] = SignatureTypeCode(sig.arguments[index]);
+    }
+    shape[pos] = '\0';
+
+    // Return void / integer / object / pointer (x0)
+    if(!strcmp(shape, "I:F"))
+        return [^u64(float a0) { const u64 args[] = {PackFloatBits(a0)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:D"))
+        return [^u64(double a0) { const u64 args[] = {PackDoubleBits(a0)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:T"))
+        return [^u64(LC32CMTime24 a0) { const u64 args[] = {PackCMTimePointer(&a0)}; return InvokeGuestBlock(*context, args); } copy];
+
+    if(!strcmp(shape, "I:FF"))
+        return [^u64(float a0, float a1) { const u64 args[] = {PackFloatBits(a0), PackFloatBits(a1)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:DD"))
+        return [^u64(double a0, double a1) { const u64 args[] = {PackDoubleBits(a0), PackDoubleBits(a1)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:FD"))
+        return [^u64(float a0, double a1) { const u64 args[] = {PackFloatBits(a0), PackDoubleBits(a1)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:DF"))
+        return [^u64(double a0, float a1) { const u64 args[] = {PackDoubleBits(a0), PackFloatBits(a1)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IF"))
+        return [^u64(u64 a0, float a1) { const u64 args[] = {a0, PackFloatBits(a1)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:ID"))
+        return [^u64(u64 a0, double a1) { const u64 args[] = {a0, PackDoubleBits(a1)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:FI"))
+        return [^u64(float a0, u64 a1) { const u64 args[] = {PackFloatBits(a0), a1}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:DI"))
+        return [^u64(double a0, u64 a1) { const u64 args[] = {PackDoubleBits(a0), a1}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:TI"))
+        return [^u64(LC32CMTime24 a0, u64 a1) { const u64 args[] = {PackCMTimePointer(&a0), a1}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IT"))
+        return [^u64(u64 a0, LC32CMTime24 a1) { const u64 args[] = {a0, PackCMTimePointer(&a1)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:TT"))
+        return [^u64(LC32CMTime24 a0, LC32CMTime24 a1) { const u64 args[] = {PackCMTimePointer(&a0), PackCMTimePointer(&a1)}; return InvokeGuestBlock(*context, args); } copy];
+
+    if(!strcmp(shape, "I:FFF"))
+        return [^u64(float a0, float a1, float a2) { const u64 args[] = {PackFloatBits(a0), PackFloatBits(a1), PackFloatBits(a2)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:DDD"))
+        return [^u64(double a0, double a1, double a2) { const u64 args[] = {PackDoubleBits(a0), PackDoubleBits(a1), PackDoubleBits(a2)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IFF"))
+        return [^u64(u64 a0, float a1, float a2) { const u64 args[] = {a0, PackFloatBits(a1), PackFloatBits(a2)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IDD"))
+        return [^u64(u64 a0, double a1, double a2) { const u64 args[] = {a0, PackDoubleBits(a1), PackDoubleBits(a2)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IFI"))
+        return [^u64(u64 a0, float a1, u64 a2) { const u64 args[] = {a0, PackFloatBits(a1), a2}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IDI"))
+        return [^u64(u64 a0, double a1, u64 a2) { const u64 args[] = {a0, PackDoubleBits(a1), a2}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IIF"))
+        return [^u64(u64 a0, u64 a1, float a2) { const u64 args[] = {a0, a1, PackFloatBits(a2)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IID"))
+        return [^u64(u64 a0, u64 a1, double a2) { const u64 args[] = {a0, a1, PackDoubleBits(a2)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:FII"))
+        return [^u64(float a0, u64 a1, u64 a2) { const u64 args[] = {PackFloatBits(a0), a1, a2}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:DII"))
+        return [^u64(double a0, u64 a1, u64 a2) { const u64 args[] = {PackDoubleBits(a0), a1, a2}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:TII"))
+        return [^u64(LC32CMTime24 a0, u64 a1, u64 a2) { const u64 args[] = {PackCMTimePointer(&a0), a1, a2}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:ITI"))
+        return [^u64(u64 a0, LC32CMTime24 a1, u64 a2) { const u64 args[] = {a0, PackCMTimePointer(&a1), a2}; return InvokeGuestBlock(*context, args); } copy];
+
+    if(!strcmp(shape, "I:FFFF"))
+        return [^u64(float a0, float a1, float a2, float a3) { const u64 args[] = {PackFloatBits(a0), PackFloatBits(a1), PackFloatBits(a2), PackFloatBits(a3)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:DDDD"))
+        return [^u64(double a0, double a1, double a2, double a3) { const u64 args[] = {PackDoubleBits(a0), PackDoubleBits(a1), PackDoubleBits(a2), PackDoubleBits(a3)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IIFF"))
+        return [^u64(u64 a0, u64 a1, float a2, float a3) { const u64 args[] = {a0, a1, PackFloatBits(a2), PackFloatBits(a3)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IIDD"))
+        return [^u64(u64 a0, u64 a1, double a2, double a3) { const u64 args[] = {a0, a1, PackDoubleBits(a2), PackDoubleBits(a3)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IIFI"))
+        return [^u64(u64 a0, u64 a1, float a2, u64 a3) { const u64 args[] = {a0, a1, PackFloatBits(a2), a3}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IIDI"))
+        return [^u64(u64 a0, u64 a1, double a2, u64 a3) { const u64 args[] = {a0, a1, PackDoubleBits(a2), a3}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IFII"))
+        return [^u64(u64 a0, float a1, u64 a2, u64 a3) { const u64 args[] = {a0, PackFloatBits(a1), a2, a3}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IDII"))
+        return [^u64(u64 a0, double a1, u64 a2, u64 a3) { const u64 args[] = {a0, PackDoubleBits(a1), a2, a3}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IFFI"))
+        return [^u64(u64 a0, float a1, float a2, u64 a3) { const u64 args[] = {a0, PackFloatBits(a1), PackFloatBits(a2), a3}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IDDI"))
+        return [^u64(u64 a0, double a1, double a2, u64 a3) { const u64 args[] = {a0, PackDoubleBits(a1), PackDoubleBits(a2), a3}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IIIF"))
+        return [^u64(u64 a0, u64 a1, u64 a2, float a3) { const u64 args[] = {a0, a1, a2, PackFloatBits(a3)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IIID"))
+        return [^u64(u64 a0, u64 a1, u64 a2, double a3) { const u64 args[] = {a0, a1, a2, PackDoubleBits(a3)}; return InvokeGuestBlock(*context, args); } copy];
+
+    // AVAssetImageGenerator -generateCGImagesAsynchronouslyForTimes:completionHandler:
+    if(!strcmp(shape, "I:TITII"))
+        return [^u64(LC32CMTime24 a0, u64 a1, LC32CMTime24 a2, u64 a3, u64 a4) {
+            const u64 args[] = {PackCMTimePointer(&a0), a1, PackCMTimePointer(&a2), a3, a4};
+            return InvokeGuestBlock(*context, args);
+        } copy];
+
+    // Return float (s0)
+    if(!strcmp(shape, "F:"))
+        return [^float { return UnpackFloatBits(InvokeGuestBlock(*context, nullptr)); } copy];
+    if(!strcmp(shape, "F:F"))
+        return [^float(float a0) { const u64 args[] = {PackFloatBits(a0)}; return UnpackFloatBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "F:D"))
+        return [^float(double a0) { const u64 args[] = {PackDoubleBits(a0)}; return UnpackFloatBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "F:I"))
+        return [^float(u64 a0) { const u64 args[] = {a0}; return UnpackFloatBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "F:FF"))
+        return [^float(float a0, float a1) { const u64 args[] = {PackFloatBits(a0), PackFloatBits(a1)}; return UnpackFloatBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "F:IF"))
+        return [^float(u64 a0, float a1) { const u64 args[] = {a0, PackFloatBits(a1)}; return UnpackFloatBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "F:FI"))
+        return [^float(float a0, u64 a1) { const u64 args[] = {PackFloatBits(a0), a1}; return UnpackFloatBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "F:II"))
+        return [^float(u64 a0, u64 a1) { const u64 args[] = {a0, a1}; return UnpackFloatBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "F:FFF"))
+        return [^float(float a0, float a1, float a2) { const u64 args[] = {PackFloatBits(a0), PackFloatBits(a1), PackFloatBits(a2)}; return UnpackFloatBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "F:IFF"))
+        return [^float(u64 a0, float a1, float a2) { const u64 args[] = {a0, PackFloatBits(a1), PackFloatBits(a2)}; return UnpackFloatBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "F:FFFF"))
+        return [^float(float a0, float a1, float a2, float a3) { const u64 args[] = {PackFloatBits(a0), PackFloatBits(a1), PackFloatBits(a2), PackFloatBits(a3)}; return UnpackFloatBits(InvokeGuestBlock(*context, args)); } copy];
+
+    // Return double (d0)
+    if(!strcmp(shape, "D:"))
+        return [^double { return UnpackDoubleBits(InvokeGuestBlock(*context, nullptr)); } copy];
+    if(!strcmp(shape, "D:D"))
+        return [^double(double a0) { const u64 args[] = {PackDoubleBits(a0)}; return UnpackDoubleBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "D:F"))
+        return [^double(float a0) { const u64 args[] = {PackFloatBits(a0)}; return UnpackDoubleBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "D:I"))
+        return [^double(u64 a0) { const u64 args[] = {a0}; return UnpackDoubleBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "D:DD"))
+        return [^double(double a0, double a1) { const u64 args[] = {PackDoubleBits(a0), PackDoubleBits(a1)}; return UnpackDoubleBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "D:ID"))
+        return [^double(u64 a0, double a1) { const u64 args[] = {a0, PackDoubleBits(a1)}; return UnpackDoubleBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "D:DI"))
+        return [^double(double a0, u64 a1) { const u64 args[] = {PackDoubleBits(a0), a1}; return UnpackDoubleBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "D:II"))
+        return [^double(u64 a0, u64 a1) { const u64 args[] = {a0, a1}; return UnpackDoubleBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "D:DDD"))
+        return [^double(double a0, double a1, double a2) { const u64 args[] = {PackDoubleBits(a0), PackDoubleBits(a1), PackDoubleBits(a2)}; return UnpackDoubleBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "D:IDD"))
+        return [^double(u64 a0, double a1, double a2) { const u64 args[] = {a0, PackDoubleBits(a1), PackDoubleBits(a2)}; return UnpackDoubleBits(InvokeGuestBlock(*context, args)); } copy];
+    if(!strcmp(shape, "D:DDDD"))
+        return [^double(double a0, double a1, double a2, double a3) { const u64 args[] = {PackDoubleBits(a0), PackDoubleBits(a1), PackDoubleBits(a2), PackDoubleBits(a3)}; return UnpackDoubleBits(InvokeGuestBlock(*context, args)); } copy];
+
+    // Return CMTime (x8 indirect return)
+    if(!strcmp(shape, "T:"))
+        return [^LC32CMTime24 { LC32CMTime24 ret = {}; (void)InvokeGuestBlock(*context, nullptr, &ret); return ret; } copy];
+    if(!strcmp(shape, "T:T"))
+        return [^LC32CMTime24(LC32CMTime24 a0) { LC32CMTime24 ret = {}; const u64 args[] = {PackCMTimePointer(&a0)}; (void)InvokeGuestBlock(*context, args, &ret); return ret; } copy];
+    if(!strcmp(shape, "T:I"))
+        return [^LC32CMTime24(u64 a0) { LC32CMTime24 ret = {}; const u64 args[] = {a0}; (void)InvokeGuestBlock(*context, args, &ret); return ret; } copy];
+    if(!strcmp(shape, "T:D"))
+        return [^LC32CMTime24(double a0) { LC32CMTime24 ret = {}; const u64 args[] = {PackDoubleBits(a0)}; (void)InvokeGuestBlock(*context, args, &ret); return ret; } copy];
+    if(!strcmp(shape, "T:TI"))
+        return [^LC32CMTime24(LC32CMTime24 a0, u64 a1) { LC32CMTime24 ret = {}; const u64 args[] = {PackCMTimePointer(&a0), a1}; (void)InvokeGuestBlock(*context, args, &ret); return ret; } copy];
+    if(!strcmp(shape, "T:IT"))
+        return [^LC32CMTime24(u64 a0, LC32CMTime24 a1) { LC32CMTime24 ret = {}; const u64 args[] = {a0, PackCMTimePointer(&a1)}; (void)InvokeGuestBlock(*context, args, &ret); return ret; } copy];
+    if(!strcmp(shape, "T:TT"))
+        return [^LC32CMTime24(LC32CMTime24 a0, LC32CMTime24 a1) { LC32CMTime24 ret = {}; const u64 args[] = {PackCMTimePointer(&a0), PackCMTimePointer(&a1)}; (void)InvokeGuestBlock(*context, args, &ret); return ret; } copy];
+
+    fprintf(stderr,
+        "LC32: unsupported guest block float/double/CMTime shape %s (%s) "
+        "at 0x%x\n",
+        shape, context->encoding, context->block);
+    return nil;
+}
+
 static id CreateRawHostBlock(
         std::shared_ptr<GuestBlockContext> context) {
+    if(SignatureUsesFloatingOrCMTime(context->signature)) {
+        return CreateTypedHostBlock(context);
+    }
     id nativeBlock = nil;
     switch(context->signature.hostArgumentSlots) {
         case 0: {

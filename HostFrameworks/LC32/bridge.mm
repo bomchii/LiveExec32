@@ -3371,6 +3371,15 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                     (char *)&result);
                 break;
             }
+            case sizeof(LC32HostMessageThreeDoubles): {
+                LC32GuestHostCallQuiescence quiescence;
+                const LC32HostMessageThreeDoubles result =
+                    LC32InvokeHostMessageThreeDoubles(&invocation);
+                quiescence.finish();
+                (void)Dynarmic_mem_1write(structPtr, sizeof(result),
+                    (char *)&result);
+                break;
+            }
             case sizeof(LC32HostMessageFourDoubles): {
                 LC32GuestHostCallQuiescence quiescence;
                 const LC32HostMessageFourDoubles result =
