@@ -10,6 +10,32 @@ static void LC32RegisterLegacyClass(const char *name, Class superclass) {
     if (cls) objc_registerClassPair(cls);
 }
 
+@interface LC32FallbackSearchDisplayController : NSObject
+@end
+
+@implementation LC32FallbackSearchDisplayController
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    (void)coder;
+    return [self init];
+}
+- (instancetype)initWithSearchBar:(UISearchBar *)searchBar
+               contentsController:(UIViewController *)viewController {
+    (void)searchBar;
+    (void)viewController;
+    return [self init];
+}
+- (BOOL)isActive {
+    return NO;
+}
+- (void)setActive:(BOOL)visible {
+    (void)visible;
+}
+- (void)setActive:(BOOL)visible animated:(BOOL)animated {
+    (void)visible;
+    (void)animated;
+}
+@end
+
 @implementation LC32LegacyNibClasses
 + (void)load {
     // Older nibs name these removed UIKit subclasses directly. UINibDecoder
@@ -20,5 +46,7 @@ static void LC32RegisterLegacyClass(const char *name, Class superclass) {
     LC32RegisterLegacyClass("UIThreePartButton", UIButton.class);
     LC32RegisterLegacyClass("UIPushButton", UIButton.class);
     LC32RegisterLegacyClass("UIScroller", UIScrollView.class);
+    LC32RegisterLegacyClass("UISearchDisplayController",
+                            LC32FallbackSearchDisplayController.class);
 }
 @end

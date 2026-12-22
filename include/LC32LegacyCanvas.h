@@ -164,7 +164,7 @@ static inline LC32LegacyIPadCanvasKind LC32BundleLegacyIPadCanvasKind(
     if(families.supportsPad && !families.supportsPhone) {
         return LC32LegacyIPadCanvasDeclared;
     }
-    if(!families.supportsPad || !families.supportsPhone || sdkVersion == 0 ||
+    if(!families.supportsPad || !families.supportsPhone ||
             sdkVersion >= 0x00080000) {
         return LC32LegacyIPadCanvasNone;
     }
@@ -251,13 +251,19 @@ static inline BOOL LC32BundleDeclaresStableLandscapeSide(NSBundle *bundle) {
         orientations = [info objectForKey:
             @"UISupportedInterfaceOrientations"];
     }
-    if([orientations count] != 1) return NO;
+    const NSUInteger count = [orientations count];
+    if(count != 1 && count != 2) return NO;
 
-    NSString *onlyOrientation = [orientations firstObject];
-    return [onlyOrientation isEqualToString:
-                @"UIInterfaceOrientationLandscapeLeft"] ||
-           [onlyOrientation isEqualToString:
-                @"UIInterfaceOrientationLandscapeRight"];
+    for(id orientation in orientations) {
+        if(![orientation isKindOfClass:NSString.class]) return NO;
+        if(![orientation isEqualToString:
+                @"UIInterfaceOrientationLandscapeLeft"] &&
+           ![orientation isEqualToString:
+                @"UIInterfaceOrientationLandscapeRight"]) {
+            return NO;
+        }
+    }
+    return YES;
 }
 
 static inline BOOL LC32BundleUsesFixedLandscapeIPadCanvas(

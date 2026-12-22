@@ -1131,6 +1131,25 @@ void LC32RestoreLegacyDirectWindowSublayerTransform(
         nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+bool LC32LegacyCanvasFitEnabled(void) {
+    const char *env = getenv("LC32_LEGACY_CANVAS_FIT");
+    return !(env && env[0] != '\0' && strcmp(env, "0") == 0);
+}
+
+bool LC32IsLegacyPortraitDrawableSize(CGSize size) {
+    constexpr CGFloat epsilon = 0.5;
+    return fabs(size.width - 320) < epsilon &&
+           (fabs(size.height - 480) < epsilon ||
+            fabs(size.height - 568) < epsilon);
+}
+
+bool LC32IsLegacyLandscapeDrawableSize(CGSize size) {
+    constexpr CGFloat epsilon = 0.5;
+    return fabs(size.height - 320) < epsilon &&
+           (fabs(size.width - 480) < epsilon ||
+            fabs(size.width - 568) < epsilon);
+}
+
 bool LC32LegacyLayerPreservesPortraitCanvas(CALayer *layer) {
     const CGRect bounds = layer.bounds;
     const CGPoint position = layer.position;
@@ -1138,8 +1157,7 @@ bool LC32LegacyLayerPreservesPortraitCanvas(CALayer *layer) {
     constexpr CGFloat epsilon = 0.5;
     return fabs(bounds.origin.x) < epsilon &&
         fabs(bounds.origin.y) < epsilon &&
-        fabs(bounds.size.width - 320) < epsilon &&
-        fabs(bounds.size.height - 480) < epsilon &&
+        LC32IsLegacyPortraitDrawableSize(bounds.size) &&
         fabs(position.x - anchor.x * bounds.size.width) < epsilon &&
         fabs(position.y - anchor.y * bounds.size.height) < epsilon &&
         CATransform3DIsIdentity(layer.transform) &&
@@ -1376,14 +1394,21 @@ bool LC32ReconcileRootlessWindowPlacement(
 }
 
 void LC32FitRootlessWindowPlacement(UIWindow *window, CALayer *layer) {
-    /* Do not resize the guest window: its local 480x320 bounds and every
-     * locked 320x480 drawable must survive. Moving/scaling the native window
+    /* Do not resize the guest window: its local 480x320/568x320 bounds and
+     * every locked drawable must survive. Moving/scaling the native window
      * also keeps UIKit hit-testing aligned with the visible content, unlike
      * drawing enlarged sublayers beyond the original window hit region. */
+    if(!LC32LegacyCanvasFitEnabled()) {
+        LC32ReconcileRootlessWindowPlacement(window, layer, true);
+        return;
+    }
     const CGRect bounds = layer.bounds;
     const CGPoint anchor = layer.anchorPoint;
-    if(LC32ObjectUsesGuestClass(window) || !window.windowScene ||
-            !CGRectEqualToRect(bounds, CGRectMake(0, 0, 480, 320)) ||
+    constexpr CGFloat epsilon = 0.5;
+    if(!window.windowScene ||
+            fabs(bounds.origin.x) >= epsilon ||
+            fabs(bounds.origin.y) >= epsilon ||
+            !LC32IsLegacyLandscapeDrawableSize(bounds.size) ||
             !CGPointEqualToPoint(anchor, CGPointMake(0.5, 0.5))) {
         LC32ReconcileRootlessWindowPlacement(window, layer, true);
         return;
@@ -1443,6 +1468,12 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
     NSValue *savedTransform = objc_getAssociatedObject(
         window, LC32LegacyDirectWindowSublayerTransformKey);
     CALayer *windowLayer = LC32NativeViewLayer(window);
+    if(!LC32LegacyCanvasFitEnabled()) {
+        LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
+        LC32RestoreLegacyDirectWindowSublayerTransform(
+            window, windowLayer, savedTransform);
+        return false;
+    }
     UIViewController *nativeRoot = LC32NativeWindowRootViewController(window);
     const bool rootlessPhoneCanvas = LC32WindowUsesRootlessPhoneCanvas(window);
     if(rootlessPhoneCanvas) LC32PreserveRootlessRendererAutoresizing(window);
@@ -1522,35 +1553,57 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
 
     Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
     CALayer *portraitRenderer = nil;
+    CALayer *landscapeRenderer = nil;
     if(rootlessPhoneCanvas && eaglLayerClass) {
         unsigned remainingLayers = 1024;
         for(CALayer *layer in windowLayer.sublayers) {
             if(!LC32FindLegacyNestedPortraitRenderer(layer, eaglLayerClass,
                     true, 0, remainingLayers, portraitRenderer)) {
-                LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
-                LC32RestoreLegacyDirectWindowSublayerTransform(
-                    window, windowLayer, savedTransform);
-                return true;
+                portraitRenderer = nil;
+                break;
+            }
+        }
+        if(!portraitRenderer) {
+            for(CALayer *layer in windowLayer.sublayers) {
+                if([layer isKindOfClass:eaglLayerClass]) {
+                    const CGRect bounds = layer.bounds;
+                    if(LC32IsLegacyLandscapeDrawableSize(bounds.size)) {
+                        if(landscapeRenderer) {
+                            LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
+                            LC32RestoreLegacyDirectWindowSublayerTransform(
+                                window, windowLayer, savedTransform);
+                            return true;
+                        }
+                        landscapeRenderer = layer;
+                    }
+                }
             }
         }
     } else {
         for(CALayer *layer in windowLayer.sublayers) {
             if(eaglLayerClass && [layer isKindOfClass:eaglLayerClass]) {
                 const CGRect bounds = layer.bounds;
-                if(fabs(bounds.size.width - 320) < 0.5 &&
-                        fabs(bounds.size.height - 480) < 0.5) {
+                if(LC32IsLegacyPortraitDrawableSize(bounds.size)) {
                     if(portraitRenderer) {
                         LC32RestoreLegacyDirectWindowSublayerTransform(
                             window, windowLayer, savedTransform);
                         return true;
                     }
                     portraitRenderer = layer;
+                } else if(LC32IsLegacyLandscapeDrawableSize(bounds.size)) {
+                    if(landscapeRenderer) {
+                        LC32RestoreLegacyDirectWindowSublayerTransform(
+                            window, windowLayer, savedTransform);
+                        return true;
+                    }
+                    landscapeRenderer = layer;
                 }
             }
         }
     }
-    if(!portraitRenderer || !LC32TransformNearlyEquals(
-            portraitRenderer.affineTransform,
+    CALayer *targetRenderer = portraitRenderer ?: landscapeRenderer;
+    if(!targetRenderer || !LC32TransformNearlyEquals(
+            targetRenderer.affineTransform,
             CGAffineTransformIdentity)) {
         LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
         LC32RestoreLegacyDirectWindowSublayerTransform(
@@ -1558,19 +1611,31 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
         return true;
     }
 
-    const UIInterfaceOrientation orientation =
-        rootlessPhoneCanvas ? LC32LegacyTargetOrientation(nativeRoot)
-                            : LC32GuestInterfacePolicy().preferredOrientation;
-    CGFloat angle;
-    if(orientation == UIInterfaceOrientationLandscapeLeft) {
-        angle = M_PI_2;
-    } else if(orientation == UIInterfaceOrientationLandscapeRight) {
-        angle = -M_PI_2;
-    } else {
-        LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
-        LC32RestoreLegacyDirectWindowSublayerTransform(
-            window, windowLayer, savedTransform);
-        return true;
+    const bool isPortraitDrawable = portraitRenderer != nil;
+    CGFloat angle = 0;
+    if(isPortraitDrawable) {
+        UIInterfaceOrientation orientation =
+            rootlessPhoneCanvas ? LC32LegacyTargetOrientation(nativeRoot)
+                                : LC32GuestInterfacePolicy().preferredOrientation;
+        if(!UIInterfaceOrientationIsLandscape(orientation)) {
+            const UIInterfaceOrientationMask declared =
+                LC32GuestInterfacePolicy().declaredOrientations;
+            const UIInterfaceOrientation fallback =
+                LC32FirstOrientationInMask(declared);
+            if(UIInterfaceOrientationIsLandscape(fallback)) {
+                orientation = fallback;
+            }
+        }
+        if(orientation == UIInterfaceOrientationLandscapeLeft) {
+            angle = M_PI_2;
+        } else if(orientation == UIInterfaceOrientationLandscapeRight) {
+            angle = -M_PI_2;
+        } else {
+            LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
+            LC32RestoreLegacyDirectWindowSublayerTransform(
+                window, windowLayer, savedTransform);
+            return true;
+        }
     }
 
     if(!savedTransform) {
@@ -1583,8 +1648,10 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
             savedTransform, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
-    constexpr CGSize logicalSize = {320, 480};
-    const CGSize turnedSize = {logicalSize.height, logicalSize.width};
+    const CGSize logicalSize = targetRenderer.bounds.size;
+    const CGSize turnedSize = isPortraitDrawable
+        ? CGSizeMake(logicalSize.height, logicalSize.width)
+        : logicalSize;
     const CGFloat scale = MIN(
         windowBounds.size.width / turnedSize.width,
         windowBounds.size.height / turnedSize.height);
@@ -3784,6 +3851,12 @@ u32 LC32_UIKit_UIImagePNGRepresentation(u32 imageLow, u32 imageHigh, u32) {
     return data ? data.guest_self : 0;
 }
 
+static BOOL LC32HostHasUsageDescription(NSString *key) {
+    id description = [NSBundle.mainBundle objectForInfoDictionaryKey:key];
+    return [description isKindOfClass:NSString.class] &&
+           [(NSString *)description length] > 0;
+}
+
 void LC32_UIKit_UIImageWriteToSavedPhotosAlbum(
         u32 imageLow, u32 imageHigh, u32 sp) {
     UIImage *image = reinterpret_cast<UIImage *>(static_cast<uintptr_t>(
@@ -3800,7 +3873,32 @@ void LC32_UIKit_UIImageWriteToSavedPhotosAlbum(
             << 32)));
     void *contextInfo = reinterpret_cast<void *>(static_cast<uintptr_t>(
         Dynarmic_current_user_callbacks()->MemoryRead32(sp + 16)));
-    if(image) UIImageWriteToSavedPhotosAlbum(
+    if(!image) return;
+    if(!LC32HostHasUsageDescription(@"NSPhotoLibraryAddUsageDescription") &&
+       !LC32HostHasUsageDescription(@"NSPhotoLibraryUsageDescription")) {
+        if(completionTarget && completionSelector &&
+                [completionTarget respondsToSelector:completionSelector]) {
+            UIImage *retainedImage = [image retain];
+            id retainedTarget = [completionTarget retain];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSError *error = [NSError errorWithDomain:NSCocoaErrorDomain
+                                                     code:NSFileWriteNoPermissionError
+                                                 userInfo:@{
+                    NSLocalizedDescriptionKey:
+                        @"Photo library access is unavailable"
+                }];
+                if([retainedTarget respondsToSelector:completionSelector]) {
+                    using Callback = void (*)(id, SEL, UIImage *, NSError *, void *);
+                    ((Callback)objc_msgSend)(retainedTarget, completionSelector,
+                        retainedImage, error, contextInfo);
+                }
+                [retainedTarget release];
+                [retainedImage release];
+            });
+        }
+        return;
+    }
+    UIImageWriteToSavedPhotosAlbum(
         image, completionTarget, completionSelector, contextInfo);
 }
 

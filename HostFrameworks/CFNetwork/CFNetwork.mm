@@ -178,8 +178,7 @@ void LC32ConfigureLegacyAppTransportSecurity(
             strcasecmp(overrideValue, "false") != 0 &&
             strcasecmp(overrideValue, "no") != 0;
         if((overridePresent && !overrideEnabled) ||
-           (!overrideEnabled &&
-            (guestSDKVersion == 0 || guestSDKVersion >= 0x00090000))) {
+           (!overrideEnabled && guestSDKVersion >= 0x00090000)) {
             return;
         }
 

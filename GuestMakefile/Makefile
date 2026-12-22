@@ -121,6 +121,11 @@ Accelerate_LDFLAGS = \
   -compatibility_version 1.0.0 \
   -current_version 4.0.0
 
+AVFoundation_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/AVFoundation/AVCaptureDevice.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/AVFoundation/AVCaptureSession.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/AVFoundation/AVCaptureDeviceInput.m, \
+  $(call framework_sources,AVFoundation))
 AVFoundation_LDFLAGS = \
   -compatibility_version 1.0.0 \
   -current_version 2.0.0 \
@@ -265,6 +270,14 @@ NewsstandKit_FILES = $(filter-out \
   $(GENERATED_FRAMEWORKS_ROOT)/NewsstandKit/NKIssue.m \
   $(GENERATED_FRAMEWORKS_ROOT)/NewsstandKit/NKAssetDownload.m, \
   $(call framework_sources,NewsstandKit))
+
+CoreLocation_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/CoreLocation/CLLocationManager.m, \
+  $(call framework_sources,CoreLocation))
+
+Photos_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/Photos/PHPhotoLibrary.m, \
+  $(call framework_sources,Photos))
 
 # These SDK headers require ARC for weak Objective-C properties.
 MapKit_CFLAGS = -fobjc-arc

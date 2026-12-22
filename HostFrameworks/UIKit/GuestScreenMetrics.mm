@@ -6,6 +6,8 @@
 #if LC32_UIKIT_COMPATIBILITY
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 @interface UIScreenMode (LC32ScreenMetricsPrivate)
 - (CGSize)_sizeWithLevel:(NSInteger)level;
@@ -32,13 +34,30 @@ CGFloat NativeScale(UIScreen *screen) {
     return ((CGFloat (*)(id, SEL))LC32NativeHostMethod(screen, selector))(screen, selector);
 }
 
+CGFloat EnvScreenScaleOverride() {
+    const char *env = getenv("LC32_SCREEN_SCALE");
+    if(!env || env[0] == '\0') return 0;
+    if(strcmp(env, "1") == 0 || strcmp(env, "1.0") == 0) return 1.0;
+    if(strcmp(env, "2") == 0 || strcmp(env, "2.0") == 0) return 2.0;
+    return 0;
+}
+
+bool Allow3xScale() {
+    const char *env = getenv("LC32_ALLOW_3X_SCALE");
+    return env && env[0] != '\0' && strcmp(env, "1") == 0;
+}
+
 CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
     // New UIKit has removed the caller-sensitive application-scale API.
-    // Preserve the pre-iOS-8 main-display contract (before 3x displays), not
-    // a game-specific scale or resolution. External screens remain native.
-    constexpr CGFloat legacyMaximumScale = 2;
-    return usesLegacyMetrics && std::isfinite(nativeScale) && nativeScale > legacyMaximumScale &&
-        screen == UIScreen.mainScreen ? legacyMaximumScale : nativeScale;
+    // Preserve the pre-3x main-display contract (at most 2x unless explicitly
+    // opted in with LC32_ALLOW_3X_SCALE=1), and honor LC32_SCREEN_SCALE
+    // overrides (1 or 2). External screens remain native.
+    if(screen != UIScreen.mainScreen) return nativeScale;
+    const CGFloat overrideScale = EnvScreenScaleOverride();
+    if(overrideScale > 0) return overrideScale;
+    constexpr CGFloat legacyMaximumScale = 2.0;
+    return !Allow3xScale() && std::isfinite(nativeScale) &&
+        nativeScale > legacyMaximumScale ? legacyMaximumScale : nativeScale;
 }
 }
 
@@ -46,19 +65,23 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
 - (CGSize)lc32_guestScreenModeSize {
     UIScreen *main = UIScreen.mainScreen;
     LC32ClassicScreenGeometry saved;
-    if(self == main.currentMode && LC32GetClassicScreenGeometry(main, &saved)) return saved.modeSize;
-    if(!usesLegacyMetrics) {
-        const SEL selector = @selector(size);
-        return ((CGSize (*)(id, SEL))LC32NativeHostMethod(self, selector))(self, selector);
+    if(self == main.currentMode && LC32GetClassicScreenGeometry(main, &saved)) {
+        CGSize size = saved.modeSize;
+        const CGFloat targetScale = LegacyScale(main, saved.scale);
+        if(saved.scale > 0 && std::isfinite(saved.scale) && targetScale != saved.scale) {
+            const CGFloat ratio = targetScale / saved.scale;
+            size.width *= ratio;
+            size.height *= ratio;
+        }
+        return size;
     }
-    if(!hasApplicationModeSize) {
+    if(!usesLegacyMetrics || !hasApplicationModeSize) {
         const SEL selector = @selector(size);
         CGSize size = ((CGSize (*)(id, SEL))LC32NativeHostMethod(self, selector))(self, selector);
-        UIScreen *screen = UIScreen.mainScreen;
-        if(self != screen.currentMode && ![screen.availableModes containsObject:self]) return size;
-        const CGFloat nativeScale = NativeScale(screen);
-        const CGFloat scale = LegacyScale(screen, nativeScale);
-        if(nativeScale > 0 && std::isfinite(nativeScale)) {
+        if(self != main.currentMode && ![main.availableModes containsObject:self]) return size;
+        const CGFloat nativeScale = NativeScale(main);
+        const CGFloat scale = LegacyScale(main, nativeScale);
+        if(nativeScale > 0 && std::isfinite(nativeScale) && scale != nativeScale) {
             const CGFloat ratio = scale / nativeScale;
             size.width *= ratio;
             size.height *= ratio;
@@ -71,22 +94,44 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
     // pixels to a guest whose Classic Mode canvas is defined at 2x.
     const SEL selector = @selector(_sizeWithLevel:);
     using Getter = CGSize (*)(id, SEL, NSInteger);
-    return ((Getter)LC32NativeHostMethod(self, selector))(self, selector, 0);
+    CGSize size = ((Getter)LC32NativeHostMethod(self, selector))(self, selector, 0);
+    if(self == main.currentMode || [main.availableModes containsObject:self]) {
+        const CGFloat nativeScale = NativeScale(main);
+        const CGFloat targetScale = LegacyScale(main, nativeScale);
+        const SEL sizeSel = @selector(size);
+        const CGSize nativeSize = ((CGSize (*)(id, SEL))LC32NativeHostMethod(self, sizeSel))(
+            self, sizeSel);
+        if(nativeSize.width > 0 && size.width > 0 &&
+                std::isfinite(nativeSize.width) && std::isfinite(size.width) &&
+                nativeScale > 0 && std::isfinite(nativeScale)) {
+            const CGFloat currentScale = nativeScale * (size.width / nativeSize.width);
+            if(targetScale != currentScale &&
+                    (EnvScreenScaleOverride() > 0 || (!Allow3xScale() && currentScale > 2.0))) {
+                const CGFloat ratio = targetScale / currentScale;
+                size.width *= ratio;
+                size.height *= ratio;
+            }
+        }
+    }
+    return size;
 }
 @end
 
 @implementation UIScreen (LC32GuestScreenMetrics)
 - (CGFloat)lc32_guestScreenScale {
     LC32ClassicScreenGeometry saved;
-    if(LC32GetClassicScreenGeometry(self, &saved)) return saved.scale;
+    if(LC32GetClassicScreenGeometry(self, &saved)) {
+        return LegacyScale(self, saved.scale);
+    }
     const CGFloat scale = NativeScale(self);
-    if(!usesLegacyMetrics) return scale;
-    if(!hasApplicationModeSize) return LegacyScale(self, scale);
+    if(!usesLegacyMetrics || !hasApplicationModeSize) {
+        return LegacyScale(self, scale);
+    }
     const SEL modeSelector = @selector(currentMode);
     using ModeGetter = UIScreenMode *(*)(id, SEL);
     UIScreenMode *mode = ((ModeGetter)LC32NativeHostMethod(self, modeSelector))(
         self, modeSelector);
-    if(!mode) return scale;
+    if(!mode) return LegacyScale(self, scale);
 
     // Read both unadapted getters from this same native image, so their
     // caller-dependent scale cancels. Do not derive pixels from window bounds
@@ -99,13 +144,16 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
     const CGSize appSize = [mode lc32_guestScreenModeSize];
     if(nativeSize.width <= 0 || appSize.width <= 0 ||
             !std::isfinite(nativeSize.width) || !std::isfinite(appSize.width))
-        return scale;
-    return scale * (appSize.width / nativeSize.width);
+        return LegacyScale(self, scale);
+    return LegacyScale(self, scale * (appSize.width / nativeSize.width));
 }
 - (CGFloat)lc32_guestScreenNativeScale {
     LC32ClassicScreenGeometry saved;
-    if(usesLegacyMetrics || LC32GetClassicScreenGeometry(self, &saved))
+    const CGFloat nativeScale = NativeScale(self);
+    if(usesLegacyMetrics || LC32GetClassicScreenGeometry(self, &saved) ||
+            LegacyScale(self, nativeScale) != nativeScale) {
         return [self lc32_guestScreenScale];
+    }
     const SEL selector = @selector(nativeScale);
     return ((CGFloat (*)(id, SEL))LC32NativeHostMethod(self, selector))(self, selector);
 }
@@ -114,8 +162,11 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
     auto nativeGetter = (CGRect (*)(id, SEL))LC32NativeHostMethod(self, selector);
     LC32ClassicScreenGeometry saved;
     if(LC32GetClassicScreenGeometry(self, &saved)) {
-        const CGFloat mw = saved.modeSize.width;
-        const CGFloat mh = saved.modeSize.height;
+        const CGFloat targetScale = LegacyScale(self, saved.scale);
+        const CGFloat ratio = (saved.scale > 0 && std::isfinite(saved.scale) &&
+            targetScale != saved.scale) ? (targetScale / saved.scale) : 1.0;
+        const CGFloat mw = saved.modeSize.width * ratio;
+        const CGFloat mh = saved.modeSize.height * ratio;
         if(mw > 0 && mh > 0 && std::isfinite(mw) && std::isfinite(mh)) {
             const CGFloat w = std::min(mw, mh);
             const CGFloat h = std::max(mw, mh);
@@ -124,11 +175,11 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
         return nativeGetter(self, selector);
     }
     const CGRect nativeBounds = nativeGetter(self, selector);
-    if(!usesLegacyMetrics) return nativeBounds;
     const CGFloat nativeScale = NativeScale(self);
     const CGFloat guestScale = [self lc32_guestScreenScale];
     if(nativeScale > 0 && std::isfinite(nativeScale) &&
-            guestScale > 0 && std::isfinite(guestScale)) {
+            guestScale > 0 && std::isfinite(guestScale) &&
+            (usesLegacyMetrics || guestScale != nativeScale)) {
         const CGFloat ratio = guestScale / nativeScale;
         return CGRectMake(nativeBounds.origin.x * ratio,
             nativeBounds.origin.y * ratio,
