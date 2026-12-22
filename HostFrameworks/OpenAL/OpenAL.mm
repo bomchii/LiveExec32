@@ -1,4 +1,5 @@
 @import Darwin;
+@import Foundation;
 @import OpenAL;
 
 #include "bridge.h"
@@ -48,6 +49,19 @@ std::unordered_map<void *, uint32_t> gDeviceTokens;
 std::unordered_map<void *, uint32_t> gContextTokens;
 std::atomic<uint32_t> gSilentCurrentContextToken{0};
 std::atomic<double> gFallbackMixerOutputRate{44100.0};
+
+static bool HasMicrophoneUsageDescription() {
+    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+    id description = info[@"NSMicrophoneUsageDescription"];
+    if ([description isKindOfClass:NSString.class] &&
+        [(NSString *)description length] > 0) {
+        return true;
+    }
+    id localized = [NSBundle.mainBundle
+        objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"];
+    return [localized isKindOfClass:NSString.class] &&
+           [(NSString *)localized length] > 0;
+}
 
 static bool UseSilentSimulatorContext() {
 #if TARGET_OS_SIMULATOR
@@ -863,6 +877,8 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
                 if(UseSilentSimulatorContext()) {
                     std::lock_guard<std::mutex> lock(gSilentMutex);
                     gSilentContexts.erase(token);
+                } else if (alcGetCurrentContext() == context) {
+                    alcMakeContextCurrent(nullptr);
                 }
                 alcDestroyContext(context);
                 ForgetHandle(token, HandleKind::Context);
@@ -989,6 +1005,10 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
             break;
         }
         case LC32_OPENAL_OP_alcCaptureOpenDevice: {
+            if (!HasMicrophoneUsageDescription()) {
+                w[0] = 0;
+                break;
+            }
             std::string name;
             const bool hasName = w[0] != 0;
             if (!ReadGuestCString(w[0], &name, true)) {

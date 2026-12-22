@@ -4,6 +4,7 @@
 #include "bridge.h"
 #include "../../GuestFrameworks/AudioToolbox/LC32AudioToolboxBridge.h"
 
+#include <dlfcn.h>
 #include <objc/message.h>
 #include <array>
 #include <atomic>
@@ -1231,6 +1232,146 @@ OSStatus nativeAudioSessionInitializationStatus =
     kAudioSessionInitializationError;
 std::atomic<u32> otherMixableAudioShouldDuck{0};
 
+struct AudioSessionInterruptionListenerEntry {
+    u32 guestCallback = 0;
+    u32 guestThunk = 0;
+    u32 guestClientData = 0;
+};
+
+struct AudioSessionPropertyListenerEntry {
+    AudioSessionPropertyID propertyID = 0;
+    u32 guestCallback = 0;
+    u32 guestThunk = 0;
+    u32 guestClientData = 0;
+};
+
+std::mutex audioSessionListenersMutex;
+AudioSessionInterruptionListenerEntry audioSessionInterruptionListener;
+std::vector<AudioSessionPropertyListenerEntry> audioSessionPropertyListeners;
+std::once_flag audioSessionObserverOnce;
+
+void DispatchAudioSessionInterruptionNotification(NSNotification *notification) {
+    AudioSessionInterruptionListenerEntry entry;
+    {
+        std::lock_guard<std::mutex> lock(audioSessionListenersMutex);
+        entry = audioSessionInterruptionListener;
+    }
+    if(!entry.guestCallback || !entry.guestThunk) return;
+    u32 state = kAudioSessionBeginInterruption;
+    NSDictionary *info = notification.userInfo;
+    if(info) {
+        static NSString *typeKey = nil;
+        static dispatch_once_t keyOnce;
+        dispatch_once(&keyOnce, ^{
+            id *sym = reinterpret_cast<id *>(
+                dlsym(RTLD_DEFAULT, "AVAudioSessionInterruptionTypeKey"));
+            typeKey = (sym && *sym) ? (NSString *)*sym
+                                    : @"AVAudioSessionInterruptionTypeKey";
+        });
+        id value = info[typeKey];
+        if([value respondsToSelector:@selector(unsignedIntegerValue)]) {
+            const NSUInteger rawType =
+                reinterpret_cast<NSUInteger (*)(id, SEL)>(objc_msgSend)(
+                    value, @selector(unsignedIntegerValue));
+            state = (rawType == 0)
+                ? kAudioSessionEndInterruption
+                : kAudioSessionBeginInterruption;
+        }
+    }
+    const u32 arguments[] = {
+        entry.guestCallback,
+        entry.guestClientData,
+        state,
+    };
+    (void)InvokeGuestAudioQueueFunction(
+        entry.guestThunk, arguments,
+        sizeof(arguments) / sizeof(arguments[0]));
+}
+
+void DispatchAudioSessionRouteChangeNotification(NSNotification *) {
+    std::vector<AudioSessionPropertyListenerEntry> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(audioSessionListenersMutex);
+        for(const auto &entry : audioSessionPropertyListeners) {
+            if(entry.propertyID == kAudioSessionProperty_AudioRouteChange &&
+               entry.guestCallback && entry.guestThunk) {
+                snapshot.push_back(entry);
+            }
+        }
+    }
+    for(const auto &entry : snapshot) {
+        const u32 arguments[] = {
+            entry.guestCallback,
+            entry.guestClientData,
+            kAudioSessionProperty_AudioRouteChange,
+        };
+        (void)InvokeGuestAudioQueueFunction(
+            entry.guestThunk, arguments,
+            sizeof(arguments) / sizeof(arguments[0]));
+    }
+}
+
+void EnsureAudioSessionObserversInstalled();
+
+OSStatus DispatchAudioSessionSetInterruptionListener(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 3)) return kAudio_ParamError;
+    {
+        std::lock_guard<std::mutex> lock(audioSessionListenersMutex);
+        audioSessionInterruptionListener.guestCallback = SlotU32(call, 0);
+        audioSessionInterruptionListener.guestThunk = SlotU32(call, 1);
+        audioSessionInterruptionListener.guestClientData = SlotU32(call, 2);
+    }
+    EnsureAudioSessionObserversInstalled();
+    return noErr;
+}
+
+OSStatus DispatchAudioSessionAddPropertyListener(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 4)) return kAudio_ParamError;
+    const AudioSessionPropertyID propertyID = SlotU32(call, 0);
+    const u32 guestCallback = SlotU32(call, 1);
+    const u32 guestThunk = SlotU32(call, 2);
+    const u32 guestClientData = SlotU32(call, 3);
+    if(!guestCallback || !guestThunk) return kAudio_ParamError;
+    {
+        std::lock_guard<std::mutex> lock(audioSessionListenersMutex);
+        audioSessionPropertyListeners.push_back(
+            {propertyID, guestCallback, guestThunk, guestClientData});
+    }
+    EnsureAudioSessionObserversInstalled();
+    return noErr;
+}
+
+OSStatus DispatchAudioSessionRemovePropertyListener(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 4)) return kAudio_ParamError;
+    const AudioSessionPropertyID propertyID = SlotU32(call, 0);
+    const u32 guestCallback = SlotU32(call, 1);
+    const u32 guestClientData = SlotU32(call, 2);
+    const bool matchUserData = SlotU32(call, 3) != 0;
+    std::lock_guard<std::mutex> lock(audioSessionListenersMutex);
+    std::vector<AudioSessionPropertyListenerEntry> kept;
+    kept.reserve(audioSessionPropertyListeners.size());
+    for(const auto &entry : audioSessionPropertyListeners) {
+        if(entry.propertyID != propertyID) {
+            kept.push_back(entry);
+            continue;
+        }
+        if(guestCallback == 0) continue;
+        if(entry.guestCallback != guestCallback) {
+            kept.push_back(entry);
+            continue;
+        }
+        if(matchUserData && entry.guestClientData != guestClientData) {
+            kept.push_back(entry);
+            continue;
+        }
+    }
+    audioSessionPropertyListeners.swap(kept);
+    return noErr;
+}
+
 OSStatus EnsureNativeAudioSessionInitialized() {
     std::call_once(nativeAudioSessionInitializationOnce, [] {
         OSStatus status = AudioSessionInitialize(
@@ -1383,6 +1524,11 @@ OSStatus DispatchObservedAudioSessionProperty(
     }
     id session = SharedAVAudioSession();
     if(!session) {
+        if(SlotU32(call, 0) == kAudioSessionProperty_AudioRoute) {
+            const u32 guestRoute = [@"Speaker" guest_self];
+            return WriteAudioSessionValue(
+                call, &guestRoute, sizeof(guestRoute));
+        }
         handled = false;
         return kAudioSessionNotInitialized;
     }
@@ -1404,7 +1550,7 @@ OSStatus DispatchObservedAudioSessionProperty(
         }
         case kAudioSessionProperty_AudioRoute: {
             NSString *route = LegacyAudioRouteFromAVAudioSession(session);
-            if(!route) break;
+            if(!route.length) route = @"Speaker";
             const u32 guestRoute = route.guest_self;
             return WriteAudioSessionValue(
                 call, &guestRoute, sizeof(guestRoute));
@@ -3505,6 +3651,112 @@ OSStatus DispatchExtAudioFileSetProperty(
         byteCount, byteCount ? bytes.data() : nullptr);
 }
 
+OSStatus DispatchExtAudioFileCreateWithURL(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 6) || !SlotU32(call, 2) || !SlotU32(call, 5))
+        return kAudio_ParamError;
+    CFURLRef url = SlotHostObject<CFURLRef>(call, 0);
+    if(!url) return kAudio_ParamError;
+    AudioStreamBasicDescription streamDesc = {};
+    if(Dynarmic_mem_1read(SlotU32(call, 2), sizeof(streamDesc),
+            reinterpret_cast<char *>(&streamDesc)) != 0) {
+        return kAudio_ParamError;
+    }
+    std::vector<uint8_t> layoutBytes;
+    const AudioChannelLayout *layoutPtr = nullptr;
+    const u32 guestLayout = SlotU32(call, 3);
+    if(guestLayout) {
+        struct GuestAudioChannelLayoutHeader {
+            u32 mChannelLayoutTag;
+            u32 mChannelBitmap;
+            u32 mNumberChannelDescriptions;
+        } header = {};
+        if(Dynarmic_mem_1read(guestLayout, sizeof(header),
+                reinterpret_cast<char *>(&header)) != 0) {
+            return kAudio_ParamError;
+        }
+        if(header.mNumberChannelDescriptions >
+           (kMaximumPropertyBytes - offsetof(AudioChannelLayout, mChannelDescriptions)) /
+               sizeof(AudioChannelDescription)) {
+            return kAudio_ParamError;
+        }
+        const size_t layoutSize =
+            offsetof(AudioChannelLayout, mChannelDescriptions) +
+            static_cast<size_t>(header.mNumberChannelDescriptions) *
+                sizeof(AudioChannelDescription);
+        layoutBytes.resize(layoutSize);
+        if(Dynarmic_mem_1read(guestLayout, layoutSize,
+                reinterpret_cast<char *>(layoutBytes.data())) != 0) {
+            return kAudio_ParamError;
+        }
+        layoutPtr = reinterpret_cast<const AudioChannelLayout *>(
+            layoutBytes.data());
+    }
+    ExtAudioFileRef file = nullptr;
+    const OSStatus status = ExtAudioFileCreateWithURL(
+        url, SlotU32(call, 1), &streamDesc, layoutPtr, SlotU32(call, 4), &file);
+    if(status != noErr) return status;
+    return PublishExtAudioFile(file, SlotU32(call, 5));
+}
+
+OSStatus DispatchExtAudioFileWrite(const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 3)) return kAudio_ParamError;
+    auto entry = FindExtAudioFile(SlotU32(call, 0));
+    if(!entry) return kAudio_ParamError;
+
+    const u32 frameCount = SlotU32(call, 1);
+    u32 bufferCount = 0;
+    if(!ReadGuestU32(SlotU32(call, 2), bufferCount) ||
+       bufferCount == 0 || bufferCount > kMaximumAudioBuffers) {
+        return kAudio_ParamError;
+    }
+
+    std::vector<GuestAudioBuffer> guestBuffers(bufferCount);
+    const size_t guestBytes = guestBuffers.size() * sizeof(GuestAudioBuffer);
+    const uint64_t guestBuffersAddress =
+        static_cast<uint64_t>(SlotU32(call, 2)) + sizeof(u32);
+    if(guestBuffersAddress > UINT32_MAX ||
+       guestBuffersAddress + guestBytes >
+           static_cast<uint64_t>(UINT32_MAX) + 1 ||
+       Dynarmic_mem_1read(static_cast<u32>(guestBuffersAddress), guestBytes,
+            reinterpret_cast<char *>(guestBuffers.data())) != 0) {
+        return kAudio_ParamError;
+    }
+
+    size_t totalAudioBytes = 0;
+    std::vector<std::vector<uint8_t>> storage(bufferCount);
+    const size_t hostListSize = offsetof(AudioBufferList, mBuffers) +
+        static_cast<size_t>(bufferCount) * sizeof(AudioBuffer);
+    auto hostListStorage = std::make_unique<uint8_t[]>(hostListSize);
+    memset(hostListStorage.get(), 0, hostListSize);
+    AudioBufferList *hostList =
+        reinterpret_cast<AudioBufferList *>(hostListStorage.get());
+    hostList->mNumberBuffers = bufferCount;
+    for(u32 index = 0; index < bufferCount; ++index) {
+        const GuestAudioBuffer &guest = guestBuffers[index];
+        if(guest.byteSize > kMaximumAudioBytes - totalAudioBytes ||
+           (guest.byteSize && (!guest.data ||
+            static_cast<uint64_t>(guest.data) + guest.byteSize >
+                static_cast<uint64_t>(UINT32_MAX) + 1))) {
+            return kAudio_ParamError;
+        }
+        totalAudioBytes += guest.byteSize;
+        storage[index].resize(guest.byteSize);
+        if(guest.byteSize && Dynarmic_mem_1read(guest.data, guest.byteSize,
+                reinterpret_cast<char *>(storage[index].data())) != 0) {
+            return kAudio_ParamError;
+        }
+        hostList->mBuffers[index].mNumberChannels = guest.channels;
+        hostList->mBuffers[index].mDataByteSize = guest.byteSize;
+        hostList->mBuffers[index].mData = guest.byteSize
+            ? storage[index].data() : nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(entry->mutex);
+    if(!entry->file) return kAudio_ParamError;
+    return ExtAudioFileWrite(entry->file, frameCount, hostList);
+}
+
 OSStatus DispatchExtAudioFileRead(const LC32AudioToolboxCall &call) {
     if(!RequireSlots(call, 3)) return kAudio_ParamError;
     auto entry = FindExtAudioFile(SlotU32(call, 0));
@@ -4850,6 +5102,50 @@ OSStatus DispatchAudioFileStreamClose(const LC32AudioToolboxCall &call) {
 
 } // namespace
 
+@interface LC32AudioSessionObserver : NSObject
+- (void)handleInterruption:(NSNotification *)notification;
+- (void)handleRouteChange:(NSNotification *)notification;
+@end
+
+@implementation LC32AudioSessionObserver
+- (void)handleInterruption:(NSNotification *)notification {
+    DispatchAudioSessionInterruptionNotification(notification);
+}
+- (void)handleRouteChange:(NSNotification *)notification {
+    DispatchAudioSessionRouteChangeNotification(notification);
+}
+@end
+
+namespace {
+void EnsureAudioSessionObserversInstalled() {
+    std::call_once(audioSessionObserverOnce, [] {
+        id session = SharedAVAudioSession();
+        if(!session) return;
+        static LC32AudioSessionObserver *observer =
+            [LC32AudioSessionObserver new];
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        id *interruptionSym = reinterpret_cast<id *>(
+            dlsym(RTLD_DEFAULT, "AVAudioSessionInterruptionNotification"));
+        NSString *interruptionName = (interruptionSym && *interruptionSym)
+            ? (NSString *)*interruptionSym
+            : @"AVAudioSessionInterruptionNotification";
+        [center addObserver:observer
+                   selector:@selector(handleInterruption:)
+                       name:interruptionName
+                     object:session];
+        id *routeChangeSym = reinterpret_cast<id *>(
+            dlsym(RTLD_DEFAULT, "AVAudioSessionRouteChangeNotification"));
+        NSString *routeChangeName = (routeChangeSym && *routeChangeSym)
+            ? (NSString *)*routeChangeSym
+            : @"AVAudioSessionRouteChangeNotification";
+        [center addObserver:observer
+                   selector:@selector(handleRouteChange:)
+                       name:routeChangeName
+                     object:session];
+    });
+}
+} // namespace
+
 extern "C" u32 LC32_AudioToolbox_Dispatch(u32 opcode, u32 guestCall, u32) {
     LC32AudioToolboxCall call;
     if(!ReadAudioToolboxCall(guestCall, call))
@@ -5189,6 +5485,22 @@ extern "C" u32 LC32_AudioToolbox_Dispatch(u32 opcode, u32 guestCall, u32) {
         case LC32AudioToolboxOpAudioFileSetProperty:
             return static_cast<u32>(
                 DispatchAudioFileSetProperty(call));
+        case LC32AudioToolboxOpAudioSessionSetInterruptionListener:
+            return static_cast<u32>(
+                DispatchAudioSessionSetInterruptionListener(call));
+        case LC32AudioToolboxOpAudioSessionAddPropertyListener:
+            return static_cast<u32>(
+                DispatchAudioSessionAddPropertyListener(call));
+        case LC32AudioToolboxOpAudioSessionRemovePropertyListener:
+            return static_cast<u32>(
+                DispatchAudioSessionRemovePropertyListener(call));
+        case LC32AudioToolboxOpExtAudioFileCreateWithURL:
+            return static_cast<u32>(
+                DispatchExtAudioFileCreateWithURL(call));
+        case LC32AudioToolboxOpExtAudioFileWrite:
+        case LC32AudioToolboxOpExtAudioFileWriteAsync:
+            return static_cast<u32>(
+                DispatchExtAudioFileWrite(call));
     }
     return static_cast<u32>(kAudio_ParamError);
 }

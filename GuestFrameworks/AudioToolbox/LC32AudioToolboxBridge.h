@@ -128,6 +128,12 @@ typedef enum : uint32_t {
     LC32AudioToolboxOpExtAudioFileGetPropertyInfo = 87,
     LC32AudioToolboxOpExtAudioFileTell = 88,
     LC32AudioToolboxOpAudioFileSetProperty = 89,
+    LC32AudioToolboxOpAudioSessionSetInterruptionListener = 90,
+    LC32AudioToolboxOpAudioSessionAddPropertyListener = 91,
+    LC32AudioToolboxOpAudioSessionRemovePropertyListener = 92,
+    LC32AudioToolboxOpExtAudioFileCreateWithURL = 93,
+    LC32AudioToolboxOpExtAudioFileWrite = 94,
+    LC32AudioToolboxOpExtAudioFileWriteAsync = 95,
 } LC32AudioToolboxOpcode;
 
 #endif

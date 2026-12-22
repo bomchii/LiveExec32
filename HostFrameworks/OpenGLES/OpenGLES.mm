@@ -1491,7 +1491,7 @@ void ClearFreshDrawableRenderbuffer(GLuint rb) {
                GL_FRAMEBUFFER_COMPLETE_OES) {
                 if(prevScissor) glDisable(GL_SCISSOR_TEST);
                 glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
                 glClear(GL_COLOR_BUFFER_BIT);
                 glClearColor(prevClearColor[0], prevClearColor[1],
                     prevClearColor[2], prevClearColor[3]);
@@ -1510,7 +1510,7 @@ void ClearFreshDrawableRenderbuffer(GLuint rb) {
                GL_FRAMEBUFFER_COMPLETE) {
                 if(prevScissor) glDisable(GL_SCISSOR_TEST);
                 glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
                 glClear(GL_COLOR_BUFFER_BIT);
                 glClearColor(prevClearColor[0], prevClearColor[1],
                     prevClearColor[2], prevClearColor[3]);
@@ -1808,6 +1808,15 @@ struct FboAttachmentRecord {
     GLint layer = 0;
 };
 
+struct FboTrackedState {
+    uint64_t version = 0;
+    std::unordered_map<GLenum, FboAttachmentRecord> attachments;
+};
+
+struct FboSyncContextState {
+    std::unordered_map<GLuint, uint64_t> syncedVersions;
+};
+
 struct TrackedShaderSource {
     GLenum type = 0;
     std::string source;
@@ -1817,14 +1826,22 @@ struct SharegroupExtraState {
     std::unordered_map<GLuint, ShadowCompareState> shadowCompareStates;
     std::unordered_set<GLuint> generateMipmapTextures;
     std::unordered_map<GLuint, Texture2DTrackState> tex2DStates;
-    std::unordered_map<GLuint, std::unordered_map<GLenum, FboAttachmentRecord>>
-        fboAttachments;
+    std::unordered_map<GLuint, FboTrackedState> fboAttachments;
     std::unordered_map<GLuint, TrackedShaderSource> shaderSources;
     size_t npotNoMipmapCount = 0;
 };
 
 std::mutex sharegroupExtraMutex;
 std::unordered_map<uintptr_t, SharegroupExtraState> sharegroupExtraStates;
+std::mutex fboSyncStateMutex;
+std::unordered_map<uintptr_t, FboSyncContextState> fboSyncStates;
+std::atomic<uint64_t> gNextFboAttachmentVersion{1};
+
+void RemoveFboSyncState(uintptr_t contextKey) {
+    if(!contextKey) return;
+    std::lock_guard<std::mutex> lock(fboSyncStateMutex);
+    fboSyncStates.erase(contextKey);
+}
 
 bool IsPowerOfTwoDim(GLsizei value) {
     return value > 0 && (value & (value - 1)) == 0;
@@ -2103,12 +2120,24 @@ bool LookupTrackedShaderSource(GLuint shader, GLenum &typeOut,
 void ClearTrackedFboAttachments(GLsizei count, const GLuint *names) {
     if(count <= 0 || !names || !EAGLContext.currentContext) return;
     const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
-    if(!sharegroupKey) return;
-    std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
-    auto it = sharegroupExtraStates.find(sharegroupKey);
-    if(it == sharegroupExtraStates.end()) return;
-    for(GLsizei i = 0; i < count; ++i) {
-        it->second.fboAttachments.erase(names[i]);
+    const uintptr_t contextKey = CurrentGLContextKey();
+    if(sharegroupKey) {
+        std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
+        auto it = sharegroupExtraStates.find(sharegroupKey);
+        if(it != sharegroupExtraStates.end()) {
+            for(GLsizei i = 0; i < count; ++i) {
+                it->second.fboAttachments.erase(names[i]);
+            }
+        }
+    }
+    if(contextKey) {
+        std::lock_guard<std::mutex> lock(fboSyncStateMutex);
+        auto it = fboSyncStates.find(contextKey);
+        if(it != fboSyncStates.end()) {
+            for(GLsizei i = 0; i < count; ++i) {
+                it->second.syncedVersions.erase(names[i]);
+            }
+        }
     }
 }
 
@@ -2120,12 +2149,108 @@ void RecordFboAttachment(GLenum fbTarget, GLenum attachment,
     if(!fbo) return;
     const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
     if(!sharegroupKey) return;
-    std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
-    auto &attMap = sharegroupExtraStates[sharegroupKey].fboAttachments[fbo];
-    if(name == 0) {
-        attMap.erase(attachment);
-    } else {
-        attMap[attachment] = {objectType, textarget, name, level, layer};
+    const uint64_t newVersion =
+        gNextFboAttachmentVersion.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
+        auto &fboState = sharegroupExtraStates[sharegroupKey].fboAttachments[fbo];
+        fboState.version = newVersion;
+        if(name == 0) {
+            fboState.attachments[attachment] = {GL_NONE, 0, 0, 0, 0};
+        } else {
+            fboState.attachments[attachment] =
+                {objectType, textarget, name, level, layer};
+        }
+    }
+    const uintptr_t contextKey = CurrentGLContextKey();
+    if(contextKey) {
+        std::lock_guard<std::mutex> lock(fboSyncStateMutex);
+        fboSyncStates[contextKey].syncedVersions[fbo] = newVersion;
+    }
+}
+
+void ReplaySharegroupFboAttachmentsIfNeeded(GLenum fbTarget, GLuint fbo) {
+    if(!fbo || !EAGLContext.currentContext) return;
+    const uintptr_t contextKey = CurrentGLContextKey();
+    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
+    if(!contextKey || !sharegroupKey) return;
+
+    uint64_t syncedVersion = 0;
+    {
+        std::lock_guard<std::mutex> lock(fboSyncStateMutex);
+        auto ctxIt = fboSyncStates.find(contextKey);
+        if(ctxIt != fboSyncStates.end()) {
+            auto fboIt = ctxIt->second.syncedVersions.find(fbo);
+            if(fboIt != ctxIt->second.syncedVersions.end()) {
+                syncedVersion = fboIt->second;
+            }
+        }
+    }
+
+    uint64_t targetVersion = 0;
+    std::vector<std::pair<GLenum, FboAttachmentRecord>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(sharegroupExtraMutex);
+        auto sgIt = sharegroupExtraStates.find(sharegroupKey);
+        if(sgIt == sharegroupExtraStates.end()) return;
+        auto fboIt = sgIt->second.fboAttachments.find(fbo);
+        if(fboIt == sgIt->second.fboAttachments.end()) return;
+        const FboTrackedState &state = fboIt->second;
+        if(state.version == 0 || state.version == syncedVersion) return;
+        targetVersion = state.version;
+        snapshot.reserve(state.attachments.size());
+        for(const auto &entry : state.attachments) {
+            snapshot.push_back(entry);
+        }
+    }
+
+    const bool es1 = CurrentContextIsES1();
+    const bool es3 = CurrentContextIsES3();
+    for(const auto &entry : snapshot) {
+        const GLenum attachment = entry.first;
+        const FboAttachmentRecord &rec = entry.second;
+        if(rec.name == 0 || rec.objectType == GL_NONE) {
+            if(es1) {
+                glFramebufferRenderbufferOES(
+                    fbTarget, attachment, GL_RENDERBUFFER_OES, 0);
+            } else {
+                glFramebufferRenderbuffer(
+                    fbTarget, attachment, GL_RENDERBUFFER, 0);
+            }
+            continue;
+        }
+        if(rec.objectType == GL_TEXTURE) {
+            if(glIsTexture(rec.name) != GL_TRUE) continue;
+            if(rec.textarget == 0) {
+                if(es3) {
+                    glFramebufferTextureLayer(
+                        fbTarget, attachment, rec.name, rec.level, rec.layer);
+                }
+            } else if(es1) {
+                glFramebufferTexture2DOES(
+                    fbTarget, attachment, rec.textarget, rec.name, rec.level);
+            } else {
+                glFramebufferTexture2D(
+                    fbTarget, attachment, rec.textarget, rec.name, rec.level);
+            }
+        } else {
+            const bool live = es1
+                ? (glIsRenderbufferOES(rec.name) == GL_TRUE)
+                : (glIsRenderbuffer(rec.name) == GL_TRUE);
+            if(!live) continue;
+            if(es1) {
+                glFramebufferRenderbufferOES(
+                    fbTarget, attachment, GL_RENDERBUFFER_OES, rec.name);
+            } else {
+                glFramebufferRenderbuffer(
+                    fbTarget, attachment, GL_RENDERBUFFER, rec.name);
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(fboSyncStateMutex);
+        fboSyncStates[contextKey].syncedVersions[fbo] = targetVersion;
     }
 }
 
@@ -2140,8 +2265,11 @@ bool LookupSharegroupFboAttachment(GLuint fbo, GLenum attachment,
     if(sgIt == sharegroupExtraStates.end()) return false;
     auto fboIt = sgIt->second.fboAttachments.find(fbo);
     if(fboIt == sgIt->second.fboAttachments.end()) return false;
-    auto attIt = fboIt->second.find(attachment);
-    if(attIt == fboIt->second.end()) return false;
+    auto attIt = fboIt->second.attachments.find(attachment);
+    if(attIt == fboIt->second.attachments.end() ||
+       attIt->second.name == 0 || attIt->second.objectType == GL_NONE) {
+        return false;
+    }
     out = attIt->second;
     return true;
 }
@@ -5748,8 +5876,53 @@ bool HoistNonConstantGlobalInitializers(std::string &src) {
     return true;
 }
 
+std::string StripGlslComments(const std::string &src) {
+    std::string out;
+    out.reserve(src.size());
+    size_t pos = 0;
+    while(pos < src.size()) {
+        const char ch = src[pos];
+        if(ch == '/' && pos + 1 < src.size()) {
+            if(src[pos + 1] == '/') {
+                pos += 2;
+                while(pos < src.size() && src[pos] != '\n') ++pos;
+                if(pos < src.size()) {
+                    out.push_back('\n');
+                    ++pos;
+                }
+                continue;
+            }
+            if(src[pos + 1] == '*') {
+                pos += 2;
+                bool sawNewline = false;
+                while(pos + 1 < src.size() &&
+                      !(src[pos] == '*' && src[pos + 1] == '/')) {
+                    if(src[pos] == '\n') {
+                        out.push_back('\n');
+                        sawNewline = true;
+                    }
+                    ++pos;
+                }
+                if(pos + 1 < src.size()) {
+                    pos += 2;
+                } else {
+                    pos = src.size();
+                }
+                if(!sawNewline) out.push_back(' ');
+                continue;
+            }
+        }
+        out.push_back(ch);
+        ++pos;
+    }
+    return out;
+}
+
 bool PatchGlslShaderSource(std::string &source, bool isFragment) {
-    bool modified = HoistGlslExtensions(source);
+    std::string stripped = StripGlslComments(source);
+    bool modified = (stripped != source);
+    if(modified) source.swap(stripped);
+    modified = HoistGlslExtensions(source) || modified;
     if(isFragment) {
         modified = PatchFragmentShaderPrecision(source) || modified;
     }
@@ -6535,6 +6708,7 @@ bool PatchFragmentShaderShadowSamplers(std::string &src,
     RemoveSingleSampleMsaaState(_contextKey);
     RemoveRenderbufferFormatState(_contextKey);
     RemovePvrtcTexStorageState(_contextKey);
+    RemoveFboSyncState(_contextKey);
     [super dealloc];
 }
 
@@ -6829,6 +7003,8 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                 glBindFramebufferOES(U(0), U(1));
             else
                 glBindFramebuffer(U(0), U(1));
+            if(U(1) != 0)
+                ReplaySharegroupFboAttachmentsIfNeeded(U(0), U(1));
             return 0;
         case LC32OpenGLESOpBindRenderbuffer:
             REQUIRE(2);

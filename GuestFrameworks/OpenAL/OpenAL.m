@@ -203,10 +203,38 @@ LC32_OPENAL_VOID1(alEnable, ALenum, capability, LC32_OPENAL_WORD(capability))
 LC32_OPENAL_VOID1(alDisable, ALenum, capability, LC32_OPENAL_WORD(capability))
 LC32_OPENAL_RET1(ALboolean, alIsEnabled, ALenum, capability, LC32_OPENAL_WORD(capability))
 
+static const char *const kLC32OpenALExtensions =
+    "AL_EXT_STATIC_BUFFER AL_EXT_OFFSET AL_EXT_LINEAR_DISTANCE "
+    "AL_EXT_EXPONENT_DISTANCE AL_EXT_IMA4 AL_EXT_SOURCE_NOTIFICATIONS";
+static const char *const kLC32OpenALCExtensions =
+    "ALC_EXT_STATIC_BUFFER ALC_EXT_MAC_OSX ALC_EXT_CAPTURE ALC_ENUMERATION_EXT";
+
+static ALboolean LC32OpenALExtensionListContains(const char *list,
+                                                 const char *name) {
+    if (!list || !name || !name[0]) {
+        return AL_FALSE;
+    }
+    const size_t nameLen = strlen(name);
+    const char *cursor = list;
+    while (*cursor) {
+        while (*cursor == ' ') {
+            ++cursor;
+        }
+        const char *tokenStart = cursor;
+        while (*cursor && *cursor != ' ') {
+            ++cursor;
+        }
+        const size_t tokenLen = (size_t)(cursor - tokenStart);
+        if (tokenLen == nameLen && strncmp(tokenStart, name, nameLen) == 0) {
+            return AL_TRUE;
+        }
+    }
+    return AL_FALSE;
+}
+
 const ALchar *alGetString(ALenum param) {
-    /* Expose only the extension whose guest entry point is implemented below. */
     if (param == AL_EXTENSIONS) {
-        return "AL_EXT_STATIC_BUFFER";
+        return kLC32OpenALExtensions;
     }
     return LC32OpenALCopyString(LC32_OPENAL_OP_alGetString,
                                 LC32_OPENAL_WORD(param), 0, 1,
@@ -237,7 +265,7 @@ ALdouble alGetDouble(ALenum param) {
 LC32_OPENAL_RET0(ALenum, alGetError)
 
 ALboolean alIsExtensionPresent(const ALchar *extname) {
-    return extname && strcmp(extname, "AL_EXT_STATIC_BUFFER") == 0;
+    return LC32OpenALExtensionListContains(kLC32OpenALExtensions, extname);
 }
 
 void *alGetProcAddress(const ALchar *fname) {
@@ -331,11 +359,7 @@ ALdouble alcMacOSXGetMixerOutputRate(void) {
 
 ALCboolean alcIsExtensionPresent(ALCdevice *device, const ALCchar *extname) {
     (void)device;
-    if (!extname) {
-        return ALC_FALSE;
-    }
-    return (strcmp(extname, "ALC_EXT_STATIC_BUFFER") == 0 ||
-            strcmp(extname, "ALC_EXT_MAC_OSX") == 0)
+    return LC32OpenALExtensionListContains(kLC32OpenALCExtensions, extname)
         ? ALC_TRUE : ALC_FALSE;
 }
 
@@ -348,7 +372,7 @@ LC32_OPENAL_RET2(ALCenum, alcGetEnumValue, ALCdevice *, device, LC32_OPENAL_PTR(
 
 const ALCchar *alcGetString(ALCdevice *device, ALCenum param) {
     if (param == ALC_EXTENSIONS) {
-        return "ALC_EXT_STATIC_BUFFER ALC_EXT_MAC_OSX";
+        return kLC32OpenALCExtensions;
     }
     return LC32OpenALCopyString(LC32_OPENAL_OP_alcGetString,
                                 LC32_OPENAL_PTR(device), LC32_OPENAL_WORD(param), 2,
@@ -366,6 +390,29 @@ LC32_OPENAL_VOID3(alcCaptureSamples, ALCdevice *, device, LC32_OPENAL_PTR(device
 void alBufferDataStatic(ALint bid, ALenum format, const ALvoid *data,
                         ALsizei size, ALsizei freq) {
     alBufferData((ALuint)bid, format, data, size, freq);
+}
+
+typedef ALvoid (*LC32ALSourceNotificationProc)(ALuint sid,
+                                              ALuint notificationID,
+                                              ALvoid *userData);
+
+ALenum alSourceAddNotification(ALuint sid, ALuint notificationID,
+                               LC32ALSourceNotificationProc notifyProc,
+                               ALvoid *userData) {
+    (void)sid;
+    (void)notificationID;
+    (void)notifyProc;
+    (void)userData;
+    return AL_NO_ERROR;
+}
+
+ALvoid alSourceRemoveNotification(ALuint sid, ALuint notificationID,
+                                  LC32ALSourceNotificationProc notifyProc,
+                                  ALvoid *userData) {
+    (void)sid;
+    (void)notificationID;
+    (void)notifyProc;
+    (void)userData;
 }
 
 #define LC32_OPENAL_PROC(NAME) \
@@ -447,6 +494,8 @@ static void *LC32OpenALLookupALProc(const char *name) {
     LC32_OPENAL_PROC(alSpeedOfSound);
     LC32_OPENAL_PROC(alDistanceModel);
     LC32_OPENAL_PROC(alBufferDataStatic);
+    LC32_OPENAL_PROC(alSourceAddNotification);
+    LC32_OPENAL_PROC(alSourceRemoveNotification);
     return NULL;
 }
 
