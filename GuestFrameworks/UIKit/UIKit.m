@@ -1234,7 +1234,7 @@ static void LC32UIApplicationTerminate(id self, SEL _cmd) {
 @property (nonatomic, weak) id delegate;
 @property (nonatomic, assign) NSTimeInterval updateInterval;
 @property (nonatomic, strong) NSTimer *timer;
-@property (nonatomic, weak) id owner;
+@property (nonatomic, strong) id owner;
 - (void)rescheduleTimer;
 - (void)stopTimer;
 - (void)fireTick:(NSTimer *)timer;

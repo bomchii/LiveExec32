@@ -9,16 +9,19 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <vector>
 
 extern "C" CFDictionaryRef SecTrustCopyInfo(SecTrustRef trust)
     __attribute__((weak_import));
 
 namespace {
 
-static_assert(sizeof(LC32SecurityCall) == 32,
+static_assert(sizeof(LC32SecurityCall) == 64,
               "Security bridge ABI must remain ARM32-compatible");
 static_assert(offsetof(LC32SecurityCall, slots) == 16,
               "Security bridge slot offset changed");
+
+constexpr size_t kLC32SecurityMaxBufferBytes = 16u * 1024u * 1024u;
 
 bool ReadSecurityCall(u32 guestAddress, LC32SecurityCall &call) {
     if(!guestAddress ||
@@ -633,6 +636,128 @@ u32 FinishOwnedResult(OSStatus &status, CFTypeRef nativeResult) {
     return guestResult;
 }
 
+template<typename T>
+bool ReadGuestValue(u32 guestAddress, T &value) {
+    if(!guestAddress ||
+       static_cast<uint64_t>(guestAddress) + sizeof(T) >
+           static_cast<uint64_t>(UINT32_MAX) + 1) {
+        return false;
+    }
+    return Dynarmic_mem_1read(guestAddress, sizeof(T),
+        reinterpret_cast<char *>(&value)) == 0;
+}
+
+template<typename T>
+bool WriteGuestValue(u32 guestAddress, const T &value) {
+    if(!guestAddress ||
+       static_cast<uint64_t>(guestAddress) + sizeof(T) >
+           static_cast<uint64_t>(UINT32_MAX) + 1) {
+        return false;
+    }
+    T copy = value;
+    return Dynarmic_mem_1write(guestAddress, sizeof(T),
+        reinterpret_cast<char *>(&copy)) == 0;
+}
+
+bool ReadGuestBytes(u32 guestAddress, size_t length,
+                    std::vector<uint8_t> &out) {
+    out.clear();
+    if(!length) return true;
+    if(length > kLC32SecurityMaxBufferBytes || !guestAddress ||
+       static_cast<uint64_t>(guestAddress) + length >
+           static_cast<uint64_t>(UINT32_MAX) + 1) {
+        return false;
+    }
+    out.resize(length);
+    return Dynarmic_mem_1read(guestAddress, length,
+        reinterpret_cast<char *>(out.data())) == 0;
+}
+
+bool WriteGuestBytes(u32 guestAddress, const uint8_t *data, size_t length) {
+    if(!length) return true;
+    if(!guestAddress || !data ||
+       static_cast<uint64_t>(guestAddress) + length >
+           static_cast<uint64_t>(UINT32_MAX) + 1) {
+        return false;
+    }
+    return Dynarmic_mem_1write(guestAddress, length,
+        reinterpret_cast<char *>(const_cast<uint8_t *>(data))) == 0;
+}
+
+void WriteOwnedGuestError(u32 guestErrorOutPtr, CFErrorRef cfError) {
+    if(!cfError) return;
+    if(!guestErrorOutPtr) {
+        CFRelease(cfError);
+        return;
+    }
+    const u32 guestError = LC32GuestObjectForOwnedHostObject(cfError);
+    if(!guestError) return;
+    if(!WriteGuestValue(guestErrorOutPtr, guestError)) {
+        CFRelease(cfError);
+    }
+}
+
+OSStatus WriteHostTypeID(u32 guestOutPtr, CFTypeID typeID) {
+    if(!guestOutPtr) return errSecParam;
+    if(typeID > static_cast<CFTypeID>(UINT32_MAX)) return errSecInternalComponent;
+    return WriteGuestValue(guestOutPtr, static_cast<uint32_t>(typeID))
+        ? errSecSuccess : errSecIO;
+}
+
+using KeyTransformFn = OSStatus (*)(SecKeyRef, SecPadding,
+                                    const uint8_t *, size_t,
+                                    uint8_t *, size_t *);
+
+OSStatus DispatchKeyBufferOp(const LC32SecurityCall &call,
+                             KeyTransformFn transform) {
+    if(!RequireSlots(call, 6)) return errSecParam;
+    SecKeyRef key = SlotHostObject<SecKeyRef>(call, 0);
+    const SecPadding padding = static_cast<SecPadding>(call.slots[1]);
+    const u32 guestInPtr = static_cast<u32>(call.slots[2]);
+    const size_t inLen = static_cast<size_t>(call.slots[3]);
+    const u32 guestOutPtr = static_cast<u32>(call.slots[4]);
+    const u32 guestOutLenPtr = static_cast<u32>(call.slots[5]);
+    if(!key || !guestOutLenPtr) return errSecParam;
+
+    std::vector<uint8_t> inBuf;
+    if(!ReadGuestBytes(guestInPtr, inLen, inBuf)) return errSecParam;
+
+    uint32_t guestOutLen = 0;
+    if(!ReadGuestValue(guestOutLenPtr, guestOutLen)) return errSecParam;
+    if(guestOutLen > kLC32SecurityMaxBufferBytes) return errSecParam;
+
+    std::vector<uint8_t> outBuf;
+    uint8_t *outPtr = nullptr;
+    if(guestOutPtr && guestOutLen > 0) {
+        outBuf.resize(guestOutLen);
+        outPtr = outBuf.data();
+    }
+    size_t hostOutLen = guestOutLen;
+
+    OSStatus status = errSecUnimplemented;
+    {
+        SecurityHostCallQuiescence quiescence;
+        status = transform(key, padding,
+                           inBuf.empty() ? nullptr : inBuf.data(),
+                           inBuf.size(),
+                           outPtr, &hostOutLen);
+    }
+
+    if(hostOutLen > static_cast<size_t>(UINT32_MAX)) {
+        return errSecInternalComponent;
+    }
+    if(!WriteGuestValue(guestOutLenPtr, static_cast<uint32_t>(hostOutLen))) {
+        return errSecIO;
+    }
+    if(status == errSecSuccess && guestOutPtr && hostOutLen > 0) {
+        if(!outPtr || hostOutLen > outBuf.size()) return errSecInternalComponent;
+        if(!WriteGuestBytes(guestOutPtr, outBuf.data(), hostOutLen)) {
+            return errSecIO;
+        }
+    }
+    return status;
+}
+
 } // namespace
 
 __BEGIN_DECLS
@@ -686,6 +811,402 @@ u32 LC32_Security_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
                 CFDictionaryRef nativeResult = CallTrustCopyInfo(
                     SlotHostObject<SecTrustRef>(call, 0));
                 guestResult = FinishOwnedResult(status, nativeResult);
+                break;
+            }
+
+            /* Certificates */
+            case LC32SecurityOpCertificateCreateWithData: {
+                if(!RequireSlots(call, 1)) break;
+                CFDataRef data = SlotHostObject<CFDataRef>(call, 0);
+                if(!data) break;
+                SecCertificateRef cert = nullptr;
+                {
+                    SecurityHostCallQuiescence quiescence;
+                    cert = SecCertificateCreateWithData(
+                        kCFAllocatorDefault, data);
+                }
+                status = cert ? errSecSuccess : errSecDecode;
+                guestResult = FinishOwnedResult(status, cert);
+                break;
+            }
+            case LC32SecurityOpCertificateCreateWithBytes: {
+                if(!RequireSlots(call, 2)) break;
+                const u32 guestBytes = static_cast<u32>(call.slots[0]);
+                const size_t length = static_cast<size_t>(call.slots[1]);
+                if(!length) break;
+                std::vector<uint8_t> bytes;
+                if(!ReadGuestBytes(guestBytes, length, bytes)) break;
+                SecCertificateRef cert = nullptr;
+                {
+                    SecurityHostCallQuiescence quiescence;
+                    CFDataRef data = CFDataCreate(
+                        kCFAllocatorDefault, bytes.data(),
+                        static_cast<CFIndex>(bytes.size()));
+                    if(data) {
+                        cert = SecCertificateCreateWithData(
+                            kCFAllocatorDefault, data);
+                        CFRelease(data);
+                    }
+                }
+                status = cert ? errSecSuccess : errSecDecode;
+                guestResult = FinishOwnedResult(status, cert);
+                break;
+            }
+            case LC32SecurityOpCertificateCopyData: {
+                if(!RequireSlots(call, 1)) break;
+                SecCertificateRef cert =
+                    SlotHostObject<SecCertificateRef>(call, 0);
+                if(!cert) break;
+                CFDataRef data = nullptr;
+                {
+                    SecurityHostCallQuiescence quiescence;
+                    data = SecCertificateCopyData(cert);
+                }
+                status = data ? errSecSuccess : errSecDecode;
+                guestResult = FinishOwnedResult(status, data);
+                break;
+            }
+            case LC32SecurityOpCertificateCopySubjectSummary: {
+                if(!RequireSlots(call, 1)) break;
+                SecCertificateRef cert =
+                    SlotHostObject<SecCertificateRef>(call, 0);
+                if(!cert) break;
+                CFStringRef summary = nullptr;
+                {
+                    SecurityHostCallQuiescence quiescence;
+                    summary = SecCertificateCopySubjectSummary(cert);
+                }
+                status = summary ? errSecSuccess : errSecDecode;
+                guestResult = FinishOwnedResult(status, summary);
+                break;
+            }
+            case LC32SecurityOpCertificateCopyPublicKey: {
+                if(!RequireSlots(call, 1)) break;
+                SecCertificateRef cert =
+                    SlotHostObject<SecCertificateRef>(call, 0);
+                if(!cert) break;
+                SecKeyRef key = nullptr;
+                {
+                    SecurityHostCallQuiescence quiescence;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                    key = SecCertificateCopyPublicKey(cert);
+#pragma clang diagnostic pop
+                }
+                status = key ? errSecSuccess : errSecDecode;
+                guestResult = FinishOwnedResult(status, key);
+                break;
+            }
+            case LC32SecurityOpCertificateGetTypeID: {
+                if(!RequireSlots(call, 1)) break;
+                status = WriteHostTypeID(
+                    static_cast<u32>(call.slots[0]),
+                    SecCertificateGetTypeID());
+                break;
+            }
+
+            /* Policies */
+            case LC32SecurityOpPolicyCreateBasicX509: {
+                if(!RequireSlots(call, 0)) break;
+                SecPolicyRef policy = nullptr;
+                {
+                    SecurityHostCallQuiescence quiescence;
+                    policy = SecPolicyCreateBasicX509();
+                }
+                status = policy ? errSecSuccess : errSecAllocate;
+                guestResult = FinishOwnedResult(status, policy);
+                break;
+            }
+            case LC32SecurityOpPolicyCreateSSL: {
+                if(!RequireSlots(call, 2)) break;
+                const Boolean server = call.slots[0] != 0;
+                CFStringRef hostname = SlotHostObject<CFStringRef>(call, 1);
+                SecPolicyRef policy = nullptr;
+                {
+                    SecurityHostCallQuiescence quiescence;
+                    policy = SecPolicyCreateSSL(server, hostname);
+                }
+                status = policy ? errSecSuccess : errSecAllocate;
+                guestResult = FinishOwnedResult(status, policy);
+                break;
+            }
+            case LC32SecurityOpPolicyGetTypeID: {
+                if(!RequireSlots(call, 1)) break;
+                status = WriteHostTypeID(
+                    static_cast<u32>(call.slots[0]),
+                    SecPolicyGetTypeID());
+                break;
+            }
+
+            /* Trust */
+            case LC32SecurityOpTrustCreateWithCertificates: {
+                if(!RequireSlots(call, 2)) break;
+                CFTypeRef certs = SlotHostObject<CFTypeRef>(call, 0);
+                CFTypeRef policies = SlotHostObject<CFTypeRef>(call, 1);
+                if(!certs) break;
+                SecTrustRef trust = nullptr;
+                {
+                    SecurityHostCallQuiescence quiescence;
+                    status = SecTrustCreateWithCertificates(
+                        certs, policies, &trust);
+                }
+                guestResult = FinishOwnedResult(status, trust);
+                break;
+            }
+            case LC32SecurityOpTrustEvaluate: {
+                if(!RequireSlots(call, 2)) break;
+                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
+                const u32 guestOutPtr = static_cast<u32>(call.slots[1]);
+                if(!trust) break;
+                SecTrustResultType trustResult = kSecTrustResultInvalid;
+                {
+                    SecurityHostCallQuiescence quiescence;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                    status = SecTrustEvaluate(trust, &trustResult);
+#pragma clang diagnostic pop
+                }
+                if(status == errSecSuccess && guestOutPtr) {
+                    if(!WriteGuestValue(
+                           guestOutPtr, static_cast<uint32_t>(trustResult))) {
+                        status = errSecIO;
+                    }
+                }
+                break;
+            }
+            case LC32SecurityOpTrustCopyPublicKey: {
+                if(!RequireSlots(call, 1)) break;
+                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
+                if(!trust) break;
+                SecKeyRef key = nullptr;
+                {
+                    SecurityHostCallQuiescence quiescence;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                    key = SecTrustCopyPublicKey(trust);
+#pragma clang diagnostic pop
+                }
+                status = key ? errSecSuccess : errSecDecode;
+                guestResult = FinishOwnedResult(status, key);
+                break;
+            }
+            case LC32SecurityOpTrustSetAnchorCertificates: {
+                if(!RequireSlots(call, 2)) break;
+                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
+                CFArrayRef anchors = SlotHostObject<CFArrayRef>(call, 1);
+                if(!trust) break;
+                SecurityHostCallQuiescence quiescence;
+                status = SecTrustSetAnchorCertificates(trust, anchors);
+                break;
+            }
+            case LC32SecurityOpTrustSetAnchorCertificatesOnly: {
+                if(!RequireSlots(call, 2)) break;
+                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
+                if(!trust) break;
+                SecurityHostCallQuiescence quiescence;
+                status = SecTrustSetAnchorCertificatesOnly(
+                    trust, call.slots[1] != 0);
+                break;
+            }
+            case LC32SecurityOpTrustSetVerifyDate: {
+                if(!RequireSlots(call, 2)) break;
+                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
+                CFDateRef verifyDate = SlotHostObject<CFDateRef>(call, 1);
+                if(!trust || !verifyDate) break;
+                SecurityHostCallQuiescence quiescence;
+                status = SecTrustSetVerifyDate(trust, verifyDate);
+                break;
+            }
+            case LC32SecurityOpTrustGetTrustResult: {
+                if(!RequireSlots(call, 2)) break;
+                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
+                const u32 guestOutPtr = static_cast<u32>(call.slots[1]);
+                if(!trust || !guestOutPtr) break;
+                SecTrustResultType trustResult = kSecTrustResultInvalid;
+                {
+                    SecurityHostCallQuiescence quiescence;
+                    status = SecTrustGetTrustResult(trust, &trustResult);
+                }
+                if(status == errSecSuccess &&
+                   !WriteGuestValue(
+                       guestOutPtr, static_cast<uint32_t>(trustResult))) {
+                    status = errSecIO;
+                }
+                break;
+            }
+            case LC32SecurityOpTrustGetCertificateCount: {
+                if(!RequireSlots(call, 2)) break;
+                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
+                const u32 guestOutPtr = static_cast<u32>(call.slots[1]);
+                if(!trust || !guestOutPtr) break;
+                CFIndex count = 0;
+                {
+                    SecurityHostCallQuiescence quiescence;
+                    count = SecTrustGetCertificateCount(trust);
+                }
+                if(count < static_cast<CFIndex>(INT32_MIN) ||
+                   count > static_cast<CFIndex>(INT32_MAX)) {
+                    status = errSecInternalComponent;
+                    break;
+                }
+                status = WriteGuestValue(
+                    guestOutPtr, static_cast<int32_t>(count))
+                    ? errSecSuccess : errSecIO;
+                break;
+            }
+            case LC32SecurityOpTrustGetCertificateAtIndex: {
+                if(!RequireSlots(call, 2)) break;
+                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
+                const CFIndex index = static_cast<CFIndex>(
+                    static_cast<int32_t>(call.slots[1]));
+                if(!trust || index < 0) break;
+                SecCertificateRef cert = nullptr;
+                {
+                    SecurityHostCallQuiescence quiescence;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                    cert = SecTrustGetCertificateAtIndex(trust, index);
+#pragma clang diagnostic pop
+                }
+                status = errSecSuccess;
+                guestResult = cert
+                    ? LC32GuestObjectForBorrowedHostResult((__bridge id)cert)
+                    : 0;
+                break;
+            }
+            case LC32SecurityOpTrustGetTypeID: {
+                if(!RequireSlots(call, 1)) break;
+                status = WriteHostTypeID(
+                    static_cast<u32>(call.slots[0]),
+                    SecTrustGetTypeID());
+                break;
+            }
+
+            /* Keys */
+            case LC32SecurityOpKeyGetBlockSize: {
+                if(!RequireSlots(call, 2)) break;
+                SecKeyRef key = SlotHostObject<SecKeyRef>(call, 0);
+                const u32 guestOutPtr = static_cast<u32>(call.slots[1]);
+                if(!key || !guestOutPtr) break;
+                size_t blockSize = 0;
+                {
+                    SecurityHostCallQuiescence quiescence;
+                    blockSize = SecKeyGetBlockSize(key);
+                }
+                if(blockSize > static_cast<size_t>(UINT32_MAX)) {
+                    status = errSecInternalComponent;
+                    break;
+                }
+                status = WriteGuestValue(
+                    guestOutPtr, static_cast<uint32_t>(blockSize))
+                    ? errSecSuccess : errSecIO;
+                break;
+            }
+            case LC32SecurityOpKeyEncrypt: {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                status = DispatchKeyBufferOp(call, SecKeyEncrypt);
+#pragma clang diagnostic pop
+                break;
+            }
+            case LC32SecurityOpKeyDecrypt: {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                status = DispatchKeyBufferOp(call, SecKeyDecrypt);
+#pragma clang diagnostic pop
+                break;
+            }
+            case LC32SecurityOpKeyRawSign: {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                status = DispatchKeyBufferOp(call, SecKeyRawSign);
+#pragma clang diagnostic pop
+                break;
+            }
+            case LC32SecurityOpKeyRawVerify: {
+                if(!RequireSlots(call, 6)) break;
+                SecKeyRef key = SlotHostObject<SecKeyRef>(call, 0);
+                const SecPadding padding =
+                    static_cast<SecPadding>(call.slots[1]);
+                const u32 guestDataPtr = static_cast<u32>(call.slots[2]);
+                const size_t dataLen = static_cast<size_t>(call.slots[3]);
+                const u32 guestSigPtr = static_cast<u32>(call.slots[4]);
+                const size_t sigLen = static_cast<size_t>(call.slots[5]);
+                if(!key) break;
+                std::vector<uint8_t> dataBuf;
+                std::vector<uint8_t> sigBuf;
+                if(!ReadGuestBytes(guestDataPtr, dataLen, dataBuf) ||
+                   !ReadGuestBytes(guestSigPtr, sigLen, sigBuf)) {
+                    break;
+                }
+                SecurityHostCallQuiescence quiescence;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                status = SecKeyRawVerify(
+                    key, padding,
+                    dataBuf.empty() ? nullptr : dataBuf.data(),
+                    dataBuf.size(),
+                    sigBuf.empty() ? nullptr : sigBuf.data(),
+                    sigBuf.size());
+#pragma clang diagnostic pop
+                break;
+            }
+            case LC32SecurityOpKeyCreateWithData: {
+                if(!RequireSlots(call, 3)) break;
+                CFDataRef keyData = SlotHostObject<CFDataRef>(call, 0);
+                CFDictionaryRef attributes =
+                    SlotHostObject<CFDictionaryRef>(call, 1);
+                const u32 guestErrorOutPtr = static_cast<u32>(call.slots[2]);
+                if(!keyData || !attributes) break;
+                CFErrorRef cfError = nullptr;
+                SecKeyRef key = nullptr;
+                {
+                    SecurityHostCallQuiescence quiescence;
+                    key = SecKeyCreateWithData(
+                        keyData, attributes,
+                        guestErrorOutPtr ? &cfError : nullptr);
+                }
+                if(cfError) {
+                    WriteOwnedGuestError(guestErrorOutPtr, cfError);
+                }
+                status = key ? errSecSuccess : errSecDecode;
+                guestResult = FinishOwnedResult(status, key);
+                break;
+            }
+            case LC32SecurityOpKeyVerifySignature: {
+                if(!RequireSlots(call, 6)) break;
+                SecKeyRef key = SlotHostObject<SecKeyRef>(call, 0);
+                SecKeyAlgorithm algorithm =
+                    SlotHostObject<SecKeyAlgorithm>(call, 1);
+                CFDataRef signedData = SlotHostObject<CFDataRef>(call, 2);
+                CFDataRef signature = SlotHostObject<CFDataRef>(call, 3);
+                const u32 guestErrorOutPtr = static_cast<u32>(call.slots[4]);
+                const u32 guestBoolOutPtr = static_cast<u32>(call.slots[5]);
+                if(!key || !algorithm || !signedData || !signature ||
+                   !guestBoolOutPtr) {
+                    break;
+                }
+                CFErrorRef cfError = nullptr;
+                Boolean ok = false;
+                {
+                    SecurityHostCallQuiescence quiescence;
+                    ok = SecKeyVerifySignature(
+                        key, algorithm, signedData, signature,
+                        guestErrorOutPtr ? &cfError : nullptr);
+                }
+                if(cfError) {
+                    WriteOwnedGuestError(guestErrorOutPtr, cfError);
+                }
+                status = WriteGuestValue(
+                    guestBoolOutPtr, static_cast<uint8_t>(ok ? 1 : 0))
+                    ? errSecSuccess : errSecIO;
+                break;
+            }
+            case LC32SecurityOpKeyGetTypeID: {
+                if(!RequireSlots(call, 1)) break;
+                status = WriteHostTypeID(
+                    static_cast<u32>(call.slots[0]),
+                    SecKeyGetTypeID());
                 break;
             }
         }

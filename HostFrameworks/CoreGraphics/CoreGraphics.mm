@@ -310,6 +310,10 @@ void PathApplierBridge(void *info, const CGPathElement *element) {
     (void)LC32InvokeGuestC(ctx->guestFunction, false, 2, args);
 }
 
+BitmapBacking *FindBitmapBacking(CGContextRef context);
+void SyncBitmapBacking(CGContextRef context, BitmapBacking *backing);
+void SyncGuestToHostBitmapBacking(CGContextRef context, BitmapBacking *backing);
+
 bool ShowLegacyText(CGContextRef context, bool atPoint, CGFloat x, CGFloat y,
                     u32 guestString, size_t length) {
     if(!context || !guestString || !length ||

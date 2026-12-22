@@ -13,6 +13,7 @@
 #include <pthread.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -5917,6 +5918,8 @@ std::string StripGlslComments(const std::string &src) {
     }
     return out;
 }
+
+bool PatchFragmentShaderShadowSamplers(std::string &src, bool isFragment);
 
 bool PatchGlslShaderSource(std::string &source, bool isFragment) {
     std::string stripped = StripGlslComments(source);

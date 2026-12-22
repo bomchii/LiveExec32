@@ -28,17 +28,6 @@ SecAccessControlRef SecAccessControlCreateWithFlags(
     return NULL;
 }
 
-CFDataRef SecCertificateCopyData(SecCertificateRef certificate) {
-    (void)certificate;
-    return NULL;
-}
-
-CFStringRef SecCertificateCopySubjectSummary(
-    SecCertificateRef certificate) {
-    (void)certificate;
-    return NULL;
-}
-
 OSStatus SecCertificateCopyCommonName(SecCertificateRef certificate,
                                       CFStringRef *commonName) {
     (void)certificate;
@@ -65,11 +54,6 @@ CFDataRef SecCertificateCopyNormalizedSubjectSequence(
     return NULL;
 }
 
-SecKeyRef SecCertificateCopyPublicKey(SecCertificateRef certificate) {
-    (void)certificate;
-    return NULL;
-}
-
 CFDataRef SecCertificateCopySerialNumber(SecCertificateRef certificate) {
     (void)certificate;
     return NULL;
@@ -77,10 +61,6 @@ CFDataRef SecCertificateCopySerialNumber(SecCertificateRef certificate) {
 
 CFStringRef SecCreateSharedWebCredentialPassword(void) {
     return NULL;
-}
-
-CFTypeID SecKeyGetTypeID(void) {
-    return 0;
 }
 
 OSStatus SecKeyGeneratePair(CFDictionaryRef parameters,
@@ -95,15 +75,6 @@ OSStatus SecKeyGeneratePair(CFDictionaryRef parameters,
 SecKeyRef SecKeyCreateRandomKey(CFDictionaryRef parameters,
                                 CFErrorRef *error) {
     (void)parameters;
-    LC32SecurityClearError(error);
-    return NULL;
-}
-
-SecKeyRef SecKeyCreateWithData(CFDataRef keyData,
-                               CFDictionaryRef attributes,
-                               CFErrorRef *error) {
-    (void)keyData;
-    (void)attributes;
     LC32SecurityClearError(error);
     return NULL;
 }
@@ -123,17 +94,6 @@ CFDictionaryRef SecKeyCopyAttributes(SecKeyRef key) {
 SecKeyRef SecKeyCopyPublicKey(SecKeyRef key) {
     (void)key;
     return NULL;
-}
-
-Boolean SecKeyVerifySignature(SecKeyRef key, SecKeyAlgorithm algorithm,
-                              CFDataRef signedData, CFDataRef signature,
-                              CFErrorRef *error) {
-    (void)key;
-    (void)algorithm;
-    (void)signedData;
-    (void)signature;
-    LC32SecurityClearError(error);
-    return false;
 }
 
 CFDataRef SecKeyCreateEncryptedData(SecKeyRef key,
@@ -229,20 +189,6 @@ OSStatus SecTrustGetNetworkFetchAllowed(SecTrustRef trust, Boolean *allow) {
     return errSecUnimplemented;
 }
 
-OSStatus SecTrustSetAnchorCertificates(SecTrustRef trust,
-                                       CFArrayRef anchors) {
-    (void)trust;
-    (void)anchors;
-    return errSecUnimplemented;
-}
-
-OSStatus SecTrustSetAnchorCertificatesOnly(SecTrustRef trust,
-                                           Boolean anchorsOnly) {
-    (void)trust;
-    (void)anchorsOnly;
-    return errSecUnimplemented;
-}
-
 OSStatus SecTrustCopyCustomAnchorCertificates(SecTrustRef trust,
                                               CFArrayRef *anchors) {
     (void)trust;
@@ -250,34 +196,9 @@ OSStatus SecTrustCopyCustomAnchorCertificates(SecTrustRef trust,
     return errSecUnimplemented;
 }
 
-OSStatus SecTrustSetVerifyDate(SecTrustRef trust, CFDateRef verifyDate) {
-    (void)trust;
-    (void)verifyDate;
-    return errSecUnimplemented;
-}
-
 CFAbsoluteTime SecTrustGetVerifyTime(SecTrustRef trust) {
     (void)trust;
     return 0;
-}
-
-OSStatus SecTrustGetTrustResult(SecTrustRef trust,
-                                SecTrustResultType *result) {
-    (void)trust;
-    if(result) *result = kSecTrustResultInvalid;
-    return errSecUnimplemented;
-}
-
-CFIndex SecTrustGetCertificateCount(SecTrustRef trust) {
-    (void)trust;
-    return 0;
-}
-
-SecCertificateRef SecTrustGetCertificateAtIndex(SecTrustRef trust,
-                                                 CFIndex index) {
-    (void)trust;
-    (void)index;
-    return NULL;
 }
 
 CFDataRef SecTrustCopyExceptions(SecTrustRef trust) {

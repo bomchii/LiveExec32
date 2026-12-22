@@ -36,6 +36,65 @@ static void LC32RegisterLegacyClass(const char *name, Class superclass) {
 }
 @end
 
+@interface LC32FallbackUIWebView : UIView
+@end
+
+@implementation LC32FallbackUIWebView {
+@private
+    id _delegate;
+    BOOL _scalesPageToFit;
+}
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    return [super initWithCoder:coder];
+}
+- (id)delegate {
+    return _delegate;
+}
+- (void)setDelegate:(id)delegate {
+    _delegate = delegate;
+}
+- (UIScrollView *)scrollView {
+    return nil;
+}
+- (NSURLRequest *)request {
+    return nil;
+}
+- (BOOL)isLoading {
+    return NO;
+}
+- (BOOL)canGoBack {
+    return NO;
+}
+- (BOOL)canGoForward {
+    return NO;
+}
+- (BOOL)scalesPageToFit {
+    return _scalesPageToFit;
+}
+- (void)setScalesPageToFit:(BOOL)scalesPageToFit {
+    _scalesPageToFit = scalesPageToFit;
+}
+- (void)loadRequest:(NSURLRequest *)request {
+    (void)request;
+}
+- (void)loadHTMLString:(NSString *)string baseURL:(NSURL *)baseURL {
+    (void)string;
+    (void)baseURL;
+}
+- (void)stopLoading {
+}
+- (void)reload {
+}
+- (void)goBack {
+}
+- (void)goForward {
+}
+- (NSString *)stringByEvaluatingJavaScriptFromString:(NSString *)script {
+    (void)script;
+    return @"";
+}
+@end
+
 @implementation LC32LegacyNibClasses
 + (void)load {
     // Older nibs name these removed UIKit subclasses directly. UINibDecoder
@@ -48,5 +107,8 @@ static void LC32RegisterLegacyClass(const char *name, Class superclass) {
     LC32RegisterLegacyClass("UIScroller", UIScrollView.class);
     LC32RegisterLegacyClass("UISearchDisplayController",
                             LC32FallbackSearchDisplayController.class);
+    if (!NSClassFromString(@"UIWebView")) {
+        LC32RegisterLegacyClass("UIWebView", LC32FallbackUIWebView.class);
+    }
 }
 @end

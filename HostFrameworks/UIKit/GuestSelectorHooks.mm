@@ -1,8 +1,11 @@
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
+#import <dlfcn.h>
 #import "../LC32/bridge.h"
 #import "../LC32/host_selector_hooks.h"
 #import "LegacyNibLoading.h"
+#include <cstdio>
 #include <cstdlib>
 
 @interface NSBundle (LC32GuestNibLoading)
@@ -321,6 +324,145 @@ static void LC32ApplyLegacyDatePickerStyle(id picker) {
     using IsAvailable = BOOL (*)(id, SEL, UIImagePickerControllerSourceType);
     return ((IsAvailable)LC32NativeHostMethod(self, original))(
         self, original, sourceType);
+}
+@end
+
+@interface LC32LegacyAVAudioSessionHooks : NSObject
+@end
+
+static const void *const kLC32AVAudioSessionDelegateKey =
+    &kLC32AVAudioSessionDelegateKey;
+
+static id LC32AVAudioSessionDelegate(id self, SEL _cmd) {
+    (void)_cmd;
+    return objc_getAssociatedObject(self, kLC32AVAudioSessionDelegateKey);
+}
+
+static void LC32AVAudioSessionSetDelegate(id self, SEL _cmd, id delegate) {
+    (void)_cmd;
+    objc_setAssociatedObject(self, kLC32AVAudioSessionDelegateKey,
+                             delegate, OBJC_ASSOCIATION_ASSIGN);
+}
+
+static BOOL LC32AVAudioSessionInputIsAvailable(id self, SEL _cmd) {
+    (void)_cmd;
+    SEL modern = @selector(isInputAvailable);
+    if(![self respondsToSelector:modern]) return NO;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(self, modern);
+}
+
+static double LC32AVAudioSessionCurrentHardwareSampleRate(id self, SEL _cmd) {
+    (void)_cmd;
+    SEL modern = @selector(sampleRate);
+    if(![self respondsToSelector:modern]) return 0.0;
+    return ((double (*)(id, SEL))objc_msgSend)(self, modern);
+}
+
+static double LC32AVAudioSessionPreferredHardwareSampleRate(id self, SEL _cmd) {
+    (void)_cmd;
+    SEL modern = @selector(preferredSampleRate);
+    if(![self respondsToSelector:modern]) return 0.0;
+    return ((double (*)(id, SEL))objc_msgSend)(self, modern);
+}
+
+static BOOL LC32AVAudioSessionSetPreferredHardwareSampleRate(
+        id self, SEL _cmd, double sampleRate, NSError **outError) {
+    (void)_cmd;
+    SEL modern = @selector(setPreferredSampleRate:error:);
+    if(![self respondsToSelector:modern]) return NO;
+    return ((BOOL (*)(id, SEL, double, NSError **))objc_msgSend)(
+        self, modern, sampleRate, outError);
+}
+
+static NSInteger LC32AVAudioSessionCurrentHardwareInputChannels(
+        id self, SEL _cmd) {
+    (void)_cmd;
+    SEL modern = @selector(inputNumberOfChannels);
+    if(![self respondsToSelector:modern]) return 0;
+    return ((NSInteger (*)(id, SEL))objc_msgSend)(self, modern);
+}
+
+static NSInteger LC32AVAudioSessionCurrentHardwareOutputChannels(
+        id self, SEL _cmd) {
+    (void)_cmd;
+    SEL modern = @selector(outputNumberOfChannels);
+    if(![self respondsToSelector:modern]) return 0;
+    return ((NSInteger (*)(id, SEL))objc_msgSend)(self, modern);
+}
+
+static BOOL LC32AVAudioSessionSetActiveWithFlags(
+        id self, SEL _cmd, BOOL active, NSInteger flags, NSError **outError) {
+    (void)_cmd;
+    SEL modern = @selector(setActive:withOptions:error:);
+    if(![self respondsToSelector:modern]) return NO;
+    return ((BOOL (*)(id, SEL, BOOL, NSUInteger, NSError **))objc_msgSend)(
+        self, modern, active, static_cast<NSUInteger>(flags), outError);
+}
+
+static void LC32AddLegacyMethodIfAbsent(Class cls, SEL sel, IMP imp,
+                                        const char *types) {
+    if(!cls || !sel || !imp || !types) return;
+    if(class_getInstanceMethod(cls, sel)) return;
+    class_addMethod(cls, sel, imp, types);
+}
+
+@implementation LC32LegacyAVAudioSessionHooks
++ (void)load {
+    if(!dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio",
+               RTLD_LAZY)) {
+        (void)dlopen(
+            "/System/Library/Frameworks/AVFoundation.framework/AVFoundation",
+            RTLD_LAZY);
+    }
+    Class avClass = objc_getClass("AVAudioSession");
+    if(!avClass) return;
+
+    char boolTypes[16];
+    char intTypes[16];
+    char doubleTypes[16];
+    char setRateTypes[32];
+    char setActiveTypes[32];
+    snprintf(boolTypes, sizeof(boolTypes), "%s@:", @encode(BOOL));
+    snprintf(intTypes, sizeof(intTypes), "%s@:", @encode(NSInteger));
+    snprintf(doubleTypes, sizeof(doubleTypes), "%s@:", @encode(double));
+    snprintf(setRateTypes, sizeof(setRateTypes), "%s@:%s^@",
+             @encode(BOOL), @encode(double));
+    snprintf(setActiveTypes, sizeof(setActiveTypes), "%s@:%s%s^@",
+             @encode(BOOL), @encode(BOOL), @encode(NSInteger));
+
+    LC32AddLegacyMethodIfAbsent(
+        avClass, sel_registerName("delegate"),
+        reinterpret_cast<IMP>(LC32AVAudioSessionDelegate), "@@:");
+    LC32AddLegacyMethodIfAbsent(
+        avClass, sel_registerName("setDelegate:"),
+        reinterpret_cast<IMP>(LC32AVAudioSessionSetDelegate), "v@:@");
+    LC32AddLegacyMethodIfAbsent(
+        avClass, sel_registerName("inputIsAvailable"),
+        reinterpret_cast<IMP>(LC32AVAudioSessionInputIsAvailable), boolTypes);
+    LC32AddLegacyMethodIfAbsent(
+        avClass, sel_registerName("currentHardwareSampleRate"),
+        reinterpret_cast<IMP>(LC32AVAudioSessionCurrentHardwareSampleRate),
+        doubleTypes);
+    LC32AddLegacyMethodIfAbsent(
+        avClass, sel_registerName("preferredHardwareSampleRate"),
+        reinterpret_cast<IMP>(LC32AVAudioSessionPreferredHardwareSampleRate),
+        doubleTypes);
+    LC32AddLegacyMethodIfAbsent(
+        avClass, sel_registerName("setPreferredHardwareSampleRate:error:"),
+        reinterpret_cast<IMP>(LC32AVAudioSessionSetPreferredHardwareSampleRate),
+        setRateTypes);
+    LC32AddLegacyMethodIfAbsent(
+        avClass, sel_registerName("currentHardwareInputNumberOfChannels"),
+        reinterpret_cast<IMP>(LC32AVAudioSessionCurrentHardwareInputChannels),
+        intTypes);
+    LC32AddLegacyMethodIfAbsent(
+        avClass, sel_registerName("currentHardwareOutputNumberOfChannels"),
+        reinterpret_cast<IMP>(LC32AVAudioSessionCurrentHardwareOutputChannels),
+        intTypes);
+    LC32AddLegacyMethodIfAbsent(
+        avClass, sel_registerName("setActive:withFlags:error:"),
+        reinterpret_cast<IMP>(LC32AVAudioSessionSetActiveWithFlags),
+        setActiveTypes);
 }
 @end
 

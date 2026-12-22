@@ -1,4 +1,4 @@
-// Minimal Security.framework compatibility for legacy applications.
+// Security.framework compatibility bridge for legacy applications.
 //
 // Keep these values in guest memory. A legacy binary binds to the address of
 // each exported variable and then dereferences it to obtain the CFStringRef;
@@ -10,6 +10,8 @@
 
 #import "LC32SecurityBridge.h"
 
+#include <Block.h>
+#include <dispatch/dispatch.h>
 #include <stdlib.h>
 
 /* Private iOS 10 Security ABI used by the bundled CoreTLS image. */
@@ -115,6 +117,8 @@ static inline uint64_t LC32SecurityHostObject(const void *object) {
         (const uint64_t[]){__VA_ARGS__}, \
         (uint32_t)(sizeof((const uint64_t[]){__VA_ARGS__}) / \
                    sizeof(uint64_t)), (status))
+#define LC32_SECURITY_CALL0(opcode, status) \
+    LC32SecurityDispatch((opcode), NULL, 0, (status))
 #define LC32_SECURITY_HOST(value) \
     LC32SecurityHostObject((const void *)(value))
 
@@ -128,6 +132,25 @@ static OSStatus LC32SecurityFinishItemResult(OSStatus status,
         CFRelease((CFTypeRef)(uintptr_t)guestResult);
     }
     return status;
+}
+
+static CFTypeRef LC32SecurityFinishOwnedObject(OSStatus status,
+                                               uint32_t guestResult) {
+    if(status == errSecSuccess) {
+        return (CFTypeRef)(uintptr_t)guestResult;
+    }
+    if(guestResult) {
+        CFRelease((CFTypeRef)(uintptr_t)guestResult);
+    }
+    return NULL;
+}
+
+static CFTypeID LC32SecurityCallTypeID(LC32SecurityOpcode opcode) {
+    uint32_t typeID = 0;
+    OSStatus status = errSecUnimplemented;
+    (void)LC32_SECURITY_CALL(opcode, &status,
+        (uint64_t)(uintptr_t)&typeID);
+    return status == errSecSuccess ? (CFTypeID)typeID : 0;
 }
 
 OSStatus SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
@@ -172,14 +195,7 @@ CFDictionaryRef SecTrustCopyInfo(SecTrustRef trust) {
     const uint32_t guestResult = LC32_SECURITY_CALL(
         LC32SecurityOpTrustCopyInfo, &status,
         LC32_SECURITY_HOST(trust));
-    if(status == errSecSuccess) {
-        return (CFDictionaryRef)(uintptr_t)guestResult;
-    }
-    if(guestResult) {
-        /* Balance a host Copy result if status copyout did not succeed. */
-        CFRelease((CFTypeRef)(uintptr_t)guestResult);
-    }
-    return NULL;
+    return (CFDictionaryRef)LC32SecurityFinishOwnedObject(status, guestResult);
 }
 
 /*
@@ -284,32 +300,63 @@ OSStatus SSLSetProtocolVersionMin(SSLContextRef context,
     return errSecUnimplemented;
 }
 
-OSStatus SecKeyRawVerify(SecKeyRef key, SecPadding padding,
-                         const uint8_t *signedData,
-                         size_t signedDataLength,
-                         const uint8_t *signature,
-                         size_t signatureLength) {
-    (void)key;
-    (void)padding;
-    (void)signedData;
-    (void)signedDataLength;
-    (void)signature;
-    (void)signatureLength;
-    return errSecVerifyFailed;
+/* ---- Certificates (bridged to host Security.framework) ---- */
+
+SecCertificateRef SecCertificateCreateWithData(CFAllocatorRef allocator,
+                                               CFDataRef data) {
+    (void)allocator;
+    if(!data) return NULL;
+    OSStatus status = errSecUnimplemented;
+    const uint32_t guestResult = LC32_SECURITY_CALL(
+        LC32SecurityOpCertificateCreateWithData, &status,
+        LC32_SECURITY_HOST(data));
+    return (SecCertificateRef)LC32SecurityFinishOwnedObject(
+        status, guestResult);
 }
 
-/*
- * These entry points satisfy lazy binds made by the bundled iOS 10 CoreTLS
- * and libnetwork images. Security CF objects cannot be forwarded as native
- * pointers, so object-producing APIs fail without exposing host pointers.
- */
 SecCertificateRef SecCertificateCreateWithBytes(CFAllocatorRef allocator,
-                                                 const UInt8 *bytes,
-                                                 CFIndex length) {
+                                                const UInt8 *bytes,
+                                                CFIndex length) {
     (void)allocator;
-    (void)bytes;
-    (void)length;
-    return NULL;
+    if(!bytes || length <= 0) return NULL;
+    OSStatus status = errSecUnimplemented;
+    const uint32_t guestResult = LC32_SECURITY_CALL(
+        LC32SecurityOpCertificateCreateWithBytes, &status,
+        (uint64_t)(uintptr_t)bytes,
+        (uint64_t)(uint32_t)length);
+    return (SecCertificateRef)LC32SecurityFinishOwnedObject(
+        status, guestResult);
+}
+
+CFDataRef SecCertificateCopyData(SecCertificateRef certificate) {
+    if(!certificate) return NULL;
+    OSStatus status = errSecUnimplemented;
+    const uint32_t guestResult = LC32_SECURITY_CALL(
+        LC32SecurityOpCertificateCopyData, &status,
+        LC32_SECURITY_HOST(certificate));
+    return (CFDataRef)LC32SecurityFinishOwnedObject(status, guestResult);
+}
+
+CFStringRef SecCertificateCopySubjectSummary(SecCertificateRef certificate) {
+    if(!certificate) return NULL;
+    OSStatus status = errSecUnimplemented;
+    const uint32_t guestResult = LC32_SECURITY_CALL(
+        LC32SecurityOpCertificateCopySubjectSummary, &status,
+        LC32_SECURITY_HOST(certificate));
+    return (CFStringRef)LC32SecurityFinishOwnedObject(status, guestResult);
+}
+
+SecKeyRef SecCertificateCopyPublicKey(SecCertificateRef certificate) {
+    if(!certificate) return NULL;
+    OSStatus status = errSecUnimplemented;
+    const uint32_t guestResult = LC32_SECURITY_CALL(
+        LC32SecurityOpCertificateCopyPublicKey, &status,
+        LC32_SECURITY_HOST(certificate));
+    return (SecKeyRef)LC32SecurityFinishOwnedObject(status, guestResult);
+}
+
+CFTypeID SecCertificateGetTypeID(void) {
+    return LC32SecurityCallTypeID(LC32SecurityOpCertificateGetTypeID);
 }
 
 const UInt8 *SecCertificateGetBytePtr(SecCertificateRef certificate) {
@@ -322,9 +369,311 @@ CFIndex SecCertificateGetLength(SecCertificateRef certificate) {
     return 0;
 }
 
-CFTypeID SecCertificateGetTypeID(void) {
-    return 0;
+/* ---- Policies (bridged to host Security.framework) ---- */
+
+SecPolicyRef SecPolicyCreateBasicX509(void) {
+    OSStatus status = errSecUnimplemented;
+    const uint32_t guestResult = LC32_SECURITY_CALL0(
+        LC32SecurityOpPolicyCreateBasicX509, &status);
+    return (SecPolicyRef)LC32SecurityFinishOwnedObject(status, guestResult);
 }
+
+SecPolicyRef SecPolicyCreateSSL(Boolean server, CFStringRef hostname) {
+    OSStatus status = errSecUnimplemented;
+    const uint32_t guestResult = LC32_SECURITY_CALL(
+        LC32SecurityOpPolicyCreateSSL, &status,
+        (uint64_t)(server ? 1 : 0),
+        LC32_SECURITY_HOST(hostname));
+    return (SecPolicyRef)LC32SecurityFinishOwnedObject(status, guestResult);
+}
+
+CFTypeID SecPolicyGetTypeID(void) {
+    return LC32SecurityCallTypeID(LC32SecurityOpPolicyGetTypeID);
+}
+
+/* ---- Trust (bridged to host Security.framework) ---- */
+
+OSStatus SecTrustCreateWithCertificates(CFTypeRef certificates,
+                                        CFTypeRef policies,
+                                        SecTrustRef *trust) {
+    if(trust) *trust = NULL;
+    if(!certificates || !trust) return errSecParam;
+    OSStatus status = errSecUnimplemented;
+    const uint32_t guestResult = LC32_SECURITY_CALL(
+        LC32SecurityOpTrustCreateWithCertificates, &status,
+        LC32_SECURITY_HOST(certificates),
+        LC32_SECURITY_HOST(policies));
+    return LC32SecurityFinishItemResult(
+        status, guestResult, (CFTypeRef *)trust);
+}
+
+OSStatus SecTrustEvaluate(SecTrustRef trust, SecTrustResultType *result) {
+    if(result) *result = kSecTrustResultInvalid;
+    if(!trust) return errSecParam;
+    uint32_t outResult = (uint32_t)kSecTrustResultInvalid;
+    OSStatus status = errSecUnimplemented;
+    (void)LC32_SECURITY_CALL(
+        LC32SecurityOpTrustEvaluate, &status,
+        LC32_SECURITY_HOST(trust),
+        (uint64_t)(uintptr_t)(result ? &outResult : NULL));
+    if(status == errSecSuccess && result) {
+        *result = (SecTrustResultType)outResult;
+    }
+    return status;
+}
+
+OSStatus SecTrustEvaluateAsync(SecTrustRef trust, dispatch_queue_t queue,
+                               SecTrustCallback result) {
+    if(!trust || !queue || !result) return errSecParam;
+    SecTrustCallback resultCopy = Block_copy(result);
+    if(!resultCopy) return errSecAllocate;
+    CFRetain(trust);
+    dispatch_async(queue, ^{
+        SecTrustResultType trustResult = kSecTrustResultInvalid;
+        (void)SecTrustEvaluate(trust, &trustResult);
+        resultCopy(trust, trustResult);
+        Block_release(resultCopy);
+        CFRelease(trust);
+    });
+    return errSecSuccess;
+}
+
+SecKeyRef SecTrustCopyPublicKey(SecTrustRef trust) {
+    if(!trust) return NULL;
+    OSStatus status = errSecUnimplemented;
+    const uint32_t guestResult = LC32_SECURITY_CALL(
+        LC32SecurityOpTrustCopyPublicKey, &status,
+        LC32_SECURITY_HOST(trust));
+    return (SecKeyRef)LC32SecurityFinishOwnedObject(status, guestResult);
+}
+
+OSStatus SecTrustSetAnchorCertificates(SecTrustRef trust,
+                                       CFArrayRef anchors) {
+    if(!trust) return errSecParam;
+    OSStatus status = errSecUnimplemented;
+    (void)LC32_SECURITY_CALL(
+        LC32SecurityOpTrustSetAnchorCertificates, &status,
+        LC32_SECURITY_HOST(trust),
+        LC32_SECURITY_HOST(anchors));
+    return status;
+}
+
+OSStatus SecTrustSetAnchorCertificatesOnly(SecTrustRef trust,
+                                           Boolean anchorsOnly) {
+    if(!trust) return errSecParam;
+    OSStatus status = errSecUnimplemented;
+    (void)LC32_SECURITY_CALL(
+        LC32SecurityOpTrustSetAnchorCertificatesOnly, &status,
+        LC32_SECURITY_HOST(trust),
+        (uint64_t)(anchorsOnly ? 1 : 0));
+    return status;
+}
+
+OSStatus SecTrustSetVerifyDate(SecTrustRef trust, CFDateRef verifyDate) {
+    if(!trust || !verifyDate) return errSecParam;
+    OSStatus status = errSecUnimplemented;
+    (void)LC32_SECURITY_CALL(
+        LC32SecurityOpTrustSetVerifyDate, &status,
+        LC32_SECURITY_HOST(trust),
+        LC32_SECURITY_HOST(verifyDate));
+    return status;
+}
+
+OSStatus SecTrustGetTrustResult(SecTrustRef trust,
+                                SecTrustResultType *result) {
+    if(result) *result = kSecTrustResultInvalid;
+    if(!trust || !result) return errSecParam;
+    uint32_t outResult = (uint32_t)kSecTrustResultInvalid;
+    OSStatus status = errSecUnimplemented;
+    (void)LC32_SECURITY_CALL(
+        LC32SecurityOpTrustGetTrustResult, &status,
+        LC32_SECURITY_HOST(trust),
+        (uint64_t)(uintptr_t)&outResult);
+    if(status == errSecSuccess) {
+        *result = (SecTrustResultType)outResult;
+    }
+    return status;
+}
+
+CFIndex SecTrustGetCertificateCount(SecTrustRef trust) {
+    if(!trust) return 0;
+    int32_t count = 0;
+    OSStatus status = errSecUnimplemented;
+    (void)LC32_SECURITY_CALL(
+        LC32SecurityOpTrustGetCertificateCount, &status,
+        LC32_SECURITY_HOST(trust),
+        (uint64_t)(uintptr_t)&count);
+    return status == errSecSuccess ? (CFIndex)count : 0;
+}
+
+SecCertificateRef SecTrustGetCertificateAtIndex(SecTrustRef trust,
+                                                CFIndex index) {
+    if(!trust || index < 0) return NULL;
+    OSStatus status = errSecUnimplemented;
+    const uint32_t guestResult = LC32_SECURITY_CALL(
+        LC32SecurityOpTrustGetCertificateAtIndex, &status,
+        LC32_SECURITY_HOST(trust),
+        (uint64_t)(uint32_t)index);
+    /* SecTrustGetCertificateAtIndex follows the Core Foundation Get rule. */
+    return status == errSecSuccess
+        ? (SecCertificateRef)(uintptr_t)guestResult : NULL;
+}
+
+CFTypeID SecTrustGetTypeID(void) {
+    return LC32SecurityCallTypeID(LC32SecurityOpTrustGetTypeID);
+}
+
+OSStatus SecTrustSetOCSPResponse(SecTrustRef trust,
+                                 CFTypeRef responseData) {
+    (void)trust;
+    (void)responseData;
+    return errSecUnimplemented;
+}
+
+OSStatus SecTrustSetSignedCertificateTimestamps(SecTrustRef trust,
+                                                 CFArrayRef sctArray) {
+    (void)trust;
+    (void)sctArray;
+    return errSecUnimplemented;
+}
+
+/* ---- Keys (bridged to host Security.framework) ---- */
+
+size_t SecKeyGetBlockSize(SecKeyRef key) {
+    if(!key) return 0;
+    uint32_t blockSize = 0;
+    OSStatus status = errSecUnimplemented;
+    (void)LC32_SECURITY_CALL(
+        LC32SecurityOpKeyGetBlockSize, &status,
+        LC32_SECURITY_HOST(key),
+        (uint64_t)(uintptr_t)&blockSize);
+    return status == errSecSuccess ? (size_t)blockSize : 0;
+}
+
+OSStatus SecKeyEncrypt(SecKeyRef key, SecPadding padding,
+                       const uint8_t *plainText, size_t plainTextLen,
+                       uint8_t *cipherText, size_t *cipherTextLen) {
+    if(!key || !cipherTextLen) return errSecParam;
+    if(plainTextLen && !plainText) return errSecParam;
+    uint32_t ioLen = (uint32_t)(*cipherTextLen);
+    OSStatus status = errSecUnimplemented;
+    (void)LC32_SECURITY_CALL(
+        LC32SecurityOpKeyEncrypt, &status,
+        LC32_SECURITY_HOST(key),
+        (uint64_t)(uint32_t)padding,
+        (uint64_t)(uintptr_t)plainText,
+        (uint64_t)(uint32_t)plainTextLen,
+        (uint64_t)(uintptr_t)cipherText,
+        (uint64_t)(uintptr_t)&ioLen);
+    *cipherTextLen = (size_t)ioLen;
+    return status;
+}
+
+OSStatus SecKeyDecrypt(SecKeyRef key, SecPadding padding,
+                       const uint8_t *cipherText, size_t cipherTextLen,
+                       uint8_t *plainText, size_t *plainTextLen) {
+    if(!key || !plainTextLen) return errSecParam;
+    if(cipherTextLen && !cipherText) return errSecParam;
+    uint32_t ioLen = (uint32_t)(*plainTextLen);
+    OSStatus status = errSecUnimplemented;
+    (void)LC32_SECURITY_CALL(
+        LC32SecurityOpKeyDecrypt, &status,
+        LC32_SECURITY_HOST(key),
+        (uint64_t)(uint32_t)padding,
+        (uint64_t)(uintptr_t)cipherText,
+        (uint64_t)(uint32_t)cipherTextLen,
+        (uint64_t)(uintptr_t)plainText,
+        (uint64_t)(uintptr_t)&ioLen);
+    *plainTextLen = (size_t)ioLen;
+    return status;
+}
+
+OSStatus SecKeyRawSign(SecKeyRef key, SecPadding padding,
+                       const uint8_t *dataToSign, size_t dataToSignLen,
+                       uint8_t *signature, size_t *signatureLen) {
+    if(!key || !signatureLen) return errSecParam;
+    if(dataToSignLen && !dataToSign) return errSecParam;
+    uint32_t ioLen = (uint32_t)(*signatureLen);
+    OSStatus status = errSecUnimplemented;
+    (void)LC32_SECURITY_CALL(
+        LC32SecurityOpKeyRawSign, &status,
+        LC32_SECURITY_HOST(key),
+        (uint64_t)(uint32_t)padding,
+        (uint64_t)(uintptr_t)dataToSign,
+        (uint64_t)(uint32_t)dataToSignLen,
+        (uint64_t)(uintptr_t)signature,
+        (uint64_t)(uintptr_t)&ioLen);
+    *signatureLen = (size_t)ioLen;
+    return status;
+}
+
+OSStatus SecKeyRawVerify(SecKeyRef key, SecPadding padding,
+                         const uint8_t *signedData,
+                         size_t signedDataLength,
+                         const uint8_t *signature,
+                         size_t signatureLength) {
+    if(!key) return errSecParam;
+    if((signedDataLength && !signedData) ||
+       (signatureLength && !signature)) {
+        return errSecParam;
+    }
+    OSStatus status = errSecUnimplemented;
+    (void)LC32_SECURITY_CALL(
+        LC32SecurityOpKeyRawVerify, &status,
+        LC32_SECURITY_HOST(key),
+        (uint64_t)(uint32_t)padding,
+        (uint64_t)(uintptr_t)signedData,
+        (uint64_t)(uint32_t)signedDataLength,
+        (uint64_t)(uintptr_t)signature,
+        (uint64_t)(uint32_t)signatureLength);
+    return status;
+}
+
+SecKeyRef SecKeyCreateWithData(CFDataRef keyData,
+                               CFDictionaryRef attributes,
+                               CFErrorRef *error) {
+    if(error) *error = NULL;
+    if(!keyData || !attributes) return NULL;
+    uint32_t guestError = 0;
+    OSStatus status = errSecUnimplemented;
+    const uint32_t guestResult = LC32_SECURITY_CALL(
+        LC32SecurityOpKeyCreateWithData, &status,
+        LC32_SECURITY_HOST(keyData),
+        LC32_SECURITY_HOST(attributes),
+        (uint64_t)(uintptr_t)(error ? &guestError : NULL));
+    if(error && guestError) {
+        *error = (CFErrorRef)(uintptr_t)guestError;
+    }
+    return (SecKeyRef)LC32SecurityFinishOwnedObject(status, guestResult);
+}
+
+Boolean SecKeyVerifySignature(SecKeyRef key, SecKeyAlgorithm algorithm,
+                              CFDataRef signedData, CFDataRef signature,
+                              CFErrorRef *error) {
+    if(error) *error = NULL;
+    if(!key || !algorithm || !signedData || !signature) return false;
+    uint32_t guestError = 0;
+    uint8_t verified = 0;
+    OSStatus status = errSecUnimplemented;
+    (void)LC32_SECURITY_CALL(
+        LC32SecurityOpKeyVerifySignature, &status,
+        LC32_SECURITY_HOST(key),
+        LC32_SECURITY_HOST(algorithm),
+        LC32_SECURITY_HOST(signedData),
+        LC32_SECURITY_HOST(signature),
+        (uint64_t)(uintptr_t)(error ? &guestError : NULL),
+        (uint64_t)(uintptr_t)&verified);
+    if(error && guestError) {
+        *error = (CFErrorRef)(uintptr_t)guestError;
+    }
+    return status == errSecSuccess && verified != 0;
+}
+
+CFTypeID SecKeyGetTypeID(void) {
+    return LC32SecurityCallTypeID(LC32SecurityOpKeyGetTypeID);
+}
+
+/* Remaining CoreTLS / Identity lazy-bind stubs. */
 
 CFDataRef SecECKeyCopyPublicBits(SecKeyRef key) {
     (void)key;
@@ -375,117 +724,9 @@ CFDataRef SecKeyCreateSignature(SecKeyRef key,
     return NULL;
 }
 
-OSStatus SecKeyDecrypt(SecKeyRef key, SecPadding padding,
-                       const uint8_t *cipherText, size_t cipherTextLen,
-                       uint8_t *plainText, size_t *plainTextLen) {
-    (void)key;
-    (void)padding;
-    (void)cipherText;
-    (void)cipherTextLen;
-    (void)plainText;
-    if(plainTextLen) *plainTextLen = 0;
-    return errSecUnimplemented;
-}
-
 CFIndex SecKeyGetAlgorithmId(SecKeyRef key) {
     (void)key;
     return 0;
-}
-
-OSStatus SecKeyRawSign(SecKeyRef key, SecPadding padding,
-                       const uint8_t *dataToSign, size_t dataToSignLen,
-                       uint8_t *signature, size_t *signatureLen) {
-    (void)key;
-    (void)padding;
-    (void)dataToSign;
-    (void)dataToSignLen;
-    (void)signature;
-    if(signatureLen) *signatureLen = 0;
-    return errSecUnimplemented;
-}
-
-SecPolicyRef SecPolicyCreateSSL(Boolean server, CFStringRef hostname) {
-    (void)server;
-    (void)hostname;
-    return NULL;
-}
-
-CFTypeID SecPolicyGetTypeID(void) {
-    return 0;
-}
-
-OSStatus SecTrustEvaluateAsync(SecTrustRef trust, dispatch_queue_t queue,
-                               SecTrustCallback result) {
-    (void)trust;
-    (void)queue;
-    (void)result;
-    return errSecUnimplemented;
-}
-
-CFTypeID SecTrustGetTypeID(void) {
-    return 0;
-}
-
-OSStatus SecTrustSetOCSPResponse(SecTrustRef trust,
-                                 CFTypeRef responseData) {
-    (void)trust;
-    (void)responseData;
-    return errSecUnimplemented;
-}
-
-OSStatus SecTrustSetSignedCertificateTimestamps(SecTrustRef trust,
-                                                 CFArrayRef sctArray) {
-    (void)trust;
-    (void)sctArray;
-    return errSecUnimplemented;
-}
-
-SecCertificateRef SecCertificateCreateWithData(CFAllocatorRef allocator,
-                                                CFDataRef data) {
-    (void)allocator;
-    (void)data;
-    return NULL;
-}
-
-SecPolicyRef SecPolicyCreateBasicX509(void) {
-    return NULL;
-}
-
-OSStatus SecTrustCreateWithCertificates(CFTypeRef certificates,
-                                        CFTypeRef policies,
-                                        SecTrustRef *trust) {
-    (void)certificates;
-    (void)policies;
-    if(trust) *trust = NULL;
-    return errSecUnimplemented;
-}
-
-OSStatus SecTrustEvaluate(SecTrustRef trust, SecTrustResultType *result) {
-    (void)trust;
-    if(result) *result = kSecTrustResultInvalid;
-    return errSecUnimplemented;
-}
-
-SecKeyRef SecTrustCopyPublicKey(SecTrustRef trust) {
-    (void)trust;
-    return NULL;
-}
-
-size_t SecKeyGetBlockSize(SecKeyRef key) {
-    (void)key;
-    return 0;
-}
-
-OSStatus SecKeyEncrypt(SecKeyRef key, SecPadding padding,
-                       const uint8_t *plainText, size_t plainTextLen,
-                       uint8_t *cipherText, size_t *cipherTextLen) {
-    (void)key;
-    (void)padding;
-    (void)plainText;
-    (void)plainTextLen;
-    (void)cipherText;
-    if(cipherTextLen) *cipherTextLen = 0;
-    return errSecUnimplemented;
 }
 
 int SecRandomCopyBytes(SecRandomRef random, size_t count, uint8_t *bytes) {

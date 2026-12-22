@@ -10,8 +10,7 @@
  * GameKit is compiled with:
  *   -Xclang -disable-objc-default-synthesize-properties
  *   -Werror=objc-property-implementation
- * Every @property below therefore has an explicit @synthesize or explicit
- * getter and setter.
+ * Every @property below therefore has explicit getter and setter methods.
  */
 
 #pragma clang diagnostic push
@@ -56,15 +55,61 @@ typedef int LC32GKPeerConnectionState;
     void *_dataReceiveContext;
 }
 
-@synthesize delegate = _delegate;
-@synthesize sessionID = _sessionID;
-@synthesize displayName = _displayName;
-@synthesize sessionMode = _sessionMode;
-@synthesize peerID = _peerID;
-@synthesize available = _available;
-@synthesize busy = _busy;
-@synthesize wifiEnabled = _wifiEnabled;
-@synthesize disconnectTimeout = _disconnectTimeout;
+- (id)delegate {
+    return _delegate;
+}
+
+- (void)setDelegate:(id)delegate {
+    _delegate = delegate;
+}
+
+- (NSString *)sessionID {
+    return _sessionID;
+}
+
+- (NSString *)displayName {
+    return _displayName;
+}
+
+- (LC32GKSessionMode)sessionMode {
+    return _sessionMode;
+}
+
+- (NSString *)peerID {
+    return _peerID;
+}
+
+- (BOOL)isAvailable {
+    return _available;
+}
+
+- (void)setAvailable:(BOOL)available {
+    _available = available;
+}
+
+- (BOOL)isBusy {
+    return _busy;
+}
+
+- (void)setBusy:(BOOL)busy {
+    _busy = busy;
+}
+
+- (BOOL)wifiEnabled {
+    return _wifiEnabled;
+}
+
+- (void)setWifiEnabled:(BOOL)wifiEnabled {
+    _wifiEnabled = wifiEnabled;
+}
+
+- (NSTimeInterval)disconnectTimeout {
+    return _disconnectTimeout;
+}
+
+- (void)setDisconnectTimeout:(NSTimeInterval)disconnectTimeout {
+    _disconnectTimeout = disconnectTimeout;
+}
 
 - (instancetype)initWithSessionID:(NSString *)sessionID
                       displayName:(NSString *)name
@@ -203,9 +248,25 @@ typedef NSUInteger LC32GKPeerPickerConnectionType;
     BOOL _visible;
 }
 
-@synthesize connectionTypesMask = _connectionTypesMask;
-@synthesize delegate = _delegate;
-@synthesize visible = _visible;
+- (LC32GKPeerPickerConnectionType)connectionTypesMask {
+    return _connectionTypesMask;
+}
+
+- (void)setConnectionTypesMask:(LC32GKPeerPickerConnectionType)connectionTypesMask {
+    _connectionTypesMask = connectionTypesMask;
+}
+
+- (id)delegate {
+    return _delegate;
+}
+
+- (void)setDelegate:(id)delegate {
+    _delegate = delegate;
+}
+
+- (BOOL)isVisible {
+    return _visible;
+}
 
 - (instancetype)init {
     self = [super init];
