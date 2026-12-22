@@ -2,9 +2,8 @@
 #import <Foundation/Foundation+LC32.h>
 
 /*
- * Keep guest exports at stable ARM32 addresses while binding each object to
- * the native framework constant. This preserves native key/identifier
- * identity when a guest collection crosses the bridge.
+ * Keep guest exports at stable ARM32 addresses without loading the host
+ * AddressBookUI framework (avoids contacts TCC prompts/aborts).
  */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -34,7 +33,6 @@ LC32_CONST_STR_DECL(NSString *const ABPersonSocialProfilesProperty)
 LC32_CONST_STR_DECL(NSString *const ABPersonUrlAddressesProperty)
 
 __attribute__((constructor)) static void LC32InitializeAddressBookUIConstants(void) {
-    LC32LoadHostFramework("AddressBookUI");
     LC32_CONST_STR_INIT(ABPersonBirthdayProperty);
     LC32_CONST_STR_INIT(ABPersonDatesProperty);
     LC32_CONST_STR_INIT(ABPersonDepartmentNameProperty);

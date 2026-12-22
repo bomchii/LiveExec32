@@ -1,8 +1,10 @@
 #import <CoreMedia/CMTime.h>
+#import <CoreMedia/CMTimeRange.h>
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -12,6 +14,9 @@
 namespace {
 
 const void *kSessionKey = &kSessionKey;
+const void *kPreparedKey = &kPreparedKey;
+const void *kPresentedMoviePlayerKey = &kPresentedMoviePlayerKey;
+const void *kFallbackVolumeKey = &kFallbackVolumeKey;
 
 NSString *const kAVItemDidPlayToEndNotification = @"AVPlayerItemDidPlayToEndTimeNotification";
 NSString *const kAVItemFailedToPlayToEndNotification = @"AVPlayerItemFailedToPlayToEndTimeNotification";
@@ -23,8 +28,14 @@ NSString *const kMPPlaybackDidFinishReasonKey = @"MPMoviePlayerPlaybackDidFinish
 
 using VoidMethodIMP = void (*)(id, SEL);
 using DoubleMethodIMP = double (*)(id, SEL);
+using SetDoubleMethodIMP = void (*)(id, SEL, double);
+using FloatMethodIMP = float (*)(id, SEL);
+using SetFloatMethodIMP = void (*)(id, SEL, float);
+using BoolMethodIMP = BOOL (*)(id, SEL);
 using IntegerMethodIMP = NSInteger (*)(id, SEL);
 using UIntegerMethodIMP = NSUInteger (*)(id, SEL);
+using ObjectMethodIMP = id (*)(id, SEL);
+using SetObjectMethodIMP = void (*)(id, SEL, id);
 using CMTimeMethodIMP = CMTime (*)(id, SEL);
 using SeekToTimeIMP = void (*)(id, SEL, CMTime);
 using FactoryWithObjectIMP = id (*)(id, SEL, id);
@@ -34,8 +45,19 @@ VoidMethodIMP sOrigPause = nullptr;
 VoidMethodIMP sOrigStop = nullptr;
 VoidMethodIMP sOrigPrepareToPlay = nullptr;
 DoubleMethodIMP sOrigCurrentPlaybackTime = nullptr;
+SetDoubleMethodIMP sOrigSetCurrentPlaybackTime = nullptr;
+DoubleMethodIMP sOrigDuration = nullptr;
+DoubleMethodIMP sOrigPlayableDuration = nullptr;
+BoolMethodIMP sOrigIsPreparedToPlay = nullptr;
 IntegerMethodIMP sOrigPlaybackState = nullptr;
 UIntegerMethodIMP sOrigLoadState = nullptr;
+SetObjectMethodIMP sOrigPresentMoviePlayerVC = nullptr;
+VoidMethodIMP sOrigDismissMoviePlayerVC = nullptr;
+ObjectMethodIMP sOrigMediaQueryItems = nullptr;
+ObjectMethodIMP sOrigMediaQueryCollections = nullptr;
+ObjectMethodIMP sOrigIPodMusicPlayer = nullptr;
+FloatMethodIMP sOrigMusicPlayerVolume = nullptr;
+SetFloatMethodIMP sOrigSetMusicPlayerVolume = nullptr;
 
 BOOL LC32LegacyAVPlayerOverlayEnabled(void) {
     const char *disable = getenv("LC32_DISABLE_AVPLAYER_OVERLAY");
@@ -108,6 +130,57 @@ IMP LC32ReplaceNullaryMethod(Class cls, const char *selectorName,
     IMP original = method_getImplementation(method);
     class_replaceMethod(cls, selector, replacement, method_getTypeEncoding(method));
     return original;
+}
+
+IMP LC32ReplaceUnaryMethod(Class cls, const char *selectorName,
+                           const char *expectedReturnType,
+                           const char *expectedArgType,
+                           IMP replacement) {
+    if (!cls || !selectorName || !expectedReturnType || !expectedArgType || !replacement) {
+        return nullptr;
+    }
+    SEL selector = sel_registerName(selectorName);
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method || method_getNumberOfArguments(method) != 3) return nullptr;
+    char returnType[16] = {};
+    char argType[16] = {};
+    method_getReturnType(method, returnType, sizeof(returnType));
+    method_getArgumentType(method, 2, argType, sizeof(argType));
+    if (strcmp(returnType, expectedReturnType) != 0 ||
+        strcmp(argType, expectedArgType) != 0) {
+        return nullptr;
+    }
+    IMP original = method_getImplementation(method);
+    class_replaceMethod(cls, selector, replacement, method_getTypeEncoding(method));
+    return original;
+}
+
+IMP LC32AddOrReplaceMethod(Class cls, const char *selectorName,
+                           const char *typeEncoding,
+                           IMP replacement) {
+    if (!cls || !selectorName || !typeEncoding || !replacement) return nullptr;
+    SEL selector = sel_registerName(selectorName);
+    Method method = class_getInstanceMethod(cls, selector);
+    IMP original = method ? method_getImplementation(method) : nullptr;
+    class_replaceMethod(cls, selector, replacement,
+        method ? method_getTypeEncoding(method) : typeEncoding);
+    return original;
+}
+
+BOOL LC32HasMediaLibraryAuthorization(void) {
+    id description = [NSBundle.mainBundle
+        objectForInfoDictionaryKey:@"NSAppleMusicUsageDescription"];
+    if (![description isKindOfClass:NSString.class] ||
+        [(NSString *)description length] == 0) {
+        return NO;
+    }
+    Class mediaLibraryClass = NSClassFromString(@"MPMediaLibrary");
+    SEL authSel = @selector(authorizationStatus);
+    if (!mediaLibraryClass || ![mediaLibraryClass respondsToSelector:authSel]) {
+        return NO;
+    }
+    NSInteger status = ((IntegerMethodIMP)objc_msgSend)(mediaLibraryClass, authSel);
+    return status == 3; // MPMediaLibraryAuthorizationStatusAuthorized
 }
 
 } // namespace
@@ -525,6 +598,8 @@ void LC32MoviePlayerPlay(id self, SEL _cmd) {
         [previousSession finishWithReason:2 postNotification:NO];
     }
 
+    objc_setAssociatedObject(self, kPreparedKey, @YES,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [newSession startWithItemClass:itemClass playerClass:playerClass playerVCClass:playerVCClass];
 }
 
@@ -546,7 +621,17 @@ void LC32MoviePlayerStop(id self, SEL _cmd) {
 }
 
 void LC32MoviePlayerPrepareToPlay(id self, SEL _cmd) {
+    objc_setAssociatedObject(self, kPreparedKey, @YES,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (sOrigPrepareToPlay) sOrigPrepareToPlay(self, _cmd);
+    __weak id weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [NSNotificationCenter.defaultCenter
+            postNotificationName:kMPLoadStateDidChangeNotification
+                          object:strongSelf];
+    });
 }
 
 NSTimeInterval LC32MoviePlayerCurrentPlaybackTime(id self, SEL _cmd) {
@@ -562,6 +647,75 @@ NSTimeInterval LC32MoviePlayerCurrentPlaybackTime(id self, SEL _cmd) {
     return sOrigCurrentPlaybackTime ? sOrigCurrentPlaybackTime(self, _cmd) : 0.0;
 }
 
+void LC32MoviePlayerSetCurrentPlaybackTime(id self, SEL _cmd, NSTimeInterval playbackTime) {
+    LC32AVPlayerOverlaySession *session = LC32ActiveSession(self);
+    if (session) {
+        id player = session.player;
+        SEL seekSel = @selector(seekToTime:);
+        if (player && [player respondsToSelector:seekSel]) {
+            NSTimeInterval clamped = (isfinite(playbackTime) && playbackTime > 0.0)
+                ? playbackTime : 0.0;
+            ((SeekToTimeIMP)objc_msgSend)(
+                player, seekSel, CMTimeMakeWithSeconds(clamped, 600));
+        }
+        return;
+    }
+    if (sOrigSetCurrentPlaybackTime) sOrigSetCurrentPlaybackTime(self, _cmd, playbackTime);
+}
+
+NSTimeInterval LC32MoviePlayerDuration(id self, SEL _cmd) {
+    LC32AVPlayerOverlaySession *session = LC32ActiveSession(self);
+    if (session) {
+        id playerItem = session.playerItem;
+        SEL durationSel = @selector(duration);
+        if (playerItem && [playerItem respondsToSelector:durationSel]) {
+            CMTime duration = ((CMTimeMethodIMP)objc_msgSend)(playerItem, durationSel);
+            if (CMTIME_IS_NUMERIC(duration)) {
+                double seconds = CMTimeGetSeconds(duration);
+                return (isfinite(seconds) && seconds > 0.0) ? seconds : 0.0;
+            }
+        }
+        return 0.0;
+    }
+    return sOrigDuration ? sOrigDuration(self, _cmd) : 0.0;
+}
+
+NSTimeInterval LC32MoviePlayerPlayableDuration(id self, SEL _cmd) {
+    LC32AVPlayerOverlaySession *session = LC32ActiveSession(self);
+    if (session) {
+        id playerItem = session.playerItem;
+        if (playerItem) {
+            @try {
+                id ranges = [playerItem valueForKey:@"loadedTimeRanges"];
+                if ([ranges isKindOfClass:NSArray.class] && [(NSArray *)ranges count] > 0) {
+                    NSValue *first = [(NSArray *)ranges firstObject];
+                    if ([first isKindOfClass:NSValue.class]) {
+                        CMTimeRange range = kCMTimeRangeInvalid;
+                        [first getValue:&range];
+                        if (CMTIMERANGE_IS_VALID(range) &&
+                            CMTIME_IS_NUMERIC(range.start) &&
+                            CMTIME_IS_NUMERIC(range.duration)) {
+                            CMTime end = CMTimeAdd(range.start, range.duration);
+                            double seconds = CMTimeGetSeconds(end);
+                            if (isfinite(seconds) && seconds >= 0.0) return seconds;
+                        }
+                    }
+                }
+            } @catch (NSException *) {
+            }
+        }
+        return LC32MoviePlayerDuration(self, @selector(duration));
+    }
+    return sOrigPlayableDuration ? sOrigPlayableDuration(self, _cmd) : 0.0;
+}
+
+BOOL LC32MoviePlayerIsPreparedToPlay(id self, SEL _cmd) {
+    if (LC32ActiveSession(self)) return YES;
+    NSNumber *prepared = objc_getAssociatedObject(self, kPreparedKey);
+    if (prepared.boolValue) return YES;
+    return sOrigIsPreparedToPlay ? sOrigIsPreparedToPlay(self, _cmd) : NO;
+}
+
 NSInteger LC32MoviePlayerPlaybackState(id self, SEL _cmd) {
     LC32AVPlayerOverlaySession *session = LC32ActiveSession(self);
     if (session) {
@@ -571,11 +725,97 @@ NSInteger LC32MoviePlayerPlaybackState(id self, SEL _cmd) {
 }
 
 NSUInteger LC32MoviePlayerLoadState(id self, SEL _cmd) {
-    LC32AVPlayerOverlaySession *session = LC32ActiveSession(self);
-    if (session) {
+    if (LC32ActiveSession(self)) {
+        return 3; // MPMovieLoadStatePlayable | MPMovieLoadStatePlaythroughOK
+    }
+    NSNumber *prepared = objc_getAssociatedObject(self, kPreparedKey);
+    if (prepared.boolValue) {
         return 3; // MPMovieLoadStatePlayable | MPMovieLoadStatePlaythroughOK
     }
     return sOrigLoadState ? sOrigLoadState(self, _cmd) : 0;
+}
+
+void LC32PresentMoviePlayerViewControllerAnimated(id self, SEL _cmd, id moviePlayerVC) {
+    id moviePlayer = nil;
+    if (moviePlayerVC) {
+        @try {
+            moviePlayer = [moviePlayerVC valueForKey:@"moviePlayer"];
+        } @catch (NSException *) {
+            moviePlayer = nil;
+        }
+    }
+    NSURL *contentURL = nil;
+    if (moviePlayer) {
+        @try {
+            id value = [moviePlayer valueForKey:@"contentURL"];
+            if ([value isKindOfClass:NSURL.class]) contentURL = (NSURL *)value;
+        } @catch (NSException *) {
+            contentURL = nil;
+        }
+    }
+    if (moviePlayer && contentURL) {
+        objc_setAssociatedObject(self, kPresentedMoviePlayerKey, moviePlayer,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        SEL playSel = @selector(play);
+        if ([moviePlayer respondsToSelector:playSel]) {
+            ((VoidMethodIMP)objc_msgSend)(moviePlayer, playSel);
+        }
+        return;
+    }
+    if (sOrigPresentMoviePlayerVC) {
+        sOrigPresentMoviePlayerVC(self, _cmd, moviePlayerVC);
+    }
+}
+
+void LC32DismissMoviePlayerViewControllerAnimated(id self, SEL _cmd) {
+    id moviePlayer = objc_getAssociatedObject(self, kPresentedMoviePlayerKey);
+    if (moviePlayer) {
+        objc_setAssociatedObject(self, kPresentedMoviePlayerKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        SEL stopSel = @selector(stop);
+        if ([moviePlayer respondsToSelector:stopSel]) {
+            ((VoidMethodIMP)objc_msgSend)(moviePlayer, stopSel);
+        }
+        return;
+    }
+    if (sOrigDismissMoviePlayerVC) {
+        sOrigDismissMoviePlayerVC(self, _cmd);
+    }
+}
+
+id LC32MediaQueryItems(id self, SEL _cmd) {
+    if (!LC32HasMediaLibraryAuthorization()) return @[];
+    return sOrigMediaQueryItems ? sOrigMediaQueryItems(self, _cmd) : @[];
+}
+
+id LC32MediaQueryCollections(id self, SEL _cmd) {
+    if (!LC32HasMediaLibraryAuthorization()) return @[];
+    return sOrigMediaQueryCollections ? sOrigMediaQueryCollections(self, _cmd) : @[];
+}
+
+id LC32MusicPlayerIPodMusicPlayer(id self, SEL _cmd) {
+    if (!LC32HasMediaLibraryAuthorization()) return nil;
+    return sOrigIPodMusicPlayer ? sOrigIPodMusicPlayer(self, _cmd) : nil;
+}
+
+float LC32MusicPlayerVolume(id self, SEL _cmd) {
+    if (!LC32HasMediaLibraryAuthorization()) {
+        NSNumber *stored = objc_getAssociatedObject(self, kFallbackVolumeKey);
+        return stored ? stored.floatValue : 1.0f;
+    }
+    return sOrigMusicPlayerVolume ? sOrigMusicPlayerVolume(self, _cmd) : 1.0f;
+}
+
+void LC32MusicPlayerSetVolume(id self, SEL _cmd, float volume) {
+    if (!LC32HasMediaLibraryAuthorization()) {
+        float clamped = isfinite(volume) ? volume : 0.0f;
+        if (clamped < 0.0f) clamped = 0.0f;
+        if (clamped > 1.0f) clamped = 1.0f;
+        objc_setAssociatedObject(self, kFallbackVolumeKey, @(clamped),
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    if (sOrigSetMusicPlayerVolume) sOrigSetMusicPlayerVolume(self, _cmd, volume);
 }
 
 } // namespace
@@ -588,6 +828,31 @@ NSUInteger LC32MoviePlayerLoadState(id self, SEL _cmd) {
 + (void)load {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        dlopen("/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer", RTLD_LAZY);
+
+        Class mediaQueryClass = NSClassFromString(@"MPMediaQuery");
+        if (mediaQueryClass) {
+            sOrigMediaQueryItems = (ObjectMethodIMP)LC32ReplaceNullaryMethod(
+                mediaQueryClass, "items", @encode(id), (IMP)LC32MediaQueryItems);
+            sOrigMediaQueryCollections = (ObjectMethodIMP)LC32ReplaceNullaryMethod(
+                mediaQueryClass, "collections", @encode(id), (IMP)LC32MediaQueryCollections);
+        }
+
+        Class musicPlayerClass = NSClassFromString(@"MPMusicPlayerController");
+        if (musicPlayerClass) {
+            Class musicPlayerMeta = object_getClass(musicPlayerClass);
+            if (musicPlayerMeta) {
+                sOrigIPodMusicPlayer = (ObjectMethodIMP)LC32ReplaceNullaryMethod(
+                    musicPlayerMeta, "iPodMusicPlayer", @encode(id),
+                    (IMP)LC32MusicPlayerIPodMusicPlayer);
+            }
+            sOrigMusicPlayerVolume = (FloatMethodIMP)LC32ReplaceNullaryMethod(
+                musicPlayerClass, "volume", @encode(float), (IMP)LC32MusicPlayerVolume);
+            sOrigSetMusicPlayerVolume = (SetFloatMethodIMP)LC32ReplaceUnaryMethod(
+                musicPlayerClass, "setVolume:", @encode(void), @encode(float),
+                (IMP)LC32MusicPlayerSetVolume);
+        }
+
         if (!LC32LegacyAVPlayerOverlayEnabled()) return;
         Class mpClass = NSClassFromString(@"MPMoviePlayerController");
         if (!mpClass) return;
@@ -602,12 +867,30 @@ NSUInteger LC32MoviePlayerLoadState(id self, SEL _cmd) {
         sOrigCurrentPlaybackTime = (DoubleMethodIMP)LC32ReplaceNullaryMethod(
             mpClass, "currentPlaybackTime", @encode(double),
             (IMP)LC32MoviePlayerCurrentPlaybackTime);
+        sOrigSetCurrentPlaybackTime = (SetDoubleMethodIMP)LC32ReplaceUnaryMethod(
+            mpClass, "setCurrentPlaybackTime:", @encode(void), @encode(double),
+            (IMP)LC32MoviePlayerSetCurrentPlaybackTime);
+        sOrigDuration = (DoubleMethodIMP)LC32ReplaceNullaryMethod(
+            mpClass, "duration", @encode(double), (IMP)LC32MoviePlayerDuration);
+        sOrigPlayableDuration = (DoubleMethodIMP)LC32ReplaceNullaryMethod(
+            mpClass, "playableDuration", @encode(double),
+            (IMP)LC32MoviePlayerPlayableDuration);
+        sOrigIsPreparedToPlay = (BoolMethodIMP)LC32ReplaceNullaryMethod(
+            mpClass, "isPreparedToPlay", @encode(BOOL),
+            (IMP)LC32MoviePlayerIsPreparedToPlay);
         sOrigPlaybackState = (IntegerMethodIMP)LC32ReplaceNullaryMethod(
             mpClass, "playbackState", @encode(NSInteger),
             (IMP)LC32MoviePlayerPlaybackState);
         sOrigLoadState = (UIntegerMethodIMP)LC32ReplaceNullaryMethod(
             mpClass, "loadState", @encode(NSUInteger),
             (IMP)LC32MoviePlayerLoadState);
+
+        sOrigPresentMoviePlayerVC = (SetObjectMethodIMP)LC32AddOrReplaceMethod(
+            UIViewController.class, "presentMoviePlayerViewControllerAnimated:",
+            "v@:@", (IMP)LC32PresentMoviePlayerViewControllerAnimated);
+        sOrigDismissMoviePlayerVC = (VoidMethodIMP)LC32AddOrReplaceMethod(
+            UIViewController.class, "dismissMoviePlayerViewControllerAnimated",
+            "v@:", (IMP)LC32DismissMoviePlayerViewControllerAnimated);
     });
 }
 

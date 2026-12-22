@@ -14,10 +14,34 @@
  * descriptor, and the wrapper's copy helper preserves its normal lifetime.
  */
 
+static void LC32GameKitInvokeNotAuthenticated(
+        void (^completionHandler)(NSError *error)) {
+    if(!completionHandler) return;
+#if __has_feature(objc_arc)
+    void (^copied)(NSError *) = [completionHandler copy];
+#else
+    void (^copied)(NSError *) = Block_copy(completionHandler);
+#endif
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSError *error = [NSError errorWithDomain:@"GKErrorDomain"
+                                             code:2
+                                         userInfo:nil];
+        copied(error);
+#if !__has_feature(objc_arc)
+        Block_release(copied);
+#endif
+    });
+}
+
 @implementation GKAchievement (LC32LegacyBlockCompatibility)
 
 - (void)reportAchievementWithCompletionHandler:
         (void (^)(NSError *error))completionHandler {
+    if(![GKLocalPlayer localPlayer].isAuthenticated) {
+        LC32GameKitInvokeNotAuthenticated(completionHandler);
+        return;
+    }
+
     void (^typedHandler)(NSError *) = nil;
     if(completionHandler) {
         typedHandler = ^(NSError *error) {
@@ -58,21 +82,7 @@
 - (void)reportScoreWithCompletionHandler:
         (void (^)(NSError *error))completionHandler {
     if(![GKLocalPlayer localPlayer].isAuthenticated) {
-        if(!completionHandler) return;
-#if __has_feature(objc_arc)
-        void (^copied)(NSError *) = [completionHandler copy];
-#else
-        void (^copied)(NSError *) = Block_copy(completionHandler);
-#endif
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NSError *error = [NSError errorWithDomain:@"GKErrorDomain"
-                                                 code:2
-                                             userInfo:nil];
-            copied(error);
-#if !__has_feature(objc_arc)
-            Block_release(copied);
-#endif
-        });
+        LC32GameKitInvokeNotAuthenticated(completionHandler);
         return;
     }
 
@@ -91,6 +101,11 @@
 
 - (void)authenticateWithCompletionHandler:
         (void (^)(NSError *error))completionHandler {
+    if(!self.isAuthenticated) {
+        LC32GameKitInvokeNotAuthenticated(completionHandler);
+        return;
+    }
+
     void (^typedHandler)(NSError *) = nil;
     if(completionHandler) {
         typedHandler = ^(NSError *error) {

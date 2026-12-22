@@ -233,6 +233,39 @@ Twitter_FILES = $(filter-out \
   $(GENERATED_FRAMEWORKS_ROOT)/Twitter/TWRequest.m, \
   $(call framework_sources,Twitter))
 
+# TCC-safe and removed legacy frameworks implemented as guest-only shims.
+CoreBluetooth_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/CoreBluetooth/CBCentralManager.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/CoreBluetooth/CBPeripheralManager.m, \
+  $(call framework_sources,CoreBluetooth))
+
+AssetsLibrary_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/AssetsLibrary/ALAssetsLibrary.m, \
+  $(call framework_sources,AssetsLibrary))
+
+EventKit_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/EventKit/EKEventStore.m, \
+  $(call framework_sources,EventKit))
+
+AddressBookUI_FRAMEWORKS = LC32 UIKit Foundation
+AddressBookUI_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/AddressBookUI/ABPeoplePickerNavigationController.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/AddressBookUI/ABPersonViewController.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/AddressBookUI/ABNewPersonViewController.m, \
+  $(call framework_sources,AddressBookUI))
+
+Social_FRAMEWORKS = LC32 UIKit Foundation
+Social_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/Social/SLComposeViewController.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/Social/SLRequest.m, \
+  $(call framework_sources,Social))
+
+NewsstandKit_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/NewsstandKit/NKLibrary.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/NewsstandKit/NKIssue.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/NewsstandKit/NKAssetDownload.m, \
+  $(call framework_sources,NewsstandKit))
+
 # These SDK headers require ARC for weak Objective-C properties.
 MapKit_CFLAGS = -fobjc-arc
 StoreKit_CFLAGS = -fobjc-arc
@@ -323,6 +356,12 @@ iAd.all.framework.variables: | \
   Foundation.all.framework.variables
 Twitter: | UIKit Foundation
 Twitter.all.framework.variables: | \
+  UIKit.all.framework.variables Foundation.all.framework.variables
+AddressBookUI: | UIKit Foundation
+AddressBookUI.all.framework.variables: | \
+  UIKit.all.framework.variables Foundation.all.framework.variables
+Social: | UIKit Foundation
+Social.all.framework.variables: | \
   UIKit.all.framework.variables Foundation.all.framework.variables
 endif
 

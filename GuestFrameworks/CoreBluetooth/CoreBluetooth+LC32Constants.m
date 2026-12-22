@@ -3,7 +3,8 @@
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
-/* Bind guest proxies to the native framework's canonical object constants. */
+/* Keep guest exports at stable ARM32 addresses without loading the host
+ * CoreBluetooth framework (avoids TCC prompts/aborts in legacy apps). */
 #define LC32_COREBLUETOOTH_OBJECT_CONSTANTS(X) \
     X(CBATTErrorDomain) \
     X(CBAdvertisementDataIsConnectable) \
@@ -44,7 +45,6 @@ LC32_COREBLUETOOTH_OBJECT_CONSTANTS(LC32_DECLARE_OBJECT_CONSTANT)
 
 __attribute__((constructor))
 static void LC32InitializeCoreBluetoothObjectConstants(void) {
-    LC32LoadHostFramework("CoreBluetooth");
 #define LC32_INITIALIZE_OBJECT_CONSTANT(name) LC32_CONST_STR_INIT(name);
     LC32_COREBLUETOOTH_OBJECT_CONSTANTS(LC32_INITIALIZE_OBJECT_CONSTANT)
 #undef LC32_INITIALIZE_OBJECT_CONSTANT
