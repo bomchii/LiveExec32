@@ -263,6 +263,12 @@ extern void *_LC32XpcClassForType(uint8_t type);""",
 )
 int_h = must_replace(
     int_h,
+    "#include <sys/types.h>",
+    "#include <sys/types.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>",
+    "xpc_internal.h:stdio+stdlib+string",
+)
+int_h = must_replace(
+    int_h,
     "struct xpc_object {\n",
     "struct xpc_object {\n\tvoid *\t\t\tisa;\n",
     "xpc_internal.h:struct xpc_object isa",
@@ -532,6 +538,9 @@ for rel in ("subr_nvlist.c", "subr_nvpair.c"):
 #ifndef nitems
 #define nitems(x) (sizeof((x)) / sizeof((x)[0]))
 #endif
+#ifndef __packed
+#define __packed __attribute__((__packed__))
+#endif
 """
     write_text(rel, hdr + txt)
 PYEOF
@@ -546,6 +555,7 @@ COMMON_CFLAGS="
     -fPIC
     -Wno-deprecated-declarations
     -DOS_OBJECT_USE_OBJC=0
+    -D_VA_LIST_DECLARED=1
     -fblocks
     -I$COMPAT_DIR
     -I$STAGED_SRC
