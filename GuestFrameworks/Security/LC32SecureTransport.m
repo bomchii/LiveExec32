@@ -355,11 +355,16 @@ static OSStatus LC32SSLBuildTrustFromChain(LC32SSLContext *ctx,
     NSMutableArray *certs = [[NSMutableArray alloc] init];
     for (const mbedtls_x509_crt *c = chain; c != NULL; c = c->next) {
         if (c->raw.p && c->raw.len > 0 && c->raw.len <= (size_t)LONG_MAX) {
-            SecCertificateRef cert = SecCertificateCreateWithBytes(
+            CFDataRef certData = CFDataCreate(
                 kCFAllocatorDefault, c->raw.p, (CFIndex)c->raw.len);
-            if (cert) {
-                [certs addObject:(id)cert];
-                CFRelease(cert);
+            if (certData) {
+                SecCertificateRef cert = SecCertificateCreateWithData(
+                    kCFAllocatorDefault, certData);
+                CFRelease(certData);
+                if (cert) {
+                    [certs addObject:(id)cert];
+                    CFRelease(cert);
+                }
             }
         }
     }
