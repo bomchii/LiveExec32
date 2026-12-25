@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+export LC_ALL=C
 
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd "$SCRIPT_DIR/.." && pwd)
@@ -84,6 +85,9 @@ comm -23 "$TEMP_ROOT/core_required" "$TEMP_ROOT/actual" > "$TEMP_ROOT/core_missi
 if [ -s "$TEMP_ROOT/core_missing" ]; then
     echo "libxpc.dylib is missing core class/runtime symbols:" >&2
     sed 's/^/  /' "$TEMP_ROOT/core_missing" >&2
+    echo "Diagnostics: actual_count=$(awk 'END { print NR + 0 }' "$TEMP_ROOT/actual")" >&2
+    grep -E '^(__libxpc_initializer|_xpc_array_create|_xpc_error_connection_invalid)$' "$TEMP_ROOT/actual" | sed 's/^/  in-actual: /' >&2 || true
+    xcrun nm -gU "$LIBXPC" | grep -E '(__libxpc_initializer|_xpc_array_create|_xpc_error_connection_invalid)$' | sed 's/^/  nm-gU: /' >&2 || true
     exit 1
 fi
 
