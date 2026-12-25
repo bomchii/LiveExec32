@@ -1134,7 +1134,8 @@ bool PreferGLES2ContextEnabled() {
 
 int ConfiguredLimitFps() {
     static const int fps = []() -> int {
-        const char *value = getenv("LC32_LIMIT_FPS");
+        const char *value = getenv("LC32_MAX_FPS");
+        if(!value || !*value) value = getenv("LC32_LIMIT_FPS");
         if(!value || !*value) return 0;
         char *end = nullptr;
         const long parsed = strtol(value, &end, 10);
@@ -3337,7 +3338,7 @@ uint32_t DispatchMapBuffer(const LC32OpenGLESCall &call, bool range) {
                 }
             }
         }
-        if(CurrentContextIsES1() && access == GL_WRITE_ONLY_OES) {
+        if(access == GL_WRITE_ONLY_OES) {
             uploadWithSubDataOnUnmap = true;
             writable = true;
         } else {

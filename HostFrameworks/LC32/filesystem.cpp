@@ -12,6 +12,8 @@
 #include "darwin_file_syscalls.h"
 #include "filesystem.h"
 
+extern "C" const char *LC32LegacyFontFolderHostPath(void);
+
 using namespace std;
 
 namespace {
@@ -564,6 +566,29 @@ bool LC32Filesystem::pathGuestToHost(const char *input, char *output) {
     } else if(!NormalizeGuestAbsolutePath(input, normalizedPath)) {
         return false;
     }
+
+    static const char kLegacyFontCachePrefix[] = "/System/Library/Fonts/Cache";
+    static const size_t kLegacyFontCachePrefixLen =
+        sizeof(kLegacyFontCachePrefix) - 1;
+    const char *legacyFontEnv = getenv("LC32_LEGACY_FONT_FOLDER");
+    if((legacyFontEnv == nullptr || strcmp(legacyFontEnv, "0") != 0) &&
+            strncmp(normalizedPath, kLegacyFontCachePrefix,
+                kLegacyFontCachePrefixLen) == 0 &&
+            (normalizedPath[kLegacyFontCachePrefixLen] == '\0' ||
+             normalizedPath[kLegacyFontCachePrefixLen] == '/')) {
+        const char *hostFontDir = LC32LegacyFontFolderHostPath();
+        if(hostFontDir != nullptr && hostFontDir[0] != '\0') {
+            const char *remainder = normalizedPath + kLegacyFontCachePrefixLen;
+            const int length = snprintf(
+                output, PATH_MAX, "%s%s", hostFontDir, remainder);
+            if(length < 0 || length >= PATH_MAX) {
+                errno = ENAMETOOLONG;
+                return false;
+            }
+            return true;
+        }
+    }
+
     if(!pathLeftToRight(
             guestmpVec, hostmpVec, normalizedPath, output)) {
         return false;

@@ -9,6 +9,7 @@
 #include "LC32LegacyRotation.h"
 #include "LC32NativeViewGeometry.h"
 #include "LC32ClassicPresentation.h"
+#import "../LC32/host_selector_hooks.h"
 #include "../CoreGraphics/LC32CoreGraphicsHost.h"
 
 #include <atomic>
@@ -3084,7 +3085,38 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
             LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas) {
         scale = MIN((CGFloat)1, scale);
     }
-    if(scale > 0 && isfinite(scale)) {
+    CGFloat scaleX = scale;
+    CGFloat scaleY = scale;
+    const char *aspectEnv = getenv("LC32_ASPECT");
+    if(aspectEnv && aspectEnv[0] != '\0' &&
+            strcmp(aspectEnv, "auto") != 0 &&
+            strcmp(aspectEnv, "original") != 0 &&
+            transformedWidth > 0 && transformedHeight > 0) {
+        if(strcmp(aspectEnv, "fill") == 0) {
+            scaleX = viewportSize.width / transformedWidth;
+            scaleY = viewportSize.height / transformedHeight;
+        } else {
+            CGFloat landscapeRatio = 0;
+            if(strcmp(aspectEnv, "3:2") == 0) landscapeRatio = 3.0 / 2.0;
+            else if(strcmp(aspectEnv, "4:3") == 0) landscapeRatio = 4.0 / 3.0;
+            else if(strcmp(aspectEnv, "16:9") == 0 ||
+                    strcmp(aspectEnv, "wide") == 0) landscapeRatio = 16.0 / 9.0;
+            if(landscapeRatio > 0) {
+                const bool isLandscape = transformedWidth >= transformedHeight;
+                const CGFloat targetAspect =
+                    isLandscape ? landscapeRatio : (1.0 / landscapeRatio);
+                CGFloat targetW = viewportSize.width;
+                CGFloat targetH = targetW / targetAspect;
+                if(targetH > viewportSize.height) {
+                    targetH = viewportSize.height;
+                    targetW = targetH * targetAspect;
+                }
+                scaleX = targetW / transformedWidth;
+                scaleY = targetH / transformedHeight;
+            }
+        }
+    }
+    if(scaleX > 0 && isfinite(scaleX) && scaleY > 0 && isfinite(scaleY)) {
         const CGRect desiredContentBounds = CGRectMake(
             canonicalBounds.origin.x, canonicalBounds.origin.y,
             logicalSize.width, logicalSize.height);
@@ -3096,7 +3128,8 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
             0, 0, logicalSize.width, logicalSize.height);
         canvasView.center = CGPointMake(
             CGRectGetMidX(viewport), CGRectGetMidY(viewport));
-        canvasView.transform = CGAffineTransformScale(rotation, scale, scale);
+        canvasView.transform = CGAffineTransformConcat(
+            rotation, CGAffineTransformMakeScale(scaleX, scaleY));
 
         /* Use UIView's native implementations so a mirrored guest subclass
          * cannot turn a host geometry callback into a nested guest call. Keep
@@ -3563,6 +3596,79 @@ extern "C" u32 LC32UIKitGetLegacyStatusBarOrientation(void) {
 @end
 
 #endif // LC32_UIKIT_COMPATIBILITY
+
+static bool LC32UIKitParseIOSVersion(const char *raw, NSInteger outParts[3],
+                                    int *outCount) {
+    if(!raw || !raw[0] || !outParts) return false;
+    NSInteger parts[3] = {0, 0, 0};
+    const char *cursor = raw;
+    for(int index = 0; index < 3; ++index) {
+        if(*cursor < '0' || *cursor > '9') return false;
+        errno = 0;
+        char *end = nullptr;
+        const long value = strtol(cursor, &end, 10);
+        if(errno != 0 || end == cursor || value < 0 || value > 999) {
+            return false;
+        }
+        if(index == 0 && value < 1) return false;
+        parts[index] = static_cast<NSInteger>(value);
+        cursor = end;
+        if(*cursor == '\0') {
+            outParts[0] = parts[0];
+            outParts[1] = parts[1];
+            outParts[2] = parts[2];
+            if(outCount) *outCount = index + 1;
+            return true;
+        }
+        if(*cursor != '.') return false;
+        ++cursor;
+    }
+    return false;
+}
+
+static NSString *LC32UIKitSpoofedSystemVersion() {
+    // Do not latch in +load: LC32RunGuest applies bundle quirks / env files
+    // after dyld finishes loading host frameworks.
+    const char *env = getenv("LC32_IOS_VERSION");
+    if(env && strcmp(env, "host") == 0) return nil;
+    if(env && env[0]) {
+        NSInteger parts[3] = {0, 0, 0};
+        int count = 0;
+        if(LC32UIKitParseIOSVersion(env, parts, &count)) {
+            if(count == 3) {
+                return [NSString stringWithFormat:@"%ld.%ld.%ld",
+                    static_cast<long>(parts[0]),
+                    static_cast<long>(parts[1]),
+                    static_cast<long>(parts[2])];
+            }
+            return [NSString stringWithUTF8String:env];
+        }
+    }
+    return @"10.3.3";
+}
+
+@interface UIDevice (LC32SpoofedSystemVersion)
+- (NSString *)lc32_guestSystemVersion;
+@end
+
+@implementation UIDevice (LC32SpoofedSystemVersion)
+
++ (void)load {
+    LC32RegisterHostSelectorHook(
+        objc_getClass("UIDevice"),
+        @selector(systemVersion),
+        {@selector(lc32_guestSystemVersion), nullptr});
+}
+
+- (NSString *)lc32_guestSystemVersion {
+    NSString *spoofed = LC32UIKitSpoofedSystemVersion();
+    if(spoofed) return spoofed;
+    const SEL selector = @selector(systemVersion);
+    return ((NSString *(*)(id, SEL))LC32NativeHostMethod(
+        self, selector))(self, selector);
+}
+
+@end
 
 /*
  * Sentinel returned to the guest UIApplicationMain shim when the host run

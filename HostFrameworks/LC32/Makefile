@@ -75,14 +75,16 @@ LiveExec32Shared_FILES = \
 	../Security/Security.mm ../CoreGraphics/CoreGraphics.mm \
 	../SystemConfiguration/SystemConfiguration.mm \
 	../ImageIO/ImageIO.mm \
-	../CoreText/CoreText.mm ../CoreMedia/CoreMedia.mm ../CoreVideo/CoreVideo.mm \
+	../CoreText/CoreText.mm ../CoreText/LegacyFontFolder.mm \
+	../CoreMedia/CoreMedia.mm ../CoreVideo/CoreVideo.mm \
+	../CloudKit/CloudKit.mm \
 	../AudioToolbox/AudioToolbox.mm \
 	../Accelerate/Accelerate.mm \
 	../OpenAL/OpenAL.mm ../OpenGLES/OpenGLES.mm ../UIKit/UIKit.mm \
 	../UIKit/LegacyAutoLayout.mm ../UIKit/LegacyFonts.mm ../UIKit/LegacyAlerts.mm \
 	../UIKit/LegacyRotation.mm ../UIKit/LegacyNibLoading.mm ../UIKit/LegacyNibClasses.mm ../UIKit/GuestSelectorHooks.mm \
 	../UIKit/GuestScreenMetrics.mm ../UIKit/GuestStatusBar.mm ../UIKit/ClassicPresentation.mm \
-	../UIKit/LegacyMoviePlayer.mm
+	../UIKit/LegacyMoviePlayer.mm ../UIKit/LegacyTraitLayout.mm
 LiveExec32Shared_CFLAGS = \
 	-I. -I$(DYNARMIC_ROOT)/src -I../../include -DDYNARMIC_MASTER \
 	-I../../External/mini-gdbstub/include -DLC32_DEBUG_LOGS=$(LC32_DEBUG_LOGS) \
@@ -95,6 +97,9 @@ crash_exception.mm_CFLAGS = -fobjc-arc
 ../UIKit/GuestStatusBar.mm_CFLAGS = -fobjc-arc
 ../UIKit/ClassicPresentation.mm_CFLAGS = -fobjc-arc
 ../UIKit/LegacyMoviePlayer.mm_CFLAGS = -fobjc-arc
+../UIKit/LegacyTraitLayout.mm_CFLAGS = -fobjc-arc
+../CloudKit/CloudKit.mm_CFLAGS = -fobjc-arc
+../CoreText/LegacyFontFolder.mm_CFLAGS = -fobjc-arc
 LiveExec32Shared_OBJ_FILES = $(DYNARMIC_STATIC_LIBS)
 LiveExec32Shared_LDFLAGS = -L../../External/mini-gdbstub/build -Wl,-weak-lMobileGestalt
 LiveExec32Shared_LIBRARIES = gdbstub

@@ -11,6 +11,12 @@
 extern "C" {
 #endif
 
+__attribute__((visibility("hidden")))
+void LC32RecordLastHostCall(const char *kind, const char *name);
+
+__attribute__((visibility("hidden")))
+const char *LC32GetLastHostCall(void);
+
 __attribute__((cold, noreturn, visibility("hidden")))
 void LC32ThrowGuestCrashException(
     const char *report, size_t reportLength,

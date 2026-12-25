@@ -262,7 +262,25 @@ static bool LC32PrepareHostInvocationValue(const char *type, u32 guestStorage,
             uint32_t guestPtr = 0;
             if(!LC32ReadGuestInvocationValue(guestStorage, guestPtr))
                 return false;
-            const uintptr_t hostPtr = guestPtr;
+            uintptr_t hostPtr = 0;
+            if(guestPtr != 0) {
+                if(*type == '^' && type[1] == '@') {
+                    // An ARM32 object-pointer-to-pointer (e.g. NSError **) holds a
+                    // 4-byte guest id slot, not an 8-byte host id. Passing a raw
+                    // page pointer would corrupt memory; pass NULL safely.
+                    hostPtr = 0;
+                } else {
+                    const int required = (*type == '*') ? PROT_READ : (PROT_READ | PROT_WRITE);
+                    char *hostPage = get_memory_page_with_permissions(guestPtr, required);
+                    if(!hostPage && *type == '^') {
+                        hostPage = get_memory_page_with_permissions(guestPtr, PROT_READ);
+                    }
+                    if(hostPage) {
+                        hostPtr = reinterpret_cast<uintptr_t>(
+                            hostPage + (guestPtr & DYN_PAGE_MASK));
+                    }
+                }
+            }
             LC32StoreHostInvocationValue(hostStorage, hostPtr);
             return nativeSize == sizeof(void *);
         }

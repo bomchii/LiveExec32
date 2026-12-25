@@ -21,11 +21,17 @@ void *kPlayerItemStatusContext = &kPlayerItemStatusContext;
 
 NSString *const kAVItemDidPlayToEndNotification = @"AVPlayerItemDidPlayToEndTimeNotification";
 NSString *const kAVItemFailedToPlayToEndNotification = @"AVPlayerItemFailedToPlayToEndTimeNotification";
+NSString *const kAVItemPlaybackStalledNotification = @"AVPlayerItemPlaybackStalledNotification";
 
 NSString *const kMPLoadStateDidChangeNotification = @"MPMoviePlayerLoadStateDidChangeNotification";
 NSString *const kMPPlaybackStateDidChangeNotification = @"MPMoviePlayerPlaybackStateDidChangeNotification";
 NSString *const kMPPlaybackDidFinishNotification = @"MPMoviePlayerPlaybackDidFinishNotification";
 NSString *const kMPPlaybackDidFinishReasonKey = @"MPMoviePlayerPlaybackDidFinishReasonUserInfoKey";
+NSString *const kMPThumbnailRequestDidFinishNotification =
+    @"MPMoviePlayerThumbnailImageRequestDidFinishNotification";
+NSString *const kMPThumbnailImageKey = @"MPMoviePlayerThumbnailImageKey";
+NSString *const kMPThumbnailTimeKey = @"MPMoviePlayerThumbnailTimeKey";
+NSString *const kMPThumbnailErrorKey = @"MPMoviePlayerThumbnailErrorKey";
 
 using VoidMethodIMP = void (*)(id, SEL);
 using DoubleMethodIMP = double (*)(id, SEL);
@@ -40,6 +46,11 @@ using SetObjectMethodIMP = void (*)(id, SEL, id);
 using CMTimeMethodIMP = CMTime (*)(id, SEL);
 using SeekToTimeIMP = void (*)(id, SEL, CMTime);
 using FactoryWithObjectIMP = id (*)(id, SEL, id);
+using FactoryWithURLOptionsIMP = id (*)(id, SEL, NSURL *, NSDictionary *);
+using CopyCGImageAtTimeIMP = CGImageRef (*)(id, SEL, CMTime, CMTime *, NSError **);
+using LoadValuesAsyncIMP = void (*)(id, SEL, NSArray *, void (^)(void));
+using ThumbnailAtTimeIMP = id (*)(id, SEL, NSTimeInterval, NSInteger);
+using RequestThumbnailsIMP = void (*)(id, SEL, NSArray *, NSInteger);
 
 VoidMethodIMP sOrigPlay = nullptr;
 VoidMethodIMP sOrigPause = nullptr;
@@ -52,6 +63,9 @@ DoubleMethodIMP sOrigPlayableDuration = nullptr;
 BoolMethodIMP sOrigIsPreparedToPlay = nullptr;
 IntegerMethodIMP sOrigPlaybackState = nullptr;
 UIntegerMethodIMP sOrigLoadState = nullptr;
+ThumbnailAtTimeIMP sOrigThumbnailImageAtTime = nullptr;
+RequestThumbnailsIMP sOrigRequestThumbnailImagesAtTimes = nullptr;
+LoadValuesAsyncIMP sOrigAVAssetTrackLoadValues = nullptr;
 SetObjectMethodIMP sOrigPresentMoviePlayerVC = nullptr;
 VoidMethodIMP sOrigDismissMoviePlayerVC = nullptr;
 ObjectMethodIMP sOrigMediaQueryItems = nullptr;
@@ -59,6 +73,53 @@ ObjectMethodIMP sOrigMediaQueryCollections = nullptr;
 ObjectMethodIMP sOrigIPodMusicPlayer = nullptr;
 FloatMethodIMP sOrigMusicPlayerVolume = nullptr;
 SetFloatMethodIMP sOrigSetMusicPlayerVolume = nullptr;
+
+NSSet<NSString *> *LC32ValidAVAssetTrackKeys(void) {
+    static NSSet<NSString *> *sValidKeys = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sValidKeys = [NSSet setWithArray:@[
+            @"preferredTransform",
+            @"playable",
+            @"naturalSize",
+            @"nominalFrameRate",
+            @"timeRange",
+            @"formatDescriptions",
+            @"tracks",
+            @"duration",
+        ]];
+    });
+    return sValidKeys;
+}
+
+void LC32AVAssetTrackLoadValuesAsynchronously(id self, SEL _cmd,
+                                               NSArray *keys,
+                                               void (^handler)(void)) {
+    NSMutableArray<NSString *> *sanitized = [NSMutableArray array];
+    NSSet<NSString *> *validKeys = LC32ValidAVAssetTrackKeys();
+    NSString *const kLegacyPrefix = @"currentVideoTrack.";
+    if ([keys isKindOfClass:NSArray.class]) {
+        for (id item in keys) {
+            if (![item isKindOfClass:NSString.class]) continue;
+            NSString *key = (NSString *)item;
+            if ([key hasPrefix:kLegacyPrefix]) {
+                key = [key substringFromIndex:kLegacyPrefix.length];
+            }
+            if ([validKeys containsObject:key] && ![sanitized containsObject:key]) {
+                [sanitized addObject:key];
+            }
+        }
+    }
+    if (sanitized.count == 0 || !sOrigAVAssetTrackLoadValues) {
+        if (handler) handler();
+        return;
+    }
+    @try {
+        sOrigAVAssetTrackLoadValues(self, _cmd, sanitized, handler);
+    } @catch (NSException *) {
+        if (handler) handler();
+    }
+}
 
 BOOL LC32LegacyAVPlayerOverlayEnabled(void) {
     const char *disable = getenv("LC32_DISABLE_AVPLAYER_OVERLAY");
@@ -221,6 +282,8 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
 @property(atomic, assign, getter=isPaused) BOOL paused;
 @property(atomic, assign, getter=isFinished) BOOL finished;
 @property(atomic, assign) BOOL observingStatus;
+@property(atomic, assign) BOOL stallWatchdogArmed;
+@property(atomic, assign) NSUInteger stallGeneration;
 
 - (instancetype)initWithMoviePlayer:(id)moviePlayer contentURL:(NSURL *)contentURL;
 - (void)startWithItemClass:(Class)itemClass
@@ -397,6 +460,9 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
             [playerVC setValue:@(showControls) forKey:@"showsPlaybackControls"];
         } @catch (NSException *) {
         }
+        if (!showControls) {
+            playerVC.view.userInteractionEnabled = NO;
+        }
 
         UIWindowScene *targetScene = LC32FindTargetWindowScene();
         UIWindow *currentKeyWindow = LC32FindCurrentKeyWindow(targetScene);
@@ -452,12 +518,13 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
         @try {
             [playerItem addObserver:self
                          forKeyPath:@"status"
-                            options:NSKeyValueObservingOptionNew
+                            options:NSKeyValueObservingOptionInitial | NSKeyValueObservingOptionNew
                             context:kPlayerItemStatusContext];
             self.observingStatus = YES;
         } @catch (NSException *) {
             self.observingStatus = NO;
         }
+        if (self.isFinished) return;
 
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
         [center addObserver:self
@@ -468,6 +535,34 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
                    selector:@selector(handlePlayerItemDidFail:)
                        name:kAVItemFailedToPlayToEndNotification
                      object:playerItem];
+        [center addObserver:self
+                   selector:@selector(handlePlayerItemPlaybackStalled:)
+                       name:kAVItemPlaybackStalledNotification
+                     object:playerItem];
+
+        // Watchdog for failed/stalled AVPlayerItems that never transition out
+        // of AVPlayerItemStatusUnknown (e.g. unsupported legacy codecs).
+        __weak LC32AVPlayerOverlaySession *weakSelf = self;
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+                LC32AVPlayerOverlaySession *strongSelf = weakSelf;
+                if (!strongSelf || strongSelf.isFinished || strongSelf.isPaused) return;
+                id item = strongSelf.playerItem;
+                if (!item) return;
+                NSInteger status = 0;
+                @try {
+                    id val = [item valueForKey:@"status"];
+                    if ([val respondsToSelector:@selector(integerValue)]) {
+                        status = [val integerValue];
+                    }
+                } @catch (NSException *) {
+                    status = 2;
+                }
+                if (status != 1) { // Not AVPlayerItemStatusReadyToPlay
+                    [strongSelf finishWithReason:1 postNotification:YES];
+                }
+            });
 
         if (showControls) {
             [overlayWindow makeKeyAndVisible];
@@ -564,6 +659,54 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
     [self finishWithReason:1 postNotification:YES];
 }
 
+- (void)handlePlayerItemPlaybackStalled:(NSNotification *)notification {
+    (void)notification;
+    LC32RunOnMainThread(^{
+        if (self.isFinished || self.isPaused) return;
+        id item = self.playerItem;
+        if (!item) return;
+        NSUInteger generation = ++self.stallGeneration;
+        self.stallWatchdogArmed = YES;
+        double startTime = 0.0;
+        id player = self.player;
+        SEL currentTimeSel = @selector(currentTime);
+        if (player && [player respondsToSelector:currentTimeSel]) {
+            CMTime ct = ((CMTimeMethodIMP)objc_msgSend)(player, currentTimeSel);
+            if (CMTIME_IS_NUMERIC(ct)) startTime = CMTimeGetSeconds(ct);
+        }
+        __weak LC32AVPlayerOverlaySession *weakSelf = self;
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+                LC32AVPlayerOverlaySession *strongSelf = weakSelf;
+                if (!strongSelf || strongSelf.isFinished || strongSelf.isPaused) return;
+                if (strongSelf.stallGeneration != generation) return;
+                id curItem = strongSelf.playerItem;
+                id curPlayer = strongSelf.player;
+                if (!curItem || !curPlayer) {
+                    [strongSelf finishWithReason:1 postNotification:YES];
+                    return;
+                }
+                double nowTime = startTime;
+                if ([curPlayer respondsToSelector:currentTimeSel]) {
+                    CMTime ct = ((CMTimeMethodIMP)objc_msgSend)(curPlayer, currentTimeSel);
+                    if (CMTIME_IS_NUMERIC(ct)) nowTime = CMTimeGetSeconds(ct);
+                }
+                BOOL likelyToKeepUp = YES;
+                @try {
+                    id val = [curItem valueForKey:@"playbackLikelyToKeepUp"];
+                    if ([val respondsToSelector:@selector(boolValue)]) {
+                        likelyToKeepUp = [val boolValue];
+                    }
+                } @catch (NSException *) {
+                }
+                if (!likelyToKeepUp && fabs(nowTime - startTime) < 0.05) {
+                    [strongSelf finishWithReason:1 postNotification:YES];
+                }
+            });
+    });
+}
+
 - (void)handleCloseButtonTap:(UIButton *)sender {
     (void)sender;
     [self finishWithReason:2 postNotification:YES];
@@ -578,6 +721,7 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
         [center removeObserver:self name:kAVItemDidPlayToEndNotification object:nil];
         [center removeObserver:self name:kAVItemFailedToPlayToEndNotification object:nil];
+        [center removeObserver:self name:kAVItemPlaybackStalledNotification object:nil];
 
         id player = self.player;
         if (player) {
@@ -822,6 +966,124 @@ NSUInteger LC32MoviePlayerLoadState(id self, SEL _cmd) {
     return sOrigLoadState ? sOrigLoadState(self, _cmd) : 0;
 }
 
+UIImage *LC32GenerateMovieThumbnail(id moviePlayer,
+                                    NSTimeInterval playbackTime,
+                                    NSInteger timeOption,
+                                    NSError **outError) {
+    if (!moviePlayer) return nil;
+    LC32LoadAVPlayerClasses(nullptr, nullptr, nullptr);
+    Class genClass = NSClassFromString(@"AVAssetImageGenerator");
+    Class urlAssetClass = NSClassFromString(@"AVURLAsset");
+    if (!genClass || !urlAssetClass) return nil;
+
+    id asset = nil;
+    LC32AVPlayerOverlaySession *session = LC32ActiveSession(moviePlayer);
+    if (session && session.playerItem) {
+        @try {
+            asset = [session.playerItem valueForKey:@"asset"];
+        } @catch (NSException *) {
+            asset = nil;
+        }
+    }
+    if (!asset) {
+        NSURL *contentURL = nil;
+        @try {
+            id value = [moviePlayer valueForKey:@"contentURL"];
+            if ([value isKindOfClass:NSURL.class]) contentURL = (NSURL *)value;
+        } @catch (NSException *) {
+            contentURL = nil;
+        }
+        if (!contentURL) return nil;
+        SEL factorySel = @selector(URLAssetWithURL:options:);
+        if (![urlAssetClass respondsToSelector:factorySel]) return nil;
+        asset = ((FactoryWithURLOptionsIMP)objc_msgSend)(
+            urlAssetClass, factorySel, contentURL, nil);
+    }
+    if (!asset) return nil;
+
+    SEL genSel = @selector(assetImageGeneratorWithAsset:);
+    if (![genClass respondsToSelector:genSel]) return nil;
+    id generator = ((FactoryWithObjectIMP)objc_msgSend)(genClass, genSel, asset);
+    if (!generator) return nil;
+
+    @try {
+        [generator setValue:@YES forKey:@"appliesPreferredTrackTransform"];
+        if (timeOption == 1) { // MPMovieTimeOptionExact
+            NSValue *zero = [NSValue valueWithCMTime:kCMTimeZero];
+            [generator setValue:zero forKey:@"requestedTimeToleranceBefore"];
+            [generator setValue:zero forKey:@"requestedTimeToleranceAfter"];
+        }
+    } @catch (NSException *) {
+    }
+
+    SEL copySel = @selector(copyCGImageAtTime:actualTime:error:);
+    if (![generator respondsToSelector:copySel]) return nil;
+    double seconds = (isfinite(playbackTime) && playbackTime > 0.0) ? playbackTime : 0.0;
+    CMTime targetTime = CMTimeMakeWithSeconds(seconds, 600);
+    CMTime actualTime = kCMTimeInvalid;
+    NSError *localError = nil;
+    CGImageRef cgImage = NULL;
+    @try {
+        cgImage = ((CopyCGImageAtTimeIMP)objc_msgSend)(
+            generator, copySel, targetTime, &actualTime, &localError);
+    } @catch (NSException *) {
+        cgImage = NULL;
+    }
+    if (!cgImage) {
+        if (outError) *outError = localError;
+        return nil;
+    }
+    UIImage *image = [UIImage imageWithCGImage:cgImage];
+    CGImageRelease(cgImage);
+    return image;
+}
+
+id LC32MoviePlayerThumbnailImageAtTime(id self, SEL _cmd,
+                                       NSTimeInterval playbackTime,
+                                       NSInteger timeOption) {
+    UIImage *image = LC32GenerateMovieThumbnail(self, playbackTime, timeOption, nullptr);
+    if (image) return image;
+    return sOrigThumbnailImageAtTime
+        ? sOrigThumbnailImageAtTime(self, _cmd, playbackTime, timeOption) : nil;
+}
+
+void LC32MoviePlayerRequestThumbnailImagesAtTimes(id self, SEL _cmd,
+                                                  NSArray *playbackTimes,
+                                                  NSInteger timeOption) {
+    (void)_cmd;
+    if (![playbackTimes isKindOfClass:NSArray.class] || playbackTimes.count == 0) {
+        return;
+    }
+    NSArray *timesCopy = [playbackTimes copy];
+    __weak id weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        for (id item in timesCopy) {
+            id strongSelf = weakSelf;
+            if (!strongSelf) break;
+            if (![item respondsToSelector:@selector(doubleValue)]) continue;
+            NSTimeInterval requestedTime = [item doubleValue];
+            NSError *error = nil;
+            UIImage *image = LC32GenerateMovieThumbnail(
+                strongSelf, requestedTime, timeOption, &error);
+            NSMutableDictionary *userInfo = [NSMutableDictionary dictionary];
+            userInfo[kMPThumbnailTimeKey] = @(requestedTime);
+            if (image) {
+                userInfo[kMPThumbnailImageKey] = image;
+            } else if (error) {
+                userInfo[kMPThumbnailErrorKey] = error;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                id target = weakSelf;
+                if (!target) return;
+                [NSNotificationCenter.defaultCenter
+                    postNotificationName:kMPThumbnailRequestDidFinishNotification
+                                  object:target
+                                userInfo:userInfo];
+            });
+        }
+    });
+}
+
 void LC32PresentMoviePlayerViewControllerAnimated(id self, SEL _cmd, id moviePlayerVC) {
     id moviePlayer = nil;
     if (moviePlayerVC) {
@@ -915,7 +1177,21 @@ void LC32MusicPlayerSetVolume(id self, SEL _cmd, float volume) {
 + (void)load {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
         dlopen("/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer", RTLD_LAZY);
+
+        Class avAssetTrackClass = NSClassFromString(@"AVAssetTrack");
+        if (avAssetTrackClass) {
+            SEL loadSel = @selector(loadValuesAsynchronouslyForKeys:completionHandler:);
+            Method method = class_getInstanceMethod(avAssetTrackClass, loadSel);
+            if (method && method_getNumberOfArguments(method) == 4) {
+                sOrigAVAssetTrackLoadValues =
+                    (LoadValuesAsyncIMP)method_getImplementation(method);
+                class_replaceMethod(avAssetTrackClass, loadSel,
+                    (IMP)LC32AVAssetTrackLoadValuesAsynchronously,
+                    method_getTypeEncoding(method));
+            }
+        }
 
         Class mediaQueryClass = NSClassFromString(@"MPMediaQuery");
         if (mediaQueryClass) {
@@ -971,6 +1247,13 @@ void LC32MusicPlayerSetVolume(id self, SEL _cmd, float volume) {
         sOrigLoadState = (UIntegerMethodIMP)LC32ReplaceNullaryMethod(
             mpClass, "loadState", @encode(NSUInteger),
             (IMP)LC32MoviePlayerLoadState);
+        sOrigThumbnailImageAtTime = (ThumbnailAtTimeIMP)LC32AddOrReplaceMethod(
+            mpClass, "thumbnailImageAtTime:timeOption:", "@@:dq",
+            (IMP)LC32MoviePlayerThumbnailImageAtTime);
+        sOrigRequestThumbnailImagesAtTimes =
+            (RequestThumbnailsIMP)LC32AddOrReplaceMethod(
+                mpClass, "requestThumbnailImagesAtTimes:timeOption:", "v@:@q",
+                (IMP)LC32MoviePlayerRequestThumbnailImagesAtTimes);
 
         sOrigPresentMoviePlayerVC = (SetObjectMethodIMP)LC32AddOrReplaceMethod(
             UIViewController.class, "presentMoviePlayerViewControllerAnimated:",

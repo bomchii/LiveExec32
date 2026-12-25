@@ -337,6 +337,10 @@ Photos_FILES = $(filter-out \
 
 # These SDK headers require ARC for weak Objective-C properties.
 MapKit_CFLAGS = -fobjc-arc
+StoreKit_FRAMEWORKS = LC32 UIKit Foundation
+StoreKit_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/StoreKit/SKStoreProductViewController.m, \
+  $(call framework_sources,StoreKit))
 StoreKit_CFLAGS = -fobjc-arc
 ../GuestFrameworks/StoreKit/SKRequest+LC32Delegate.m_CFLAGS = -fno-objc-arc
 WatchKit_CFLAGS = -fobjc-arc
@@ -513,6 +517,9 @@ AddressBookUI.all.framework.variables: | \
   UIKit.all.framework.variables Foundation.all.framework.variables
 Social: | UIKit Foundation
 Social.all.framework.variables: | \
+  UIKit.all.framework.variables Foundation.all.framework.variables
+StoreKit: | UIKit Foundation
+StoreKit.all.framework.variables: | \
   UIKit.all.framework.variables Foundation.all.framework.variables
 endif
 

@@ -458,10 +458,38 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
     if(!LC32SelectARMImage(
             static_cast<const uint8_t *>(fileMapping),
             fileSize, &selectedImage)) {
+        // Pre-launch validator: distinguish 64-bit-only binaries clearly.
+        bool onlyArm64 = false;
+        if(fileSize >= sizeof(uint32_t)) {
+            uint32_t magic = 0;
+            memcpy(&magic, fileMapping, sizeof(magic));
+            if(magic == MH_MAGIC_64) {
+                onlyArm64 = true;
+            } else if(magic == FAT_MAGIC || magic == FAT_CIGAM) {
+                const bool swap = (magic == FAT_CIGAM);
+                if(fileSize >= sizeof(fat_header)) {
+                    fat_header fh = {};
+                    memcpy(&fh, fileMapping, sizeof(fh));
+                    const uint32_t nfat = LC32ConvertUInt32(fh.nfat_arch, swap);
+                    if(nfat > 0 && nfat <= LC32MaximumFatSlices &&
+                            fileSize >= sizeof(fat_header) + nfat * sizeof(fat_arch)) {
+                        for(uint32_t si = 0; si < nfat; ++si) {
+                            fat_arch fa = {};
+                            memcpy(&fa, static_cast<const uint8_t *>(fileMapping) +
+                                sizeof(fat_header) + si * sizeof(fat_arch), sizeof(fa));
+                            const cpu_type_t ct = static_cast<cpu_type_t>(
+                                LC32ConvertUInt32(static_cast<uint32_t>(fa.cputype), swap));
+                            if(ct == CPU_TYPE_ARM64) onlyArm64 = true;
+                        }
+                    }
+                }
+            }
+        }
         close(fd);
         munmap(fileMapping, mappingSize);
-        LC32MapFileFailure(path,
-            "no valid ARM32 Mach-O slice");
+        LC32MapFileFailure(path, onlyArm64
+            ? "FATAL: binary contains only 64-bit arm64 slices and no 32-bit ARM slice"
+            : "no valid ARM32 Mach-O slice");
     }
     uintptr_t map = selectedImage.address;
     
@@ -739,9 +767,10 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
         if(fcntl(fd, F_ADDFILESIGS_RETURN,
                 &signatureRegistration) == -1) {
             const int savedErrno = errno;
-            char message[256];
+            char message[320];
             snprintf(message, sizeof(message),
-                "could not register ARM32 code signature: %s",
+                "FATAL: FairPlay-encrypted binary (cryptid=%u); decrypt the IPA before running in LiveExec32 (F_ADDFILESIGS_RETURN failed: %s)",
+                static_cast<unsigned>(encryption.cryptid),
                 strerror(savedErrno));
             LC32MapFileFailure(path, message);
         }
@@ -1805,10 +1834,25 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     }
     LC32ApplyEnvFileIfPresent(
         guestHome + "/Library/Preferences/lc32-env.txt", &envFileKeys);
+    if (const char *lcHomeEnv = getenv("LC_HOME_PATH")) {
+        if (lcHomeEnv[0] != '\0') {
+            const std::string lcHome(lcHomeEnv);
+            if (LC32IsSafeBundleIdentifier(bundleID)) {
+                LC32ApplyEnvFileIfPresent(
+                    lcHome + "/LiveExec32-Games/" + bundleID + ".env", &envFileKeys);
+            }
+            LC32ApplyEnvFileIfPresent(
+                lcHome + "/LiveExec32.env", &envFileKeys);
+        }
+    }
     if (LC32IsSafeBundleIdentifier(bundleID)) {
+        LC32ApplyEnvFileIfPresent(
+            "/var/jb/var/mobile/Library/Preferences/LiveExec32-Games/" + bundleID + ".env", &envFileKeys);
         LC32ApplyEnvFileIfPresent(
             "/private/var/idroid/lc32-env/" + bundleID + ".env", &envFileKeys);
     }
+    LC32ApplyEnvFileIfPresent(
+        "/var/jb/var/mobile/Library/Preferences/LiveExec32.env", &envFileKeys);
     LC32ApplyEnvFileIfPresent(
         "/private/var/idroid/lc32-env/global.env", &envFileKeys);
     LC32ApplyBuiltInBundleQuirks(bundleID);
@@ -2010,6 +2054,13 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
             "LC32_LIMIT_FPS",
             "LC32_REVERSE_ATTRIB_LOCATIONS",
             "LC32_SCREEN_SCALE",
+            "LC32_CANVAS_SCALE",
+            "LC32_ASPECT",
+            "LC32_MAX_FPS",
+            "LC32_IPAD_CLASSIC_SCREEN",
+            "LC32_REMOTEIO_LATENCY_MS",
+            "LC32_LEGACY_FONT_FOLDER",
+            "LC32_LANGUAGE",
             "LC32_SYNTHETIC_ACCELEROMETER",
             "LC32_DEFER_FREE" }) {
         forwardHostVarToGuest(name);

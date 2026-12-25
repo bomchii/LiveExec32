@@ -2217,13 +2217,49 @@ static id LC32CoreDataMergePolicyForSymbol(const char *symbolName) {
     return reinterpret_cast<Getter>(objc_msgSend)(mergePolicyClass, selector);
 }
 
+extern "C" uint64_t LC32HostEmptyArraySingleton(void);
+extern "C" void LC32InstallCloudKitStandInHooks(void);
+static std::atomic<void *> gLastLoadedNativeFrameworkHandle{nullptr};
+
 u64 LC32Dlsym(u32 guest_name, bool isFunction) {
     DynarmicHostString host_name(guest_name);
 
-    u64 r = (u64)dlsym(RTLD_DEFAULT, host_name.hostPtr);
+    // Record last host C lookup for crash attribution.
+    LC32RecordLastHostCall("dlsym", host_name.hostPtr);
+
+    if(!isFunction && host_name.hostPtr &&
+            strcmp(host_name.hostPtr, "LC32HostEmptyArraySingleton") == 0) {
+        return LC32HostEmptyArraySingleton();
+    }
+
+    static std::mutex dlsymCacheMutex;
+    static std::unordered_map<std::string, u64> dlsymPositiveCache;
+    std::string cacheKey;
+    if(host_name.hostPtr && host_name.hostPtr[0]) {
+        cacheKey.reserve(strlen(host_name.hostPtr) + 2);
+        cacheKey.push_back(isFunction ? 'F' : 'D');
+        cacheKey.push_back(':');
+        cacheKey.append(host_name.hostPtr);
+        const std::lock_guard<std::mutex> lock(dlsymCacheMutex);
+        const auto hit = dlsymPositiveCache.find(cacheKey);
+        if(hit != dlsymPositiveCache.end()) return hit->second;
+    }
+
+    void *raw = nullptr;
+    if(void *lastHandle = gLastLoadedNativeFrameworkHandle.load(std::memory_order_acquire)) {
+        raw = dlsym(lastHandle, host_name.hostPtr);
+    }
+    if(!raw) {
+        raw = dlsym(RTLD_DEFAULT, host_name.hostPtr);
+    }
+    u64 r = (u64)raw;
     if(r && !isFunction) r = *(u64*)r;
     if(!r && !isFunction) {
         r = (u64)LC32CoreDataMergePolicyForSymbol(host_name.hostPtr);
+    }
+    if(r && !cacheKey.empty()) {
+        const std::lock_guard<std::mutex> lock(dlsymCacheMutex);
+        dlsymPositiveCache.emplace(std::move(cacheKey), r);
     }
     if(!r) {
         printf("LC32: dlsym %s = 0x%llx\n", host_name.hostPtr, r);
@@ -2315,6 +2351,12 @@ extern "C" u32 LC32LoadNativeFramework(u32 guestFrameworkName) {
         return 0;
     }
 
+    if(handle) {
+        gLastLoadedNativeFrameworkHandle.store(handle, std::memory_order_release);
+    }
+    if(name == "CloudKit") {
+        LC32InstallCloudKitStandInHooks();
+    }
     return 1;
 }
 
@@ -5753,6 +5795,12 @@ static T LC32GetGuestFloatingIvar(id self, SEL _cmd) {
 }
 
 u32 guest_dlsym(const char *host_name) {
+    if(!sharedHandle.guest_dlsym) {
+        fprintf(stderr,
+            "LC32: guest_dlsym(%s) called before LC32SetInvokeGuestFuncPtr\n",
+            host_name ? host_name : "(null)");
+        return 0;
+    }
     DynarmicGuestStackString guest_name(host_name);
     u32 args[] = {(u32)(u64)RTLD_DEFAULT, guest_name.guestPtr};
     return LC32InvokeGuestC(sharedHandle.guest_dlsym, false, sizeof(args)/sizeof(*args), args);

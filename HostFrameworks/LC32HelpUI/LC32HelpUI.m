@@ -1,20 +1,14 @@
 #import <UIKit/UIKit.h>
 #import "LC32HelpUI.h"
+#import "LC32SettingsViewController.h"
 
 static void LC32ShowLauncherWindow(UIWindow *window) {
-    NSString *message;
-    if (!getenv("LC_HOME_PATH")) {
-        message = @"LiveExec32 app requires to be installed inside LiveContainer.";
-    } else {
-        message = @"LiveExec32 is an 32-bit emulation layer for modern iOS. "
-        "To use 32-bit apps, set LiveExec32 as default and launch your app from LiveContainer.";
-    }
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"]
-        message:message preferredStyle:UIAlertControllerStyleAlert];
-    window.rootViewController = [UIViewController new];
+    LC32SettingsViewController *settingsVC = [[LC32SettingsViewController alloc] init];
+    UINavigationController *navController = [[UINavigationController alloc]
+        initWithRootViewController:settingsVC];
+    navController.navigationBar.prefersLargeTitles = YES;
+    window.rootViewController = navController;
     [window makeKeyAndVisible];
-    [window.rootViewController presentViewController:alert animated:NO completion:nil];
 }
 
 API_AVAILABLE(ios(13.0))
@@ -29,7 +23,7 @@ API_AVAILABLE(ios(13.0))
     options:(UISceneConnectionOptions *)connectionOptions {
     (void)session;
     (void)connectionOptions;
-    if(![scene isKindOfClass:UIWindowScene.class]) return;
+    if (![scene isKindOfClass:UIWindowScene.class]) return;
 
     self.window = [[UIWindow alloc]
         initWithWindowScene:(UIWindowScene *)scene];
@@ -59,7 +53,6 @@ API_AVAILABLE(ios(13.0))
     LC32ShowLauncherWindow(self.window);
     return YES;
 }
-
 
 - (UISceneConfiguration *)application:(UIApplication *)application
     configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession

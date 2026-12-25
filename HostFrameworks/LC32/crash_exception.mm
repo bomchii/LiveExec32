@@ -160,6 +160,23 @@ int LC32IsGuestCrashException(NSException *exception) {
     return [exception.name isEqualToString:LC32GuestCrashExceptionName];
 }
 
+namespace {
+
+thread_local char gLastHostCallBuffer[192] = {0};
+
+} // namespace
+
+extern "C" __attribute__((visibility("hidden")))
+void LC32RecordLastHostCall(const char *kind, const char *name) {
+    snprintf(gLastHostCallBuffer, sizeof(gLastHostCallBuffer),
+        "%s:%s", kind ? kind : "?", name ? name : "?");
+}
+
+extern "C" __attribute__((visibility("hidden")))
+const char *LC32GetLastHostCall(void) {
+    return gLastHostCallBuffer[0] ? gLastHostCallBuffer : nullptr;
+}
+
 extern "C" __attribute__((cold, noreturn, visibility("hidden")))
 void LC32ThrowGuestCrashException(
         const char *report, size_t reportLength,

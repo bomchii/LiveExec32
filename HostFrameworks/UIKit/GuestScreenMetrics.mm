@@ -34,17 +34,30 @@ CGFloat NativeScale(UIScreen *screen) {
     return ((CGFloat (*)(id, SEL))LC32NativeHostMethod(screen, selector))(screen, selector);
 }
 
-CGFloat EnvScreenScaleOverride() {
-    const char *env = getenv("LC32_SCREEN_SCALE");
+CGFloat ParseScaleEnv(const char *name) {
+    const char *env = getenv(name);
     if(!env || env[0] == '\0') return 0;
     if(strcmp(env, "1") == 0 || strcmp(env, "1.0") == 0) return 1.0;
     if(strcmp(env, "2") == 0 || strcmp(env, "2.0") == 0) return 2.0;
+    if(strcmp(env, "3") == 0 || strcmp(env, "3.0") == 0) return 3.0;
     return 0;
 }
 
+CGFloat EnvScreenScaleOverride() {
+    const CGFloat canvasScale = ParseScaleEnv("LC32_CANVAS_SCALE");
+    if(canvasScale > 0) return canvasScale;
+    return ParseScaleEnv("LC32_SCREEN_SCALE");
+}
+
 bool Allow3xScale() {
+    if(EnvScreenScaleOverride() >= 3.0) return true;
     const char *env = getenv("LC32_ALLOW_3X_SCALE");
     return env && env[0] != '\0' && strcmp(env, "1") == 0;
+}
+
+bool IPadClassicScreenDisabled() {
+    const char *env = getenv("LC32_IPAD_CLASSIC_SCREEN");
+    return env && env[0] != '\0' && strcmp(env, "0") == 0;
 }
 
 CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
@@ -65,7 +78,8 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
 - (CGSize)lc32_guestScreenModeSize {
     UIScreen *main = UIScreen.mainScreen;
     LC32ClassicScreenGeometry saved;
-    if(self == main.currentMode && LC32GetClassicScreenGeometry(main, &saved)) {
+    if(!IPadClassicScreenDisabled() &&
+            self == main.currentMode && LC32GetClassicScreenGeometry(main, &saved)) {
         CGSize size = saved.modeSize;
         const CGFloat targetScale = LegacyScale(main, saved.scale);
         if(saved.scale > 0 && std::isfinite(saved.scale) && targetScale != saved.scale) {
@@ -120,7 +134,7 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
 @implementation UIScreen (LC32GuestScreenMetrics)
 - (CGFloat)lc32_guestScreenScale {
     LC32ClassicScreenGeometry saved;
-    if(LC32GetClassicScreenGeometry(self, &saved)) {
+    if(!IPadClassicScreenDisabled() && LC32GetClassicScreenGeometry(self, &saved)) {
         return LegacyScale(self, saved.scale);
     }
     const CGFloat scale = NativeScale(self);
@@ -150,7 +164,8 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
 - (CGFloat)lc32_guestScreenNativeScale {
     LC32ClassicScreenGeometry saved;
     const CGFloat nativeScale = NativeScale(self);
-    if(usesLegacyMetrics || LC32GetClassicScreenGeometry(self, &saved) ||
+    if(usesLegacyMetrics ||
+            (!IPadClassicScreenDisabled() && LC32GetClassicScreenGeometry(self, &saved)) ||
             LegacyScale(self, nativeScale) != nativeScale) {
         return [self lc32_guestScreenScale];
     }
@@ -161,7 +176,7 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
     const SEL selector = @selector(nativeBounds);
     auto nativeGetter = (CGRect (*)(id, SEL))LC32NativeHostMethod(self, selector);
     LC32ClassicScreenGeometry saved;
-    if(LC32GetClassicScreenGeometry(self, &saved)) {
+    if(!IPadClassicScreenDisabled() && LC32GetClassicScreenGeometry(self, &saved)) {
         const CGFloat targetScale = LegacyScale(self, saved.scale);
         const CGFloat ratio = (saved.scale > 0 && std::isfinite(saved.scale) &&
             targetScale != saved.scale) ? (targetScale / saved.scale) : 1.0;
@@ -190,13 +205,13 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
 }
 - (CGRect)lc32_classicScreenBounds {
     LC32ClassicScreenGeometry saved;
-    if(LC32GetClassicScreenGeometry(self, &saved)) return saved.bounds;
+    if(!IPadClassicScreenDisabled() && LC32GetClassicScreenGeometry(self, &saved)) return saved.bounds;
     const SEL selector = @selector(bounds);
     return ((CGRect (*)(id, SEL))LC32NativeHostMethod(self, selector))(self, selector);
 }
 - (CGRect)lc32_classicApplicationFrame {
     LC32ClassicScreenGeometry saved;
-    if(LC32GetClassicScreenGeometry(self, &saved)) return saved.applicationFrame;
+    if(!IPadClassicScreenDisabled() && LC32GetClassicScreenGeometry(self, &saved)) return saved.applicationFrame;
     const SEL selector = @selector(applicationFrame);
     return ((CGRect (*)(id, SEL))LC32NativeHostMethod(self, selector))(self, selector);
 }

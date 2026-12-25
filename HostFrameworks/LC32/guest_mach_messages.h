@@ -9,12 +9,18 @@ bool HandleGuestSimpleMachMessage(
     mach_msg_size_t receiveSize, mach_msg_bits_t requestBits,
     mach_msg_return_t *result);
 
-/* Guest exception delivery is not implemented. Reject optional crash-handler
- * registration with a MIG error, without altering native task/thread ports. */
+/* Virtual guest exception ports (task/thread_{set,get,swap}_exception_ports)
+ * so Adobe AIR, Mono/Unity, and custom crash handlers can handle ARM32
+ * EXC_BAD_ACCESS / EXC_BAD_INSTRUCTION faults without altering host ports. */
 bool HandleGuestExceptionPortMessage(
     mach_msg_header_t *message, mach_msg_size_t sendSize,
     mach_msg_size_t receiveSize, mach_msg_bits_t requestBits,
     mach_msg_return_t *result);
+
+namespace Dynarmic { namespace A32 { class Jit; } }
+bool DeliverGuestMachException(
+    int exceptionType, int64_t code0, int64_t code1,
+    Dynarmic::A32::Jit *jit);
 
 /* Reject bootstrap service lookups/check-ins (MIG IDs 402-406) with
  * BOOTSTRAP_UNKNOWN_SERVICE (1102) so guest frameworks fall back cleanly. */

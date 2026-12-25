@@ -14,9 +14,9 @@ include $(THEOS)/makefiles/common.mk
 
 FRAMEWORK_NAME = LC32HelpUI
 
-LC32HelpUI_FILES = LC32HelpUI.m
+LC32HelpUI_FILES = LC32HelpUI.m LC32SettingsViewController.m
 LC32HelpUI_CFLAGS = -fobjc-arc -I.
-LC32HelpUI_FRAMEWORKS = UIKit
+LC32HelpUI_FRAMEWORKS = UIKit Foundation
 LC32HelpUI_PUBLIC_HEADERS = LC32HelpUI.h
 LC32HelpUI_RESOURCE_DIRS = Resources
 LC32HelpUI_INSTALL_PATH = @rpath

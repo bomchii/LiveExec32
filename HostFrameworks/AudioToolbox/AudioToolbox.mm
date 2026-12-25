@@ -7,10 +7,14 @@
 #include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -24,6 +28,8 @@ constexpr size_t kMaximumAudioBytes = 256u * 1024u * 1024u;
 constexpr u32 kMaximumAudioBuffers = 64;
 constexpr u32 kRemoteIOOutputBufferCount = 3;
 constexpr u32 kRemoteIOOutputPrimeBufferCount = 2;
+constexpr u32 kRemoteIOOutputMaxBufferCount = 48;
+constexpr size_t kRemoteIOOutputMaxRingBytes = 4u * 1024u * 1024u;
 constexpr u32 kRemoteIOOutputMaximumFrames = 4096;
 constexpr u32 kRemoteIOOutputMaximumChannels = 32;
 constexpr size_t kRemoteIOOutputMaximumBufferBytes =
@@ -184,8 +190,14 @@ struct RemoteIOOutputEntry {
     u32 channelCount = 0;
     u32 sampleBytes = 0;
     u32 submitTimeoutMilliseconds = 100;
+    u32 bufferCount = kRemoteIOOutputBufferCount;
+    u32 primeBufferCount = kRemoteIOOutputPrimeBufferCount;
+    u32 activeBufferCount = kRemoteIOOutputBufferCount;
+    u32 maxAutoBufferCount = kRemoteIOOutputBufferCount;
+    u32 enqueuedBufferCount = 0;
+    bool autoLatency = true;
     bool nonInterleaved = false;
-    RemoteIOOutputBufferEntry buffers[kRemoteIOOutputBufferCount];
+    RemoteIOOutputBufferEntry buffers[kRemoteIOOutputMaxBufferCount];
     std::mutex mutex;
     std::condition_variable condition;
     u32 activeUsers = 0;
@@ -2164,6 +2176,34 @@ OSStatus DispatchAudioServicesSetProperty(
         dataSize ? data.data() : nullptr);
 }
 
+bool IsAsciiCaseInsensitiveEqual(const char *a, const char *b) {
+    if(!a || !b) return false;
+    while(*a && *b) {
+        unsigned char ca = static_cast<unsigned char>(*a++);
+        unsigned char cb = static_cast<unsigned char>(*b++);
+        if(ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+        if(cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+        if(ca != cb) return false;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+u32 ParseRemoteIOLatencyMs(bool *outAuto) {
+    const char *env = getenv("LC32_REMOTEIO_LATENCY_MS");
+    if(!env || env[0] == '\0' || IsAsciiCaseInsensitiveEqual(env, "auto")) {
+        if(outAuto) *outAuto = true;
+        return 32;
+    }
+    char *end = nullptr;
+    const long parsed = strtol(env, &end, 10);
+    if(end == env || *end != '\0') {
+        if(outAuto) *outAuto = true;
+        return 32;
+    }
+    if(outAuto) *outAuto = false;
+    return static_cast<u32>(std::clamp<long>(parsed, 16, 200));
+}
+
 void RemoteIOOutputCallback(void *rawEntry, AudioQueueRef queue,
                             AudioQueueBufferRef nativeBuffer) {
     const uintptr_t rawToken = reinterpret_cast<uintptr_t>(rawEntry);
@@ -2174,11 +2214,20 @@ void RemoteIOOutputCallback(void *rawEntry, AudioQueueRef queue,
         std::lock_guard<std::mutex> lock(entry->mutex);
         ++entry->activeCallbacks;
         if(!entry->disposing && queue == entry->queue) {
-            for(auto &candidate : entry->buffers) {
+            for(u32 index = 0; index < entry->bufferCount; ++index) {
+                auto &candidate = entry->buffers[index];
                 if(candidate.buffer != nativeBuffer) continue;
                 if(candidate.state ==
                         RemoteIOOutputBufferState::Enqueued) {
                     candidate.state = RemoteIOOutputBufferState::Free;
+                    if(entry->enqueuedBufferCount > 0) {
+                        --entry->enqueuedBufferCount;
+                    }
+                    if(entry->autoLatency &&
+                       entry->enqueuedBufferCount == 0 &&
+                       entry->activeBufferCount < entry->maxAutoBufferCount) {
+                        ++entry->activeBufferCount;
+                    }
                 }
                 break;
             }
@@ -2288,6 +2337,42 @@ OSStatus ConfigureRemoteIOOutputEntry(
         timeoutMilliseconds < 100.0 ? 100.0 :
         timeoutMilliseconds > 500.0 ? 500.0 :
         timeoutMilliseconds + 0.5);
+
+    bool autoLatency = true;
+    const u32 targetLatencyMs = ParseRemoteIOLatencyMs(&autoLatency);
+    const double bufferDurationMs =
+        1000.0 * framesPerQuantum / guestFormat.mSampleRate;
+    const u32 memoryCapBuffers = std::max<u32>(
+        kRemoteIOOutputBufferCount,
+        static_cast<u32>(std::min<size_t>(
+            kRemoteIOOutputMaxBufferCount,
+            kRemoteIOOutputMaxRingBytes / nativeBufferBytes)));
+    auto buffersForMs = [&](double ms) -> u32 {
+        const double raw = bufferDurationMs > 0.0
+            ? std::ceil(ms / bufferDurationMs) : kRemoteIOOutputBufferCount;
+        return static_cast<u32>(std::clamp<double>(
+            raw, kRemoteIOOutputBufferCount, memoryCapBuffers));
+    };
+    entry.autoLatency = autoLatency;
+    if(autoLatency) {
+        entry.activeBufferCount = buffersForMs(32.0);
+        entry.maxAutoBufferCount = std::max(
+            entry.activeBufferCount, buffersForMs(96.0));
+        entry.bufferCount = entry.maxAutoBufferCount;
+        entry.primeBufferCount = std::min(
+            entry.activeBufferCount - 1u,
+            std::max<u32>(kRemoteIOOutputPrimeBufferCount,
+                entry.activeBufferCount / 2u));
+    } else {
+        const u32 targetBuffers = buffersForMs(static_cast<double>(targetLatencyMs));
+        entry.bufferCount = targetBuffers;
+        entry.activeBufferCount = targetBuffers;
+        entry.maxAutoBufferCount = targetBuffers;
+        entry.primeBufferCount = std::min(
+            targetBuffers - 1u,
+            std::max<u32>(kRemoteIOOutputPrimeBufferCount,
+                targetBuffers - 1u));
+    }
     return noErr;
 }
 
@@ -2366,7 +2451,8 @@ OSStatus DispatchRemoteIOOutputStart(
     }
     if(status != noErr) return status;
     entry->queue = queue;
-    for(auto &buffer : entry->buffers) {
+    for(u32 index = 0; index < entry->bufferCount; ++index) {
+        auto &buffer = entry->buffers[index];
         {
             AudioToolboxGuestHostCallQuiescence quiescence;
             status = AudioQueueAllocateBuffer(
@@ -2383,7 +2469,7 @@ OSStatus DispatchRemoteIOOutputStart(
         }
     }
 
-    for(u32 index = 0; index < kRemoteIOOutputPrimeBufferCount; ++index) {
+    for(u32 index = 0; index < entry->primeBufferCount; ++index) {
         AudioQueueBufferRef buffer = entry->buffers[index].buffer;
         if(!buffer || buffer->mAudioDataBytesCapacity <
                 entry->nativeBufferBytes || !buffer->mAudioData) {
@@ -2392,15 +2478,21 @@ OSStatus DispatchRemoteIOOutputStart(
         }
         memset(buffer->mAudioData, 0, entry->nativeBufferBytes);
         buffer->mAudioDataByteSize = entry->nativeBufferBytes;
-        entry->buffers[index].state =
-            RemoteIOOutputBufferState::Enqueued;
+        {
+            std::lock_guard<std::mutex> lock(entry->mutex);
+            entry->buffers[index].state =
+                RemoteIOOutputBufferState::Enqueued;
+            ++entry->enqueuedBufferCount;
+        }
         {
             AudioToolboxGuestHostCallQuiescence quiescence;
             status = AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr);
         }
         if(status != noErr) {
+            std::lock_guard<std::mutex> lock(entry->mutex);
             entry->buffers[index].state =
                 RemoteIOOutputBufferState::Free;
+            if(entry->enqueuedBufferCount > 0) --entry->enqueuedBufferCount;
             break;
         }
     }
@@ -2481,8 +2573,8 @@ OSStatus DispatchRemoteIOOutputSubmit(
         const bool available = entry->condition.wait_until(
             lock, deadline, [&] {
                 if(entry->disposing) return true;
-                for(const auto &buffer : entry->buffers) {
-                    if(buffer.state ==
+                for(u32 index = 0; index < entry->activeBufferCount; ++index) {
+                    if(entry->buffers[index].state ==
                             RemoteIOOutputBufferState::Free) {
                         return true;
                     }
@@ -2492,7 +2584,8 @@ OSStatus DispatchRemoteIOOutputSubmit(
         if(!available) return kAudioUnitErr_RenderTimeout;
         if(entry->disposing || !entry->queue)
             return kAudioUnitErr_Uninitialized;
-        for(auto &buffer : entry->buffers) {
+        for(u32 index = 0; index < entry->activeBufferCount; ++index) {
+            auto &buffer = entry->buffers[index];
             if(buffer.state != RemoteIOOutputBufferState::Free) continue;
             buffer.state = RemoteIOOutputBufferState::Filling;
             selected = &buffer;
@@ -2502,6 +2595,10 @@ OSStatus DispatchRemoteIOOutputSubmit(
     const auto releaseSelected = [&] {
         if(!selected) return;
         std::lock_guard<std::mutex> lock(entry->mutex);
+        if(selected->state == RemoteIOOutputBufferState::Enqueued &&
+           entry->enqueuedBufferCount > 0) {
+            --entry->enqueuedBufferCount;
+        }
         if(selected->state == RemoteIOOutputBufferState::Filling ||
            selected->state == RemoteIOOutputBufferState::Enqueued) {
             selected->state = RemoteIOOutputBufferState::Free;
@@ -2566,7 +2663,34 @@ OSStatus DispatchRemoteIOOutputSubmit(
                 ReadGuestBytes(guest.data, channelBytes,
                     planarBytes.data() + channel * channelBytes);
         }
-        if(copied) {
+        // Non-interleaved render overrun guard (Resident Evil 4):
+        // if a 2-channel non-interleaved guest wrote 2 * channelBytes of
+        // interleaved stereo into mBuffers[0] while leaving mBuffers[1] zeroed,
+        // copy the interleaved block directly instead of producing garbled L/0.
+        bool handledInterleavedInBuf0 = false;
+        if(copied && channelCount == 2 &&
+           guestBuffers[0].byteSize >= totalGuestBytes &&
+           guestBuffers[0].data &&
+           static_cast<uint64_t>(guestBuffers[0].data) + totalGuestBytes <=
+               static_cast<uint64_t>(UINT32_MAX) + 1) {
+            const uint8_t *ch1 = planarBytes.data() + channelBytes;
+            bool ch1AllZero = true;
+            for(size_t i = 0; i < channelBytes; ++i) {
+                if(ch1[i] != 0) {
+                    ch1AllZero = false;
+                    break;
+                }
+            }
+            if(ch1AllZero) {
+                if(ReadGuestBytes(guestBuffers[0].data, totalGuestBytes,
+                        nativeBytes)) {
+                    handledInterleavedInBuf0 = true;
+                } else {
+                    copied = false;
+                }
+            }
+        }
+        if(copied && !handledInterleavedInBuf0) {
             const uint8_t *srcBase = planarBytes.data();
             if(sampleBytes == 2) {
                 for(u32 frame = 0; frame < frames; ++frame) {
@@ -2625,6 +2749,7 @@ OSStatus DispatchRemoteIOOutputSubmit(
             return kAudioUnitErr_Uninitialized;
         }
         selected->state = RemoteIOOutputBufferState::Enqueued;
+        ++entry->enqueuedBufferCount;
     }
     OSStatus status;
     {
@@ -3383,6 +3508,24 @@ OSStatus DispatchAudioFileGetPropertyInfo(
                 isWritable = 0;
                 status = noErr;
             }
+        } else if(property == kAudioFilePropertyFormatList) {
+            constexpr UInt32 kGuestFormatListItemSize = 44;
+            if(status == noErr && dataSize > 0 &&
+               (dataSize % sizeof(AudioFormatListItem)) == 0) {
+                dataSize = (dataSize / sizeof(AudioFormatListItem)) *
+                    kGuestFormatListItemSize;
+            } else if(status == kAudioFileUnsupportedPropertyError ||
+                      status == kAudioFileBadPropertySizeError ||
+                      dataSize == 0) {
+                AudioStreamBasicDescription asbd = {};
+                UInt32 asbdSize = sizeof(asbd);
+                if(AudioFileGetProperty(entry->file,
+                        kAudioFilePropertyDataFormat, &asbdSize, &asbd) == noErr) {
+                    dataSize = kGuestFormatListItemSize;
+                    isWritable = 0;
+                    status = noErr;
+                }
+            }
         }
     }
     if(status != noErr) return status;
@@ -3536,6 +3679,82 @@ OSStatus DispatchAudioFileGetProperty(
        requestedSize > kMaximumPropertyBytes ||
        (requestedSize && !SlotU32(call, 3))) {
         return kAudio_ParamError;
+    }
+
+    if(property == kAudioFilePropertyFormatList) {
+        constexpr UInt32 kGuestFormatListItemSize = 44;
+        std::vector<AudioFormatListItem> hostItems;
+        OSStatus flstStatus;
+        {
+            std::lock_guard<std::mutex> lock(entry->mutex);
+            if(!entry->file) return kAudio_ParamError;
+            UInt32 hostSize = 0;
+            UInt32 writable = 0;
+            flstStatus = AudioFileGetPropertyInfo(
+                entry->file, kAudioFilePropertyFormatList, &hostSize, &writable);
+            if(flstStatus == noErr && hostSize > 0 &&
+               (hostSize % sizeof(AudioFormatListItem)) == 0 &&
+               hostSize <= kMaximumPropertyBytes) {
+                hostItems.resize(hostSize / sizeof(AudioFormatListItem));
+                UInt32 actualSize = hostSize;
+                flstStatus = AudioFileGetProperty(
+                    entry->file, kAudioFilePropertyFormatList,
+                    &actualSize, hostItems.data());
+                if(flstStatus == noErr &&
+                   (actualSize % sizeof(AudioFormatListItem)) == 0) {
+                    hostItems.resize(actualSize / sizeof(AudioFormatListItem));
+                } else {
+                    hostItems.clear();
+                }
+            }
+            if(hostItems.empty()) {
+                AudioStreamBasicDescription asbd = {};
+                UInt32 asbdSize = sizeof(asbd);
+                if(AudioFileGetProperty(entry->file,
+                        kAudioFilePropertyDataFormat,
+                        &asbdSize, &asbd) == noErr) {
+                    AudioFormatListItem synth = {};
+                    synth.mASBD = asbd;
+                    if(asbd.mChannelsPerFrame == 1) {
+                        synth.mChannelLayoutTag = kAudioChannelLayoutTag_Mono;
+                    } else if(asbd.mChannelsPerFrame == 2) {
+                        synth.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo;
+                    } else {
+                        synth.mChannelLayoutTag =
+                            kAudioChannelLayoutTag_Unknown | asbd.mChannelsPerFrame;
+                    }
+                    hostItems.push_back(synth);
+                    flstStatus = noErr;
+                }
+            }
+        }
+        if(flstStatus != noErr || hostItems.empty()) {
+            (void)WriteGuestU32(SlotU32(call, 2), 0);
+            return flstStatus != noErr ? flstStatus : kAudioFileUnsupportedPropertyError;
+        }
+        const size_t totalGuestBytes = hostItems.size() * kGuestFormatListItemSize;
+        if(requestedSize < kGuestFormatListItemSize) {
+            if(!WriteGuestU32(SlotU32(call, 2),
+                    static_cast<u32>(totalGuestBytes))) {
+                return kAudio_ParamError;
+            }
+            return kAudioFileBadPropertySizeError;
+        }
+        const size_t copyCount = std::min<size_t>(
+            hostItems.size(), requestedSize / kGuestFormatListItemSize);
+        const u32 returnedBytes =
+            static_cast<u32>(copyCount * kGuestFormatListItemSize);
+        std::vector<uint8_t> packed(returnedBytes);
+        for(size_t i = 0; i < copyCount; ++i) {
+            memcpy(packed.data() + i * kGuestFormatListItemSize,
+                &hostItems[i], kGuestFormatListItemSize);
+        }
+        if(!WriteGuestU32(SlotU32(call, 2), returnedBytes) ||
+           Dynarmic_mem_1write(SlotU32(call, 3), returnedBytes,
+               reinterpret_cast<char *>(packed.data())) != 0) {
+            return kAudio_ParamError;
+        }
+        return noErr;
     }
 
     std::vector<uint8_t> bytes(requestedSize ? requestedSize : 1);

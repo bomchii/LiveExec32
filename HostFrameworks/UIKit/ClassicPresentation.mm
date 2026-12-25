@@ -9,6 +9,8 @@
 #include "LC32NativeViewGeometry.h"
 #include "LC32ClassicPresentationGeometry.h"
 #include <atomic>
+#include <cstring>
+#include <cstdlib>
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
@@ -68,6 +70,68 @@ void WithoutWindowAutoresizing(UIWindow *window, void (^update)(void)) {
         update();
     } @finally {
         window.autoresizesSubviews = autoresizes;
+    }
+}
+
+enum class LC32AspectMode {
+    Auto,
+    Fill,
+    FixedRatio,
+};
+
+LC32AspectMode ParseClassicAspectMode(CGFloat *outLandscapeRatio) {
+    const char *env = getenv("LC32_ASPECT");
+    if(!env || env[0] == '\0' || strcmp(env, "auto") == 0 ||
+            strcmp(env, "original") == 0) {
+        return LC32AspectMode::Auto;
+    }
+    if(strcmp(env, "fill") == 0) return LC32AspectMode::Fill;
+    if(strcmp(env, "3:2") == 0) {
+        if(outLandscapeRatio) *outLandscapeRatio = 3.0 / 2.0;
+        return LC32AspectMode::FixedRatio;
+    }
+    if(strcmp(env, "4:3") == 0) {
+        if(outLandscapeRatio) *outLandscapeRatio = 4.0 / 3.0;
+        return LC32AspectMode::FixedRatio;
+    }
+    if(strcmp(env, "16:9") == 0 || strcmp(env, "wide") == 0) {
+        if(outLandscapeRatio) *outLandscapeRatio = 16.0 / 9.0;
+        return LC32AspectMode::FixedRatio;
+    }
+    return LC32AspectMode::Auto;
+}
+
+void ApplyAspectOverride(CGRect logicalBounds, CGRect parentBounds,
+        CGPoint *center, CGAffineTransform *transform) {
+    if(!center || !transform || !LC32ClassicValidRect(logicalBounds) ||
+            !LC32ClassicValidRect(parentBounds)) return;
+    CGFloat landscapeRatio = 0;
+    const LC32AspectMode mode = ParseClassicAspectMode(&landscapeRatio);
+    if(mode == LC32AspectMode::Auto) return;
+    const CGRect current = CGRectApplyAffineTransform(logicalBounds, *transform);
+    if(!LC32ClassicValidRect(current)) return;
+    CGFloat extraScaleX = 1.0;
+    CGFloat extraScaleY = 1.0;
+    if(mode == LC32AspectMode::Fill) {
+        extraScaleX = parentBounds.size.width / current.size.width;
+        extraScaleY = parentBounds.size.height / current.size.height;
+    } else if(mode == LC32AspectMode::FixedRatio && landscapeRatio > 0) {
+        const bool isLandscape = current.size.width >= current.size.height;
+        const CGFloat targetAspect = isLandscape ? landscapeRatio : (1.0 / landscapeRatio);
+        CGFloat targetW = parentBounds.size.width;
+        CGFloat targetH = targetW / targetAspect;
+        if(targetH > parentBounds.size.height) {
+            targetH = parentBounds.size.height;
+            targetW = targetH * targetAspect;
+        }
+        extraScaleX = targetW / current.size.width;
+        extraScaleY = targetH / current.size.height;
+    }
+    if(std::isfinite(extraScaleX) && extraScaleX > 0 &&
+            std::isfinite(extraScaleY) && extraScaleY > 0) {
+        *center = CGPointMake(CGRectGetMidX(parentBounds), CGRectGetMidY(parentBounds));
+        *transform = CGAffineTransformConcat(*transform,
+            CGAffineTransformMakeScale(extraScaleX, extraScaleY));
     }
 }
 
@@ -171,6 +235,7 @@ void Restore(UIWindow *window, bool refreshLayout = false) {
     CGPoint center;
     CGAffineTransform transform;
     if(!LC32ClassicWindowPlacement(state.geometry, layer.superlayer.bounds, &center, &transform)) return;
+    ApplyAspectOverride(state.geometry.bounds, layer.superlayer.bounds, &center, &transform);
     state.restoring = YES;
     @try {
         [UIView performWithoutAnimation:^{
@@ -287,9 +352,16 @@ bool LC32GetClassicWindowGeometry(UIWindow *window, CGRect *bounds, CGRect *scen
 @end
 @implementation UIWindow (LC32ClassicPresentation)
 + (void)load {
-    const char *override = getenv("CLASSIC_OVERRIDE");
-    // A launch hint only: Capture additionally verifies live host presentation.
-    if(!override || strtol(override, nullptr, 10) <= 0) return;
+    const char *ipadClassicEnv = getenv("LC32_IPAD_CLASSIC_SCREEN");
+    bool enabled = false;
+    if(ipadClassicEnv && ipadClassicEnv[0] != '\0') {
+        enabled = (strcmp(ipadClassicEnv, "1") == 0);
+    } else {
+        const char *override = getenv("CLASSIC_OVERRIDE");
+        // A launch hint only: Capture additionally verifies live host presentation.
+        enabled = (override && strtol(override, nullptr, 10) > 0);
+    }
+    if(!enabled) return;
     Method original = class_getInstanceMethod(self, @selector(_updateTransformLayer));
     if(!original) return;
     if(@available(iOS 16.0, *)) {

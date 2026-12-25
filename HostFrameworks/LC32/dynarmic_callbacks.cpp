@@ -2,6 +2,8 @@
 #include "dynarmic_syscalls.h"
 #include "darwin_file_syscalls.h"
 #include "crash_exception.h"
+#include "guest_mach_messages.h"
+#include <mach/exception_types.h>
 #include <cmath>
 #include <sys/resource.h>
 
@@ -593,6 +595,9 @@ public:
         if (!dumpingBacktrace) {
             if (guestDebuggerEnabled.load(std::memory_order_relaxed)) {
                 StopForDebugger(SIGSEGV, true);
+            } else if (DeliverGuestMachException(
+                    EXC_BAD_ACCESS, KERN_INVALID_ADDRESS, address, cpu)) {
+                return;
             } else if (TryDeliverGuestSignal(SIGSEGV, address, SEGV_MAPERR)) {
                 return;
             } else {
@@ -2003,6 +2008,10 @@ public:
 
         if (!guestDebuggerEnabled.load(std::memory_order_relaxed) &&
                 (signal == SIGSEGV || signal == SIGBUS || signal == SIGILL)) {
+            const int machExc = (signal == SIGILL) ? EXC_BAD_INSTRUCTION : EXC_BAD_ACCESS;
+            if (DeliverGuestMachException(machExc, static_cast<int64_t>(exception), pc, cpu)) {
+                return;
+            }
             const int siCode = (signal == SIGILL) ? ILL_ILLOPC
                 : (signal == SIGSEGV ? SEGV_ACCERR : 0);
             if (TryDeliverGuestSignal(signal, pc, siCode)) {
@@ -2223,6 +2232,10 @@ public:
         if (!crashMessage.empty()) {
             AppendCrashReportFormat(report,
                 "Emulator error: %s\n", crashMessage.c_str());
+        }
+        if (const char *lastHostCall = LC32GetLastHostCall()) {
+            AppendCrashReportFormat(report,
+                "Last host call: %s\n", lastHostCall);
         }
         AppendCrashReportFormat(report,
             "Registers:\n"

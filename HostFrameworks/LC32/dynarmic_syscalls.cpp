@@ -518,9 +518,11 @@ static bool HandleGuestSysctlByName(
         return true;
     }
     if (strcmp(name, "kern.osproductversion") == 0) {
-        const char value[] = LC32_IOS_VERSION;
+        const char *overrideVer = getenv("LC32_IOS_VERSION");
+        const char *value = (overrideVer && overrideVer[0] != '\0')
+            ? overrideVer : LC32_IOS_VERSION;
         *outResult = WriteGuestSysctlValue(
-            value, sizeof(value), guest_oldp, guest_oldlenp);
+            value, strlen(value) + 1, guest_oldp, guest_oldlenp);
         return true;
     }
     if (strcmp(name, "kern.usrstack") == 0 ||

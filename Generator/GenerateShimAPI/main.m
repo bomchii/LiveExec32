@@ -579,6 +579,14 @@ static BOOL LC32MethodReturnsOwnedResult(NSString *className,
        [method.selectorString isEqualToString:@"newPersonViewDelegate"]) {
         return NO;
     }
+    /* -[SKTexture CGImage] is annotated CF_RETURNS_RETAINED in SpriteKit
+     * headers, which runtime type encodings do not preserve. */
+    if(method.isInstanceMethod &&
+       [className isEqualToString:@"SKTexture"] &&
+       [method.selectorString isEqualToString:@"CGImage"] &&
+       LC32EncodingIsOpaqueCFObjectPointer(method.returnType)) {
+        return YES;
+    }
     /* CF-returning create* selectors (e.g. createCGImage:fromRect:,
      * createCGImage:fromRect:format:colorSpace:) follow the Create Rule and
      * return +1 ownership that must be transferred via LC32HostToGuestOwnedObject. */
