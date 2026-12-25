@@ -343,4 +343,78 @@ ensure_compatibility_symlink \
 ensure_compatibility_symlink \
     "$RAMDISK_ROOT/usr/lib/libiconv.dylib" libiconv.2.4.0.dylib
 
-echo "Installed and verified $framework_count guest frameworks and libiconv in $RAMDISK_ROOT"
+# Invert libstdc++.6.dylib / libstdc++.6.0.9.dylib so the primary LC_ID_DYLIB
+# path holds the real armv7s Mach-O binary rather than a ZIP symlink that
+# sideloaders/unzippers may flatten into a 21-byte text file (#58, #86).
+libstdcxx_primary="$RAMDISK_ROOT/usr/lib/libstdc++.6.dylib"
+libstdcxx_versioned="$RAMDISK_ROOT/usr/lib/libstdc++.6.0.9.dylib"
+if [ -L "$libstdcxx_primary" ] && [ -f "$libstdcxx_versioned" ] && [ ! -L "$libstdcxx_versioned" ]; then
+    tmp_stdcxx="$RAMDISK_ROOT/usr/lib/.libstdc++.6.dylib.real.$$"
+    mv "$libstdcxx_versioned" "$tmp_stdcxx"
+    rm -f "$libstdcxx_primary"
+    mv "$tmp_stdcxx" "$libstdcxx_primary"
+    ln -s libstdc++.6.dylib "$libstdcxx_versioned"
+fi
+if [ -f "$libstdcxx_primary" ] && [ ! -L "$libstdcxx_primary" ]; then
+    if ! file "$libstdcxx_primary" | grep -q 'arm_v7s'; then
+        echo "Guest libstdc++.6.dylib is not armv7s: $libstdcxx_primary" >&2
+        exit 1
+    fi
+    libstdcxx_id=$(otool -D "$libstdcxx_primary" | tail -n 1)
+    if [ "$libstdcxx_id" != /usr/lib/libstdc++.6.dylib ]; then
+        echo "Unexpected guest libstdc++.6.dylib install name: $libstdcxx_id" >&2
+        exit 1
+    fi
+    if [ ! -e "$RAMDISK_ROOT/usr/lib/libstdc++.dylib" ] && [ ! -L "$RAMDISK_ROOT/usr/lib/libstdc++.dylib" ]; then
+        ln -s libstdc++.6.dylib "$RAMDISK_ROOT/usr/lib/libstdc++.dylib"
+    fi
+fi
+
+# Verify Mbed TLS symbols are hidden inside Security.framework and install license.
+security_binary="$BUILD_ROOT/Security.framework/Security"
+if [ -f "$security_binary" ]; then
+    if xcrun nm -gjU "$security_binary" | grep -Eq '^_(mbedtls|psa)_'; then
+        echo "Security.framework leaked internal mbedtls/psa symbols" >&2
+        exit 1
+    fi
+    if [ -f "$REPO_ROOT/test/security_symbols.sh" ]; then
+        sh "$REPO_ROOT/test/security_symbols.sh" "$security_binary"
+    fi
+fi
+mbedtls_license_source="$BUILD_ROOT/mbedtls.LICENSE"
+if [ -f "$mbedtls_license_source" ]; then
+    install -m 0644 "$mbedtls_license_source" \
+        "$RAMDISK_ROOT/usr/local/OpenSourceLicenses/mbedtls.txt"
+fi
+
+# Verify and install NextBSD libxpc.dylib when enabled (default: 1).
+LC32_USE_NEXTBSD_LIBXPC=${LC32_USE_NEXTBSD_LIBXPC:-1}
+libxpc_source="$BUILD_ROOT/libxpc.dylib"
+libxpc_license_source="$BUILD_ROOT/libxpc.LICENSE"
+libxpc_destination="$RAMDISK_ROOT/usr/lib/system/libxpc.dylib"
+if [ "$LC32_USE_NEXTBSD_LIBXPC" = 1 ]; then
+    if [ ! -f "$libxpc_source" ]; then
+        echo "Missing built guest library: $libxpc_source" >&2
+        exit 1
+    fi
+    if ! file "$libxpc_source" | grep -q 'arm_v7s'; then
+        echo "Guest libxpc is not armv7s: $libxpc_source" >&2
+        exit 1
+    fi
+    libxpc_id=$(otool -D "$libxpc_source" | tail -n 1)
+    if [ "$libxpc_id" != /usr/lib/system/libxpc.dylib ]; then
+        echo "Unexpected guest libxpc install name: $libxpc_id" >&2
+        exit 1
+    fi
+    if [ -f "$REPO_ROOT/test/xpc_symbols.sh" ]; then
+        LC32_ROOTFS="$RAMDISK_ROOT" sh "$REPO_ROOT/test/xpc_symbols.sh" "$libxpc_source"
+    fi
+    install -d -m 0755 "$(dirname "$libxpc_destination")"
+    install -m 0755 "$libxpc_source" "$libxpc_destination"
+    if [ -f "$libxpc_license_source" ]; then
+        install -m 0644 "$libxpc_license_source" \
+            "$RAMDISK_ROOT/usr/local/OpenSourceLicenses/libxpc.txt"
+    fi
+fi
+
+echo "Installed and verified $framework_count guest frameworks, libiconv, libstdc++.6.dylib, mbedtls & libxpc in $RAMDISK_ROOT"

@@ -44,7 +44,7 @@ GENERATED_FRAMEWORKS_STAMP := $(GENERATED_FRAMEWORKS_ROOT)/.complete
 
 ifeq ($(strip $(MAKECMDGOALS)),)
 LC32_REQUIRE_GENERATED_FRAMEWORKS := 1
-else ifneq ($(strip $(filter-out clean generate-shims sdk libiconv,$(MAKECMDGOALS))),)
+else ifneq ($(strip $(filter-out clean generate-shims sdk libiconv mbedtls libxpc,$(MAKECMDGOALS))),)
 LC32_REQUIRE_GENERATED_FRAMEWORKS := 1
 endif
 
@@ -79,6 +79,32 @@ LC32_LIBICONV_LICENSE := $(dir $(LC32_LIBICONV_OUTPUT))libiconv.LICENSE
 LC32_LIBICONV_PRODUCTS := $(LC32_LIBICONV_OUTPUT) \
   $(LC32_LIBICONV_CHARSET_ALIAS) $(LC32_LIBICONV_LICENSE)
 LC32_LIBICONV_CONFIG := $(dir $(LC32_LIBICONV_OUTPUT)).libiconv-config
+
+LC32_MBEDTLS_VERSION := 3.6.8
+LC32_MBEDTLS_ARCHIVE ?= \
+  $(LC32_GUEST_SDK_REPO_ROOT)/tmp/mbedtls-$(LC32_MBEDTLS_VERSION).tar.bz2
+LC32_MBEDTLS_URL ?= \
+  https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$(LC32_MBEDTLS_VERSION)/mbedtls-$(LC32_MBEDTLS_VERSION).tar.bz2
+LC32_MBEDTLS_SHA256 ?= \
+  bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b
+LC32_MBEDTLS_OUTPUT := \
+  $(THEOS_OBJ_DIR)/$(if $(THEOS_CURRENT_ARCH),,$(firstword $(ARCHS))/)libmbedtls_lc32.a
+LC32_MBEDTLS_INCLUDE_DIR := $(dir $(LC32_MBEDTLS_OUTPUT))mbedtls-include
+LC32_MBEDTLS_LICENSE := $(dir $(LC32_MBEDTLS_OUTPUT))mbedtls.LICENSE
+LC32_MBEDTLS_PRODUCTS := $(LC32_MBEDTLS_OUTPUT) $(LC32_MBEDTLS_LICENSE)
+LC32_MBEDTLS_CONFIG := $(dir $(LC32_MBEDTLS_OUTPUT)).mbedtls-config
+
+LC32_LIBXPC_COMMIT := a6e5bb26db30cbdfb48c034e7f170bd69475cfa0
+LC32_LIBXPC_ARCHIVE ?= \
+  $(LC32_GUEST_SDK_REPO_ROOT)/tmp/nextbsd-userland-$(LC32_LIBXPC_COMMIT).tar.gz
+LC32_LIBXPC_URL ?= \
+  https://github.com/NextBSD/nextbsd-userland/archive/$(LC32_LIBXPC_COMMIT).tar.gz
+LC32_LIBXPC_SHA256 ?=
+LC32_LIBXPC_OUTPUT := \
+  $(THEOS_OBJ_DIR)/$(if $(THEOS_CURRENT_ARCH),,$(firstword $(ARCHS))/)libxpc.dylib
+LC32_LIBXPC_LICENSE := $(dir $(LC32_LIBXPC_OUTPUT))libxpc.LICENSE
+LC32_LIBXPC_PRODUCTS := $(LC32_LIBXPC_OUTPUT) $(LC32_LIBXPC_LICENSE)
+LC32_LIBXPC_CONFIG := $(dir $(LC32_LIBXPC_OUTPUT)).libxpc-config
 
 # THEOS_INSTANCE_NAME is not referenced by the SDK modules. Excluding it from
 # their context hash lets every guest framework share the same MRC/ARC PCMs.
@@ -220,7 +246,17 @@ after-UIKit-all::
 	fi
 
 # Compatibility policy creators deliberately return NULL when unavailable.
-Security_CFLAGS = -Wno-nonnull
+Security_CFLAGS = -Wno-nonnull \
+  -DMBEDTLS_CONFIG_FILE='"lc32_mbedtls_config.h"' \
+  -I$(abspath $(MANUAL_FRAMEWORKS_ROOT)/Security) \
+  -I$(LC32_MBEDTLS_INCLUDE_DIR)
+Security_LDFLAGS = \
+  -compatibility_version 1.0.0 \
+  -current_version 1.0.0 \
+  $(LC32_MBEDTLS_OUTPUT) \
+  -Wl,-dead_strip \
+  -Wl,-unexported_symbol,_mbedtls_* \
+  -Wl,-unexported_symbol,_psa_*
 
 # Forwarded GameKit properties are absent from class_copyMethodList captures.
 # Missing bridges must not silently turn into guest-only synthesized storage.
@@ -349,6 +385,80 @@ $(LC32_LIBICONV_PRODUCTS) &: build-libiconv.sh guest-sdk.mk \
 	LC32_LIBICONV_OUTPUT="$(LC32_LIBICONV_OUTPUT)" \
 	"$(CURDIR)/build-libiconv.sh"
 
+.PHONY: mbedtls lc32-mbedtls-config-force
+mbedtls: $(LC32_MBEDTLS_PRODUCTS)
+
+$(LC32_MBEDTLS_CONFIG): lc32-mbedtls-config-force
+	@set -e; \
+	mkdir -p "$(@D)"; \
+	tmp="$@.$$$$"; \
+	{ \
+		printf '%s\n' "version=$(LC32_MBEDTLS_VERSION)"; \
+		printf '%s\n' "archive=$(LC32_MBEDTLS_ARCHIVE)"; \
+		printf '%s\n' "url=$(LC32_MBEDTLS_URL)"; \
+		printf '%s\n' "sha256=$(LC32_MBEDTLS_SHA256)"; \
+		printf '%s\n' "sdk=$(abspath $(ISYSROOT))"; \
+		cksum "$(CURDIR)/build-mbedtls.sh" \
+			"$(abspath $(MANUAL_FRAMEWORKS_ROOT)/Security/lc32_mbedtls_config.h)"; \
+	} > "$$tmp"; \
+	if [ -f "$@" ] && cmp -s "$$tmp" "$@"; then \
+		rm -f "$$tmp"; \
+	else \
+		mv -f "$$tmp" "$@"; \
+	fi
+
+$(LC32_MBEDTLS_PRODUCTS) &: build-mbedtls.sh guest-sdk.mk \
+  $(MANUAL_FRAMEWORKS_ROOT)/Security/lc32_mbedtls_config.h \
+  $(LC32_GUEST_SDK_DEPENDENCY) $(LC32_MBEDTLS_CONFIG)
+	@LC32_GUEST_SDK="$(ISYSROOT)" \
+	LC32_MBEDTLS_VERSION="$(LC32_MBEDTLS_VERSION)" \
+	LC32_MBEDTLS_ARCHIVE="$(LC32_MBEDTLS_ARCHIVE)" \
+	LC32_MBEDTLS_URL="$(LC32_MBEDTLS_URL)" \
+	LC32_MBEDTLS_SHA256="$(LC32_MBEDTLS_SHA256)" \
+	LC32_MBEDTLS_OUTPUT="$(LC32_MBEDTLS_OUTPUT)" \
+	/bin/sh "$(CURDIR)/build-mbedtls.sh"
+
+.PHONY: libxpc lc32-libxpc-config-force
+libxpc: $(LC32_LIBXPC_PRODUCTS)
+
+$(LC32_LIBXPC_CONFIG): lc32-libxpc-config-force
+	@set -e; \
+	mkdir -p "$(@D)"; \
+	tmp="$@.$$$$"; \
+	{ \
+		printf '%s\n' "commit=$(LC32_LIBXPC_COMMIT)"; \
+		printf '%s\n' "archive=$(LC32_LIBXPC_ARCHIVE)"; \
+		printf '%s\n' "url=$(LC32_LIBXPC_URL)"; \
+		printf '%s\n' "sha256=$(LC32_LIBXPC_SHA256)"; \
+		printf '%s\n' "sdk=$(abspath $(ISYSROOT))"; \
+		cksum "$(CURDIR)/build-libxpc.sh" \
+			"$(abspath ../GuestLibraries/xpc/xpc_ios10_compat.m)" \
+			"$(abspath ../GuestLibraries/xpc/compat/sys/sbuf.h)" \
+			"$(abspath ../GuestLibraries/xpc/compat/kenv.h)" \
+			"$(abspath ../GuestLibraries/xpc/compat/machine/atomic.h)" \
+			"$(abspath ../GuestLibraries/xpc/compat/sys/endian.h)"; \
+	} > "$$tmp"; \
+	if [ -f "$@" ] && cmp -s "$$tmp" "$@"; then \
+		rm -f "$$tmp"; \
+	else \
+		mv -f "$$tmp" "$@"; \
+	fi
+
+$(LC32_LIBXPC_PRODUCTS) &: build-libxpc.sh guest-sdk.mk \
+  ../GuestLibraries/xpc/xpc_ios10_compat.m \
+  ../GuestLibraries/xpc/compat/sys/sbuf.h \
+  ../GuestLibraries/xpc/compat/kenv.h \
+  ../GuestLibraries/xpc/compat/machine/atomic.h \
+  ../GuestLibraries/xpc/compat/sys/endian.h \
+  $(LC32_GUEST_SDK_DEPENDENCY) $(LC32_LIBXPC_CONFIG)
+	@LC32_GUEST_SDK="$(ISYSROOT)" \
+	LC32_LIBXPC_COMMIT="$(LC32_LIBXPC_COMMIT)" \
+	LC32_LIBXPC_ARCHIVE="$(LC32_LIBXPC_ARCHIVE)" \
+	LC32_LIBXPC_URL="$(LC32_LIBXPC_URL)" \
+	LC32_LIBXPC_SHA256="$(LC32_LIBXPC_SHA256)" \
+	LC32_LIBXPC_OUTPUT="$(LC32_LIBXPC_OUTPUT)" \
+	/bin/sh "$(CURDIR)/build-libxpc.sh"
+
 include $(THEOS_MAKE_PATH)/framework.mk
 include guest-build-config.mk
 
@@ -356,7 +466,7 @@ include guest-build-config.mk
 # targets bypass before-all. Gate both paths so no compiler observes a partial
 # or missing SDK, including when parallel building is explicitly enabled.
 GUEST_FRAMEWORK_BUILD_TARGETS := $(FRAMEWORK_NAME:=.all.framework.variables)
-before-all:: $(LC32_LIBICONV_PRODUCTS)
+before-all:: $(LC32_LIBICONV_PRODUCTS) $(LC32_MBEDTLS_PRODUCTS) $(LC32_LIBXPC_PRODUCTS)
 $(FRAMEWORK_NAME) $(GUEST_FRAMEWORK_BUILD_TARGETS): | $(_THEOS_BUILD_SESSION_FILE)
 ifneq ($(strip $(LC32_GUEST_SDK_DEPENDENCY)),)
 before-all:: $(LC32_GUEST_SDK_DEPENDENCY)
@@ -389,6 +499,8 @@ ImageIO: | CoreFoundation
 ImageIO.all.framework.variables: | CoreFoundation.all.framework.variables
 IOKit: | CoreFoundation
 IOKit.all.framework.variables: | CoreFoundation.all.framework.variables
+Security: | $(LC32_MBEDTLS_PRODUCTS)
+Security.all.framework.variables: | $(LC32_MBEDTLS_PRODUCTS)
 iAd: | UIKit CoreGraphics Foundation
 iAd.all.framework.variables: | \
   UIKit.all.framework.variables CoreGraphics.all.framework.variables \
