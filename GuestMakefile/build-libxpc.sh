@@ -181,6 +181,9 @@ fi
 rm -rf "$STAGED_SRC"
 mkdir -p "$BUILD_ROOT"
 cp -R "$SOURCE_ROOT/src/libxpc" "$STAGED_SRC"
+# NextBSD bundles FreeBSD shims that lack iOS 10.3 macros / collide with SDK headers.
+rm -f "$STAGED_SRC/Availability.h"
+rm -rf "$STAGED_SRC/uuid"
 
 python3 - "$STAGED_SRC" "$STRIP_FILEPORT" <<'PYEOF'
 import os
