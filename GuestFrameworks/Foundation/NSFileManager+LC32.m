@@ -19,4 +19,8 @@
 }
 #pragma clang diagnostic pop
 
+- (NSDictionary *)fileSystemAttributesAtPath:(NSString *)path {
+    return [self attributesOfFileSystemForPath:path error:NULL];
+}
+
 @end

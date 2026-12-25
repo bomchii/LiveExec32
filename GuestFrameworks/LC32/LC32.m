@@ -5,12 +5,99 @@
 #import "LC32.h"
 
 #include <dlfcn.h>
+#include <malloc/malloc.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+enum {
+    LC32DeferFreeMaxBlocks = 1024,
+    LC32DeferFreeMaxBytes = 16u * 1024u * 1024u,
+    LC32DeferFreeMaxSingleBlock = 4u * 1024u * 1024u,
+};
+
+typedef struct LC32DeferFreeEntry {
+    void *ptr;
+    size_t size;
+} LC32DeferFreeEntry;
+
+static int LC32DeferFreeState = 0; /* 0 = uninit, -1 = off, 1 = on */
+static pthread_mutex_t LC32DeferFreeMutex = PTHREAD_MUTEX_INITIALIZER;
+static LC32DeferFreeEntry LC32DeferFreeRing[LC32DeferFreeMaxBlocks];
+static size_t LC32DeferFreeHead = 0;
+static size_t LC32DeferFreeCount = 0;
+static size_t LC32DeferFreeBytes = 0;
+static __thread BOOL LC32InDeferFree = NO;
+
+static __attribute__((noinline)) void LC32DeferredFreeSlow(void *ptr) {
+    const size_t size = malloc_size(ptr);
+    if(size == 0 || size > LC32DeferFreeMaxSingleBlock) {
+        free(ptr);
+        return;
+    }
+    LC32InDeferFree = YES;
+    for(;;) {
+        void *evicted[16];
+        size_t evictedCount = 0;
+        BOOL inserted = NO;
+        pthread_mutex_lock(&LC32DeferFreeMutex);
+        while((LC32DeferFreeCount >= LC32DeferFreeMaxBlocks ||
+               LC32DeferFreeBytes + size > LC32DeferFreeMaxBytes) &&
+              LC32DeferFreeCount > 0 && evictedCount < 16) {
+            const size_t tail =
+                (LC32DeferFreeHead + LC32DeferFreeMaxBlocks - LC32DeferFreeCount) %
+                LC32DeferFreeMaxBlocks;
+            LC32DeferFreeEntry entry = LC32DeferFreeRing[tail];
+            LC32DeferFreeRing[tail].ptr = NULL;
+            LC32DeferFreeRing[tail].size = 0;
+            LC32DeferFreeBytes -= entry.size;
+            LC32DeferFreeCount--;
+            if(entry.ptr) evicted[evictedCount++] = entry.ptr;
+        }
+        if(LC32DeferFreeCount < LC32DeferFreeMaxBlocks &&
+           LC32DeferFreeBytes + size <= LC32DeferFreeMaxBytes) {
+            LC32DeferFreeRing[LC32DeferFreeHead].ptr = ptr;
+            LC32DeferFreeRing[LC32DeferFreeHead].size = size;
+            LC32DeferFreeHead = (LC32DeferFreeHead + 1) % LC32DeferFreeMaxBlocks;
+            LC32DeferFreeCount++;
+            LC32DeferFreeBytes += size;
+            inserted = YES;
+        }
+        pthread_mutex_unlock(&LC32DeferFreeMutex);
+        for(size_t i = 0; i < evictedCount; i++) {
+            free(evicted[i]);
+        }
+        if(inserted) break;
+        if(evictedCount == 0) {
+            free(ptr);
+            break;
+        }
+    }
+    LC32InDeferFree = NO;
+}
+
+static void LC32DeferredFree(void *ptr) {
+    if(!ptr || __atomic_load_n(&LC32DeferFreeState, __ATOMIC_ACQUIRE) <= 0 ||
+       LC32InDeferFree) {
+        free(ptr);
+        return;
+    }
+    LC32DeferredFreeSlow(ptr);
+}
+
+typedef struct LC32FreeInterpose {
+    const void *replacement;
+    const void *replacee;
+} LC32FreeInterpose;
+
+__attribute__((used, section("__DATA,__interpose")))
+static const LC32FreeInterpose LC32FreeInterposeEntry = {
+    (const void *)LC32DeferredFree,
+    (const void *)free,
+};
 
 extern id _objc_rootAutorelease(id object);
 extern void _objc_rootRelease(id object);
@@ -1242,6 +1329,11 @@ static void LC32StartGuestCallbackExecutorIfSupported(void) {
 }
 
 __attribute__((constructor)) void LC32FrameworkInit() {
+    const char *deferFree = getenv("LC32_DEFER_FREE");
+    __atomic_store_n(&LC32DeferFreeState,
+        (deferFree && deferFree[0] && strcmp(deferFree, "0") != 0) ? 1 : -1,
+        __ATOMIC_RELEASE);
+
     Class clsNSObject = objc_getClass("NSObject");
 
     // Associated guest buffers are native guest-only objects as well. Keep

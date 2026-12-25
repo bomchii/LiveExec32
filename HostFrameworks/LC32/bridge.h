@@ -24,10 +24,28 @@ typedef struct LC32_SixDoubles {
 } TEMP_SixDoubles;
 
 typedef struct {
+    float first, second;
+} LC32HostMessageTwoFloats;
+
+typedef struct {
+    float first, second, third;
+} LC32HostMessageThreeFloats;
+
+typedef struct {
+    float first, second, third, fourth;
+} LC32HostMessageFourFloats;
+
+typedef struct {
     double first, second, third;
 } LC32HostMessageThreeDoubles;
 
 struct LC32HostMessageInvocation;
+LC32HostMessageTwoFloats LC32InvokeHostMessageTwoFloats(
+    const struct LC32HostMessageInvocation *invocation);
+LC32HostMessageThreeFloats LC32InvokeHostMessageThreeFloats(
+    const struct LC32HostMessageInvocation *invocation);
+LC32HostMessageFourFloats LC32InvokeHostMessageFourFloats(
+    const struct LC32HostMessageInvocation *invocation);
 LC32HostMessageThreeDoubles LC32InvokeHostMessageThreeDoubles(
     const struct LC32HostMessageInvocation *invocation);
 
@@ -69,6 +87,9 @@ u32 LC32GuestObjectForOwnedHostObjectAddress(u64 object);
 // Borrowed conversion; the native autorelease lifetime and reverse-mapping
 // pin supply ownership, without adding a paired guest/native autorelease.
 u32 LC32GuestObjectForBorrowedHostResult(id object);
+// Anchors a borrowed (+0) host object to owner's lifetime so its proxy stays
+// alive while owner lives. Safe with nil, self-anchoring, and tagged pointers.
+void LC32KeepBorrowedResultWithOwner(id result, id owner);
 // SVC 1019 host half. A non-sentinel result is an opaque pending-retain token.
 LC32HostWeakRetainResult LC32TryRetainHostWeakReference(u32 guest_object);
 // SVC 1021 commits or rolls back the token's exact native +1.

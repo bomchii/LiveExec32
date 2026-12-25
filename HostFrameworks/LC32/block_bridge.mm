@@ -31,9 +31,27 @@ struct GuestBlockLiteral32 {
 
 constexpr u32 BlockHasCopyDispose = 1U << 25;
 constexpr u32 BlockHasSignature = 1U << 30;
-constexpr size_t MaxLogicalArguments = 5;
+constexpr size_t MaxLogicalArguments = 8;
 constexpr size_t MaxHostArgumentSlots = 8;
 constexpr size_t MaxGuestArgumentWords = 32;
+
+struct LC32CGPoint64 { double x, y; };
+struct LC32CGSize64 { double width, height; };
+struct LC32CGRect64 { LC32CGPoint64 origin; LC32CGSize64 size; };
+struct LC32CGAffineTransform64 { double a, b, c, d, tx, ty; };
+struct LC32UIEdgeInsets64 { double top, left, bottom, right; };
+
+struct LC32CGPoint32 { float x, y; };
+struct LC32CGSize32 { float width, height; };
+struct LC32CGRect32 { LC32CGPoint32 origin; LC32CGSize32 size; };
+struct LC32CGAffineTransform32 { float a, b, c, d, tx, ty; };
+struct LC32UIEdgeInsets32 { float top, left, bottom, right; };
+
+static_assert(sizeof(LC32CGPoint32) == 8, "unexpected CGPoint32 size");
+static_assert(sizeof(LC32CGSize32) == 8, "unexpected CGSize32 size");
+static_assert(sizeof(LC32CGRect32) == 16, "unexpected CGRect32 size");
+static_assert(sizeof(LC32CGAffineTransform32) == 24, "unexpected CGAffineTransform32 size");
+static_assert(sizeof(LC32UIEdgeInsets32) == 16, "unexpected UIEdgeInsets32 size");
 
 struct LC32CMTime24 {
     int64_t value;
@@ -84,6 +102,11 @@ enum class BlockValueKind : uint32_t {
     Float = 105,
     Double = 106,
     CMTime = 107,
+    CGPoint = 108,
+    CGSize = 109,
+    CGRect = 110,
+    CGAffineTransform = 111,
+    UIEdgeInsets = 112,
 };
 
 static bool IsPointerValueKind(BlockValueKind kind) {
@@ -105,9 +128,19 @@ static bool IsHostOnlyValueKind(BlockValueKind kind) {
 }
 
 static bool IsFloatingOrCMTimeKind(BlockValueKind kind) {
-    return kind == BlockValueKind::Float ||
-           kind == BlockValueKind::Double ||
-           kind == BlockValueKind::CMTime;
+    switch(kind) {
+        case BlockValueKind::Float:
+        case BlockValueKind::Double:
+        case BlockValueKind::CMTime:
+        case BlockValueKind::CGPoint:
+        case BlockValueKind::CGSize:
+        case BlockValueKind::CGRect:
+        case BlockValueKind::CGAffineTransform:
+        case BlockValueKind::UIEdgeInsets:
+            return true;
+        default:
+            return false;
+    }
 }
 
 struct BlockSignature {
@@ -261,6 +294,64 @@ static bool ConsumeRangeType(const char *&cursor) {
     return false;
 }
 
+static bool ConsumeMatchingEncoding(const char *&cursor,
+                                    const char *const *encodings,
+                                    size_t count) {
+    for(size_t i = 0; i < count; ++i) {
+        const size_t length = strlen(encodings[i]);
+        if(strncmp(cursor, encodings[i], length) == 0) {
+            cursor += length;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ConsumeCGPointType(const char *&cursor) {
+    static constexpr const char *Encodings[] = {
+        "{CGPoint=dd}",
+        "{CGPoint=ff}",
+    };
+    return ConsumeMatchingEncoding(cursor, Encodings,
+        sizeof(Encodings) / sizeof(Encodings[0]));
+}
+
+static bool ConsumeCGSizeType(const char *&cursor) {
+    static constexpr const char *Encodings[] = {
+        "{CGSize=dd}",
+        "{CGSize=ff}",
+    };
+    return ConsumeMatchingEncoding(cursor, Encodings,
+        sizeof(Encodings) / sizeof(Encodings[0]));
+}
+
+static bool ConsumeCGRectType(const char *&cursor) {
+    static constexpr const char *Encodings[] = {
+        "{CGRect={CGPoint=dd}{CGSize=dd}}",
+        "{CGRect={CGPoint=ff}{CGSize=ff}}",
+    };
+    return ConsumeMatchingEncoding(cursor, Encodings,
+        sizeof(Encodings) / sizeof(Encodings[0]));
+}
+
+static bool ConsumeCGAffineTransformType(const char *&cursor) {
+    static constexpr const char *Encodings[] = {
+        "{CGAffineTransform=dddddd}",
+        "{CGAffineTransform=ffffff}",
+    };
+    return ConsumeMatchingEncoding(cursor, Encodings,
+        sizeof(Encodings) / sizeof(Encodings[0]));
+}
+
+static bool ConsumeUIEdgeInsetsType(const char *&cursor) {
+    static constexpr const char *Encodings[] = {
+        "{UIEdgeInsets=dddd}",
+        "{UIEdgeInsets=ffff}",
+    };
+    return ConsumeMatchingEncoding(cursor, Encodings,
+        sizeof(Encodings) / sizeof(Encodings[0]));
+}
+
 static bool ConsumeCMTimeType(const char *&cursor) {
     static constexpr const char *Encodings[] = {
         "{?=qiIq}",
@@ -379,6 +470,26 @@ static bool ConsumeValueType(const char *&cursor, bool allowVoid,
             }
             if(ConsumeCMTimeType(cursor)) {
                 kind = BlockValueKind::CMTime;
+                return true;
+            }
+            if(ConsumeCGPointType(cursor)) {
+                kind = BlockValueKind::CGPoint;
+                return true;
+            }
+            if(ConsumeCGSizeType(cursor)) {
+                kind = BlockValueKind::CGSize;
+                return true;
+            }
+            if(ConsumeCGRectType(cursor)) {
+                kind = BlockValueKind::CGRect;
+                return true;
+            }
+            if(ConsumeCGAffineTransformType(cursor)) {
+                kind = BlockValueKind::CGAffineTransform;
+                return true;
+            }
+            if(ConsumeUIEdgeInsetsType(cursor)) {
+                kind = BlockValueKind::UIEdgeInsets;
                 return true;
             }
             return false;
@@ -618,6 +729,11 @@ static u64 NormalizeGuestResult(BlockValueKind kind, u64 result) {
         case BlockValueKind::Double:
             return result;
         case BlockValueKind::CMTime:
+        case BlockValueKind::CGPoint:
+        case BlockValueKind::CGSize:
+        case BlockValueKind::CGRect:
+        case BlockValueKind::CGAffineTransform:
+        case BlockValueKind::UIEdgeInsets:
         case BlockValueKind::Range:
         case BlockValueKind::CharPointer:
         case BlockValueKind::ObjectPointer:
@@ -807,6 +923,70 @@ static u64 InvokeGuestBlockDirect(const GuestBlockContext &context,
             guestWordCount += timeWords;
             continue;
         }
+        if(kind == BlockValueKind::CGPoint) {
+            if(guestWordCount + 2 > guestArguments.size()) return 0;
+            const auto *v = reinterpret_cast<const LC32CGPoint64 *>(
+                static_cast<uintptr_t>(hostArguments[hostSlot++]));
+            if(!v) return 0;
+            const LC32CGPoint32 narrowed = {
+                static_cast<float>(v->x), static_cast<float>(v->y)
+            };
+            memcpy(&guestArguments[guestWordCount], &narrowed, sizeof(narrowed));
+            guestWordCount += 2;
+            continue;
+        }
+        if(kind == BlockValueKind::CGSize) {
+            if(guestWordCount + 2 > guestArguments.size()) return 0;
+            const auto *v = reinterpret_cast<const LC32CGSize64 *>(
+                static_cast<uintptr_t>(hostArguments[hostSlot++]));
+            if(!v) return 0;
+            const LC32CGSize32 narrowed = {
+                static_cast<float>(v->width), static_cast<float>(v->height)
+            };
+            memcpy(&guestArguments[guestWordCount], &narrowed, sizeof(narrowed));
+            guestWordCount += 2;
+            continue;
+        }
+        if(kind == BlockValueKind::CGRect) {
+            if(guestWordCount + 4 > guestArguments.size()) return 0;
+            const auto *v = reinterpret_cast<const LC32CGRect64 *>(
+                static_cast<uintptr_t>(hostArguments[hostSlot++]));
+            if(!v) return 0;
+            const LC32CGRect32 narrowed = {
+                {static_cast<float>(v->origin.x), static_cast<float>(v->origin.y)},
+                {static_cast<float>(v->size.width), static_cast<float>(v->size.height)},
+            };
+            memcpy(&guestArguments[guestWordCount], &narrowed, sizeof(narrowed));
+            guestWordCount += 4;
+            continue;
+        }
+        if(kind == BlockValueKind::CGAffineTransform) {
+            if(guestWordCount + 6 > guestArguments.size()) return 0;
+            const auto *v = reinterpret_cast<const LC32CGAffineTransform64 *>(
+                static_cast<uintptr_t>(hostArguments[hostSlot++]));
+            if(!v) return 0;
+            const LC32CGAffineTransform32 narrowed = {
+                static_cast<float>(v->a), static_cast<float>(v->b),
+                static_cast<float>(v->c), static_cast<float>(v->d),
+                static_cast<float>(v->tx), static_cast<float>(v->ty),
+            };
+            memcpy(&guestArguments[guestWordCount], &narrowed, sizeof(narrowed));
+            guestWordCount += 6;
+            continue;
+        }
+        if(kind == BlockValueKind::UIEdgeInsets) {
+            if(guestWordCount + 4 > guestArguments.size()) return 0;
+            const auto *v = reinterpret_cast<const LC32UIEdgeInsets64 *>(
+                static_cast<uintptr_t>(hostArguments[hostSlot++]));
+            if(!v) return 0;
+            const LC32UIEdgeInsets32 narrowed = {
+                static_cast<float>(v->top), static_cast<float>(v->left),
+                static_cast<float>(v->bottom), static_cast<float>(v->right),
+            };
+            memcpy(&guestArguments[guestWordCount], &narrowed, sizeof(narrowed));
+            guestWordCount += 4;
+            continue;
+        }
         if(kind == BlockValueKind::Range) {
             if(guestWordCount + 2 > guestArguments.size()) return 0;
             u32 location = 0;
@@ -888,11 +1068,12 @@ static u64 InvokeGuestBlock(const GuestBlockContext &context,
         return result;
     }
 
-    if(IsHostOnlyValueKind(context.signature.result)) {
+    if(IsHostOnlyValueKind(context.signature.result) ||
+       context.signature.argumentCount > LC32_GUEST_BLOCK_CALLBACK_MAX_ARGUMENTS) {
         fprintf(stderr,
-            "LC32: guest block 0x%x with host-direct-only return signature "
-            "%s cannot execute on an unregistered host thread\n",
-            context.block, context.encoding);
+            "LC32: guest block 0x%x with host-direct-only signature %s "
+            "(%zu args) cannot execute on an unregistered host thread\n",
+            context.block, context.encoding, context.signature.argumentCount);
         return 0;
     }
 
@@ -1055,8 +1236,18 @@ static char SignatureTypeCode(BlockValueKind kind) {
         case BlockValueKind::Double: return 'D';
         case BlockValueKind::CMTime: return 'T';
         case BlockValueKind::Range: return 'R';
+        case BlockValueKind::CGPoint: return 'P';
+        case BlockValueKind::CGSize: return 'S';
+        case BlockValueKind::CGRect: return 'E';
+        case BlockValueKind::CGAffineTransform: return 'A';
+        case BlockValueKind::UIEdgeInsets: return 'U';
         default: return 'I';
     }
+}
+
+template<typename T>
+static inline u64 PackStructPointer(const T *value) {
+    return static_cast<u64>(reinterpret_cast<uintptr_t>(value));
 }
 
 static id CreateTypedHostBlock(std::shared_ptr<GuestBlockContext> context) {
@@ -1072,6 +1263,56 @@ static id CreateTypedHostBlock(std::shared_ptr<GuestBlockContext> context) {
         shape[pos++] = SignatureTypeCode(sig.arguments[index]);
     }
     shape[pos] = '\0';
+
+    // Aggregate arguments (CGPoint/CGSize/CGRect/CGAffineTransform/UIEdgeInsets)
+    if(!strcmp(shape, "I:P"))
+        return [^u64(LC32CGPoint64 a0) { const u64 args[] = {PackStructPointer(&a0)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:S"))
+        return [^u64(LC32CGSize64 a0) { const u64 args[] = {PackStructPointer(&a0)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:E"))
+        return [^u64(LC32CGRect64 a0) { const u64 args[] = {PackStructPointer(&a0)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:A"))
+        return [^u64(LC32CGAffineTransform64 a0) { const u64 args[] = {PackStructPointer(&a0)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:U"))
+        return [^u64(LC32UIEdgeInsets64 a0) { const u64 args[] = {PackStructPointer(&a0)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:PI"))
+        return [^u64(LC32CGPoint64 a0, u64 a1) { const u64 args[] = {PackStructPointer(&a0), a1}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IP"))
+        return [^u64(u64 a0, LC32CGPoint64 a1) { const u64 args[] = {a0, PackStructPointer(&a1)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:SI"))
+        return [^u64(LC32CGSize64 a0, u64 a1) { const u64 args[] = {PackStructPointer(&a0), a1}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IS"))
+        return [^u64(u64 a0, LC32CGSize64 a1) { const u64 args[] = {a0, PackStructPointer(&a1)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:EI"))
+        return [^u64(LC32CGRect64 a0, u64 a1) { const u64 args[] = {PackStructPointer(&a0), a1}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IE"))
+        return [^u64(u64 a0, LC32CGRect64 a1) { const u64 args[] = {a0, PackStructPointer(&a1)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:EII"))
+        return [^u64(LC32CGRect64 a0, u64 a1, u64 a2) { const u64 args[] = {PackStructPointer(&a0), a1, a2}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IIE"))
+        return [^u64(u64 a0, u64 a1, LC32CGRect64 a2) { const u64 args[] = {a0, a1, PackStructPointer(&a2)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IIP"))
+        return [^u64(u64 a0, u64 a1, LC32CGPoint64 a2) { const u64 args[] = {a0, a1, PackStructPointer(&a2)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:PE"))
+        return [^u64(LC32CGPoint64 a0, LC32CGRect64 a1) { const u64 args[] = {PackStructPointer(&a0), PackStructPointer(&a1)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:EP"))
+        return [^u64(LC32CGRect64 a0, LC32CGPoint64 a1) { const u64 args[] = {PackStructPointer(&a0), PackStructPointer(&a1)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:PP"))
+        return [^u64(LC32CGPoint64 a0, LC32CGPoint64 a1) { const u64 args[] = {PackStructPointer(&a0), PackStructPointer(&a1)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:EE"))
+        return [^u64(LC32CGRect64 a0, LC32CGRect64 a1) { const u64 args[] = {PackStructPointer(&a0), PackStructPointer(&a1)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:SS"))
+        return [^u64(LC32CGSize64 a0, LC32CGSize64 a1) { const u64 args[] = {PackStructPointer(&a0), PackStructPointer(&a1)}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:AI"))
+        return [^u64(LC32CGAffineTransform64 a0, u64 a1) { const u64 args[] = {PackStructPointer(&a0), a1}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:UI"))
+        return [^u64(LC32UIEdgeInsets64 a0, u64 a1) { const u64 args[] = {PackStructPointer(&a0), a1}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:EIII"))
+        return [^u64(LC32CGRect64 a0, u64 a1, u64 a2, u64 a3) { const u64 args[] = {PackStructPointer(&a0), a1, a2, a3}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:PIII"))
+        return [^u64(LC32CGPoint64 a0, u64 a1, u64 a2, u64 a3) { const u64 args[] = {PackStructPointer(&a0), a1, a2, a3}; return InvokeGuestBlock(*context, args); } copy];
+    if(!strcmp(shape, "I:IEII"))
+        return [^u64(u64 a0, LC32CGRect64 a1, u64 a2, u64 a3) { const u64 args[] = {a0, PackStructPointer(&a1), a2, a3}; return InvokeGuestBlock(*context, args); } copy];
 
     // Return void / integer / object / pointer (x0)
     if(!strcmp(shape, "I:F"))

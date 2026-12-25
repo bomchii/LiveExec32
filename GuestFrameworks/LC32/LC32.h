@@ -369,5 +369,15 @@ uint64_t LC32GetHostObject(id self, const char *name, bool returnClass);
 // copied guest block only for its own lifetime and may be invoked later.
 uint64_t LC32CreateHostBlock(id guestBlock);
 
+static inline BOOL LC32IsObjCTaggedPointer(id obj) {
+#if defined(__arm64__)
+    return (((uintptr_t)obj) & (1ULL << 63)) != 0;
+#elif defined(__x86_64__)
+    return (((uintptr_t)obj) & 1ULL) != 0;
+#else
+    return NO;
+#endif
+}
+
 // Host bridge for LC32HostToGuestOwnedObject.
 uint32_t LC32GuestObjectForOwnedHostObjectAddress(uint64_t host_object);

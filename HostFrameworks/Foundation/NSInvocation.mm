@@ -36,6 +36,66 @@ static void LC32StoreHostInvocationValue(
  * into host-owned aligned storage instead of exposing a guest address or
  * letting Foundation read eight-byte pointers from four-byte guest values.
  */
+static bool LC32IsCGFloatStructName(const char *type) {
+    if(!type || *type != '{') return false;
+    static constexpr const char *kNames[] = {
+        "{CGPoint=", "{_CGPoint=",
+        "{CGSize=", "{_CGSize=",
+        "{CGRect=", "{_CGRect=",
+        "{CGAffineTransform=", "{_CGAffineTransform=",
+        "{UIEdgeInsets=", "{_UIEdgeInsets=",
+        "{CGVector=", "{_CGVector=",
+        "{UIOffset=", "{_UIOffset=",
+    };
+    for(const char *prefix : kNames) {
+        if(strncmp(type, prefix, strlen(prefix)) == 0) return true;
+    }
+    return false;
+}
+
+static bool LC32IsNSRangeStructName(const char *type) {
+    return type && (strncmp(type, "{_NSRange=", 10) == 0 ||
+                    strncmp(type, "{NSRange=", 9) == 0);
+}
+
+static bool LC32PrepareStructLayouts(const char *type,
+        LC32PODType &guest, LC32PODType &host,
+        bool &convertCGFloat, bool &convertRange) {
+    convertCGFloat = false;
+    convertRange = false;
+    if(!LC32PODStructType(type, 1, &host) || !host.count) return false;
+    if(LC32IsCGFloatStructName(type)) {
+        bool allDouble = true;
+        for(unsigned i = 0; i < host.count; ++i) {
+            if(host.fields[i].kind != 'd') { allDouble = false; break; }
+        }
+        if(allDouble) {
+            convertCGFloat = true;
+            guest = {};
+            guest.alignment = 4;
+            for(unsigned i = 0; i < host.count; ++i) {
+                guest.fields[i].kind = 'f';
+                guest.fields[i].offset = i * sizeof(float);
+            }
+            guest.count = host.count;
+            guest.size = host.count * sizeof(float);
+            return true;
+        }
+    }
+    if(LC32IsNSRangeStructName(type) && host.count == 2 &&
+       host.fields[0].kind == 'Q' && host.fields[1].kind == 'Q') {
+        convertRange = true;
+        guest = {};
+        guest.alignment = 4;
+        guest.count = 2;
+        guest.fields[0] = {'I', 0};
+        guest.fields[1] = {'I', 4};
+        guest.size = 8;
+        return true;
+    }
+    return LC32PODStructType(type, 0, &guest) != 0;
+}
+
 static bool LC32PrepareHostInvocationValue(const char *type, u32 guestStorage,
         LC32InvocationStorage &hostStorage) {
     if(!guestStorage) return false;
@@ -44,17 +104,36 @@ static bool LC32PrepareHostInvocationValue(const char *type, u32 guestStorage,
 
     if(*type == '{') {
         LC32PODType guest, host;
+        bool convertCGFloat = false;
+        bool convertRange = false;
         LC32InvocationStorage input = {};
-        if(!LC32PODStructType(type, 0, &guest) ||
-           !LC32PODStructType(type, 1, &host) ||
+        if(!LC32PrepareStructLayouts(type, guest, host, convertCGFloat, convertRange) ||
            u64(guestStorage) + guest.size > (UINT64_C(1) << 32) ||
            !read_guest_memory_with_permissions(guestStorage, input.data(), guest.size, PROT_READ))
             return false;
         hostStorage.fill(0);
-        for(unsigned i = 0; i < guest.count; ++i)
-            memcpy(hostStorage.data() + host.fields[i].offset,
-                input.data() + guest.fields[i].offset,
-                LC32PODScalarSize(guest.fields[i].kind));
+        if(convertCGFloat) {
+            for(unsigned i = 0; i < guest.count; ++i) {
+                float narrowed = 0.0f;
+                memcpy(&narrowed, input.data() + guest.fields[i].offset, sizeof(narrowed));
+                const double widened = narrowed;
+                memcpy(hostStorage.data() + host.fields[i].offset, &widened, sizeof(widened));
+            }
+        } else if(convertRange) {
+            uint32_t loc32 = 0, len32 = 0;
+            memcpy(&loc32, input.data(), sizeof(loc32));
+            memcpy(&len32, input.data() + 4, sizeof(len32));
+            const uint64_t loc64 = (loc32 == UINT32_C(0x7fffffff))
+                ? UINT64_C(0x7fffffffffffffff) : loc32;
+            const uint64_t len64 = len32;
+            memcpy(hostStorage.data() + host.fields[0].offset, &loc64, sizeof(loc64));
+            memcpy(hostStorage.data() + host.fields[1].offset, &len64, sizeof(len64));
+        } else {
+            for(unsigned i = 0; i < guest.count; ++i)
+                memcpy(hostStorage.data() + host.fields[i].offset,
+                    input.data() + guest.fields[i].offset,
+                    LC32PODScalarSize(guest.fields[i].kind));
+        }
         return true;
     }
 
@@ -212,14 +291,42 @@ static bool LC32CopyHostInvocationValueToGuest(const char *type,
     if(!type || !*type) return false;
     if(*type == '{') {
         LC32PODType guest, host;
+        bool convertCGFloat = false;
+        bool convertRange = false;
         LC32InvocationStorage output = {};
-        if(!LC32PODStructType(type, 0, &guest) ||
-           !LC32PODStructType(type, 1, &host) || !guestStorage ||
+        if(!LC32PrepareStructLayouts(type, guest, host, convertCGFloat, convertRange) ||
+           !guestStorage ||
            u64(guestStorage) + guest.size > (UINT64_C(1) << 32)) return false;
-        for(unsigned i = 0; i < guest.count; ++i)
-            memcpy(output.data() + guest.fields[i].offset,
-                hostStorage.data() + host.fields[i].offset,
-                LC32PODScalarSize(guest.fields[i].kind));
+        if(convertCGFloat) {
+            for(unsigned i = 0; i < guest.count; ++i) {
+                double widened = 0.0;
+                memcpy(&widened, hostStorage.data() + host.fields[i].offset, sizeof(widened));
+                const float narrowed = static_cast<float>(widened);
+                memcpy(output.data() + guest.fields[i].offset, &narrowed, sizeof(narrowed));
+            }
+        } else if(convertRange) {
+            uint64_t loc64 = 0, len64 = 0;
+            memcpy(&loc64, hostStorage.data() + host.fields[0].offset, sizeof(loc64));
+            memcpy(&len64, hostStorage.data() + host.fields[1].offset, sizeof(len64));
+            uint32_t loc32, len32;
+            if(loc64 == UINT64_C(0x7fffffffffffffff) || loc64 > UINT32_MAX) {
+                loc32 = UINT32_C(0x7fffffff);
+                len32 = (len64 > UINT32_MAX) ? 0 : static_cast<uint32_t>(len64);
+            } else if(len64 > UINT32_MAX) {
+                loc32 = UINT32_C(0x7fffffff);
+                len32 = 0;
+            } else {
+                loc32 = static_cast<uint32_t>(loc64);
+                len32 = static_cast<uint32_t>(len64);
+            }
+            memcpy(output.data(), &loc32, sizeof(loc32));
+            memcpy(output.data() + 4, &len32, sizeof(len32));
+        } else {
+            for(unsigned i = 0; i < guest.count; ++i)
+                memcpy(output.data() + guest.fields[i].offset,
+                    hostStorage.data() + host.fields[i].offset,
+                    LC32PODScalarSize(guest.fields[i].kind));
+        }
         return write_guest_memory_with_permissions(guestStorage,
             output.data(), guest.size, PROT_WRITE);
     }
@@ -244,7 +351,7 @@ static bool LC32CopyHostInvocationValueToGuest(const char *type,
         case 'q': case 'Q': case 'd': guestSize = 8; break;
         case '^':
         case '*':
-            if(bits > UINT32_MAX) return false;
+            if(bits > UINT32_MAX) bits = 0;
             guestSize = 4;
             break;
         default: return false;

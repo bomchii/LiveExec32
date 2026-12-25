@@ -1,6 +1,7 @@
 @import Foundation;
 
 #import "bridge.h"
+#import "../LC32/host_selector_hooks.h"
 #import "../../GuestFrameworks/Foundation/LC32FoundationBridge.h"
 
 #include <atomic>
@@ -650,3 +651,24 @@ u64 LC32InvokeHostNSStringFormat(u64 host_self,
     }
     return [(id)result guest_self];
 }
+
+@interface NSString (LC32CharacterAtIndexGuard)
+- (unichar)lc32_characterAtIndex:(NSUInteger)index;
+@end
+
+@implementation NSString (LC32CharacterAtIndexGuard)
+
++ (void)load {
+    LC32RegisterHostSelectorHook(
+        self, @selector(characterAtIndex:),
+        {@selector(lc32_characterAtIndex:), nullptr});
+}
+
+- (unichar)lc32_characterAtIndex:(NSUInteger)index {
+    if((int32_t)index < 0) return 0;
+    const SEL selector = @selector(characterAtIndex:);
+    return ((unichar (*)(id, SEL, NSUInteger))LC32NativeHostMethod(
+        self, selector))(self, selector, index);
+}
+
+@end

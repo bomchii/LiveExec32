@@ -1,4 +1,5 @@
 #import <Foundation/Foundation+LC32.h>
+#import <LC32/LC32.h>
 
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -105,7 +106,27 @@ extern void _objc_rootDealloc(id object);
     return NULL;
 }
 
+static __thread BOOL LC32InProxyForwarding = NO;
+
 - (void)forwardInvocation:(NSInvocation *)invocation {
+    const uint64_t hostSelf = LC32LookupHostMapping((uint32_t)(uintptr_t)self);
+    if(invocation && hostSelf && hostSelf != LC32_HOST_MAPPING_DEAD &&
+       !LC32InProxyForwarding) {
+        const uint64_t hostInvocation = [invocation host_self];
+        if(hostInvocation) {
+            static uint64_t hostCommand __attribute__((aligned(8)));
+            const uint64_t command = LC32CachedHostSelector(
+                &hostCommand, _cmd, NO);
+            LC32InProxyForwarding = YES;
+            @try {
+                (void)LC32InvokeHostSelector(hostSelf, command,
+                    hostInvocation, (uint64_t)0);
+            } @finally {
+                LC32InProxyForwarding = NO;
+            }
+            return;
+        }
+    }
     [self doesNotRecognizeSelector:invocation.selector];
 }
 
@@ -114,7 +135,28 @@ extern void _objc_rootDealloc(id object);
     const Method method = class_getInstanceMethod(
         object_getClass(self), selector);
     const char *types = method ? method_getTypeEncoding(method) : NULL;
-    return types ? [NSMethodSignature signatureWithObjCTypes:types] : nil;
+    if(types) {
+        return [NSMethodSignature signatureWithObjCTypes:types];
+    }
+    const uint64_t hostSelf = LC32LookupHostMapping((uint32_t)(uintptr_t)self);
+    if(hostSelf && hostSelf != LC32_HOST_MAPPING_DEAD &&
+       !LC32InProxyForwarding) {
+        static uint64_t hostCommand __attribute__((aligned(8)));
+        const uint64_t command = LC32CachedHostSelector(
+            &hostCommand, _cmd, NO);
+        LC32InProxyForwarding = YES;
+        @try {
+            id signature = LC32InvokeHostObjectSelector(
+                hostSelf,
+                LC32HostSelectorReturningGuestObject(command),
+                LC32GetHostSelector(selector),
+                (uint64_t)0);
+            if(signature) return signature;
+        } @finally {
+            LC32InProxyForwarding = NO;
+        }
+    }
+    return nil;
 }
 
 - (void)doesNotRecognizeSelector:(SEL)selector {

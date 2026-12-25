@@ -349,8 +349,40 @@ private:
 
 static const void *LC32GuestLifetimePinKey =
     &LC32GuestLifetimePinKey;
+static const void *LC32BorrowedOwnerAnchorsKey =
+    &LC32BorrowedOwnerAnchorsKey;
 static const void *kGuestClass = &kGuestClass;
 static const void *kGuestSelf = &kGuestSelf;
+
+static inline BOOL LC32IsObjCTaggedPointer(id obj) {
+#if defined(__arm64__)
+    return (((uintptr_t)obj) & (1ULL << 63)) != 0;
+#elif defined(__x86_64__)
+    return (((uintptr_t)obj) & 1ULL) != 0;
+#else
+    return NO;
+#endif
+}
+
+extern "C" void LC32KeepBorrowedResultWithOwner(id result, id owner) {
+    if(!result || !owner || result == owner ||
+       LC32IsObjCTaggedPointer(result) || LC32IsObjCTaggedPointer(owner)) {
+        return;
+    }
+    @synchronized(owner) {
+        NSMutableSet *anchors = objc_getAssociatedObject(
+            owner, LC32BorrowedOwnerAnchorsKey);
+        if(!anchors) {
+            anchors = [[NSMutableSet alloc] init];
+            objc_setAssociatedObject(owner, LC32BorrowedOwnerAnchorsKey,
+                anchors, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+#if !__has_feature(objc_arc)
+            [anchors release];
+#endif
+        }
+        [anchors addObject:result];
+    }
+}
 
 /*
  * NSOperation ownership diagnostics are intentionally runtime-gated because
@@ -3240,6 +3272,8 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
     } returnKind = HostReturnKind::Integer;
     bool returnsBlock = false;
     bool returnsNSRange = false;
+    char returnHFA = 0;
+    unsigned returnHFACount = 0;
     unsigned indirectStructReturnSize = 0;
     if(hasMethodSignature) {
         char *returnType = copyReturnType();
@@ -3258,9 +3292,12 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                 unqualifiedType[1] == '?';
             returnsNSRange = LC32NativeNSRangeType(unqualifiedType);
             LC32PODType pod = {};
-            if(LC32PODStructType(unqualifiedType, true, &pod) &&
-                    pod.size > 16 && !LC32PODHomogeneousFloat(&pod)) {
-                indirectStructReturnSize = pod.size;
+            if(LC32PODStructType(unqualifiedType, true, &pod)) {
+                returnHFA = LC32PODHomogeneousFloat(&pod);
+                returnHFACount = pod.count;
+                if(pod.size > 16 && !returnHFA) {
+                    indirectStructReturnSize = pod.size;
+                }
             }
             free(returnType);
         }
@@ -3360,6 +3397,38 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
             (void)Dynarmic_mem_1write(structPtr, sizeof(result),
                 (char *)&result);
             return;
+        }
+        if(returnHFA == 'f') {
+            if(returnHFACount == 2 &&
+               structLen == sizeof(LC32HostMessageTwoFloats)) {
+                LC32GuestHostCallQuiescence quiescence;
+                const LC32HostMessageTwoFloats result =
+                    LC32InvokeHostMessageTwoFloats(&invocation);
+                quiescence.finish();
+                (void)Dynarmic_mem_1write(structPtr, sizeof(result),
+                    (char *)&result);
+                return;
+            }
+            if(returnHFACount == 3 &&
+               structLen == sizeof(LC32HostMessageThreeFloats)) {
+                LC32GuestHostCallQuiescence quiescence;
+                const LC32HostMessageThreeFloats result =
+                    LC32InvokeHostMessageThreeFloats(&invocation);
+                quiescence.finish();
+                (void)Dynarmic_mem_1write(structPtr, sizeof(result),
+                    (char *)&result);
+                return;
+            }
+            if(returnHFACount == 4 &&
+               structLen == sizeof(LC32HostMessageFourFloats)) {
+                LC32GuestHostCallQuiescence quiescence;
+                const LC32HostMessageFourFloats result =
+                    LC32InvokeHostMessageFourFloats(&invocation);
+                quiescence.finish();
+                (void)Dynarmic_mem_1write(structPtr, sizeof(result),
+                    (char *)&result);
+                return;
+            }
         }
         switch(structLen) {
             case sizeof(LC32HostMessageTwoDoubles): {
@@ -6438,7 +6507,9 @@ extern "C" u32 LC32ScheduleGuestAutorelease(
 
 static void LC32PinGuestObjectToHost(id hostObject, u32 guestObject,
                                      bool retainGuestObject) {
-    if(!hostObject || !guestObject) return;
+    if(!hostObject || !guestObject || LC32IsObjCTaggedPointer(hostObject)) {
+        return;
+    }
 
     @synchronized(hostObject) {
         LC32GuestLifetimePin *existing = objc_getAssociatedObject(
@@ -7006,6 +7077,7 @@ static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass) {
 // Called from guest_self if the object has not been known by guest before (eg passing UIApplication object to guest)
 // Called from guest's setHost_self if the object is created by guest code (eg creating AppDelegate, UIWindow, etc)
 - (void)setGuest_self:(u32)ptr {
+    if(LC32IsObjCTaggedPointer(self)) return;
     //assert(!self.guest_selfOrNull);
     @synchronized(self) {
         objc_setAssociatedObject(self, kGuestSelf, @(ptr),
@@ -7015,10 +7087,12 @@ static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass) {
 }
 
 - (u32)guest_selfOrNull {
+    if(LC32IsObjCTaggedPointer(self)) return 0;
     return ((NSNumber *)objc_getAssociatedObject(self, kGuestSelf)).unsignedLongValue;
 }
 
 - (u32)LC32_bindGuestSelfIfAbsent:(u32)ptr {
+    if(LC32IsObjCTaggedPointer(self)) return ptr;
     u32 boundGuestObject;
     @synchronized(self) {
         const u32 existing = self.guest_selfOrNull;
@@ -7478,6 +7552,62 @@ static const char *LC32ExpectedHostMethodTypes(Class cls, SEL selector) {
     // for getter booleans, we have to register total 3 variants: name, hasName and isName, since we don't want to run a LLM here to predict which is best ¯\_(ツ)_/¯
 }
 
+static std::string LC32RepairGuestMethodTypes(const char *types) {
+    if(!types || !types[0]) return {};
+    const char *p = types;
+    while(*p && strchr("rnNoORVAj", *p)) p++;
+    if(!*p) return types;
+    int depth = 0;
+    bool inQuotes = false;
+    for(; *p; p++) {
+        if(inQuotes) {
+            if(*p == '\\' && p[1]) { p++; continue; }
+            if(*p == '"') inQuotes = false;
+            continue;
+        }
+        if(*p == '"') { inQuotes = true; continue; }
+        if(*p == '{' || *p == '(' || *p == '[') { depth++; continue; }
+        if(*p == '}' || *p == ')' || *p == ']') {
+            if(depth > 0) depth--;
+            if(depth == 0) { p++; break; }
+            continue;
+        }
+        if(depth == 0) {
+            if(*p == '^') continue;
+            if(strchr("rnNoORVAj", *p)) continue;
+            if(*p == '@') {
+                p++;
+                if(*p == '?') {
+                    p++;
+                } else if(*p == '"') {
+                    p++;
+                    while(*p && *p != '"') {
+                        if(*p == '\\' && p[1]) p++;
+                        p++;
+                    }
+                    if(*p == '"') p++;
+                }
+                break;
+            }
+            if(*p == 'b') {
+                p++;
+                while(*p >= '0' && *p <= '9') p++;
+                break;
+            }
+            p++;
+            break;
+        }
+    }
+    while(*p >= '0' && *p <= '9') p++;
+    if(*p == ':') {
+        std::string repaired(types, static_cast<size_t>(p - types));
+        repaired.push_back('@');
+        repaired.append(p);
+        return repaired;
+    }
+    return types;
+}
+
 + (BOOL)addGuestMethod:(u32)guest_method selector:(SEL)sel toClass:(Class)cls {
     objc_method_32 host_method_32;
     Dynarmic_mem_1read(guest_method, sizeof(host_method_32), (char *)&host_method_32);
@@ -7501,7 +7631,9 @@ static const char *LC32ExpectedHostMethodTypes(Class cls, SEL selector) {
         return NO;
     }
 
-    const char *guestMethodTypes = host_method_types.hostPtr;
+    const std::string repairedGuestMethodTypes =
+        LC32RepairGuestMethodTypes(host_method_types.hostPtr);
+    const char *guestMethodTypes = repairedGuestMethodTypes.c_str();
     const char *installedMethodTypes = guestMethodTypes;
     const char guestReturnType = *LC32UnqualifiedType(guestMethodTypes);
     char hostReturnType = guestReturnType;

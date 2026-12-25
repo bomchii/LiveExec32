@@ -39,6 +39,15 @@ static const char *LC32UnqualifiedEncoding(const char *encoding) {
  * UIKit event/GL/C++ structures (notably __GSEvent), and generated methods
  * then send -host_self to arbitrary guest memory.
  */
+static BOOL LC32EncodingMatchesOpaqueStruct(const char *encoding,
+                                            const char *structName) {
+    if(!encoding || encoding[0] != '^' || encoding[1] != '{') return NO;
+    const char *name = encoding + 2;
+    const size_t length = strlen(structName);
+    return !strncmp(name, structName, length) &&
+        (name[length] == '=' || name[length] == '}');
+}
+
 static BOOL LC32EncodingIsOpaqueCFObjectPointer(const char *encoding) {
     encoding = LC32UnqualifiedEncoding(encoding);
     if(!encoding || encoding[0] != '^' || encoding[1] != '{') return NO;
@@ -47,6 +56,14 @@ static BOOL LC32EncodingIsOpaqueCFObjectPointer(const char *encoding) {
      * Do not extend this to arbitrary CG-prefixed private structures. */
     if(LC32EncodingRepresentsCGColorRef(encoding) ||
        LC32EncodingRepresentsCGImageRef(encoding)) return YES;
+
+    static const char *const cgOpaqueTypes[] = {
+        "CGPath", "CGContext", "CGColorSpace",
+        "CGFont", "CGDataProvider", "CGLayer",
+    };
+    for(size_t i = 0; i < sizeof(cgOpaqueTypes) / sizeof(cgOpaqueTypes[0]); i++) {
+        if(LC32EncodingMatchesOpaqueStruct(encoding, cgOpaqueTypes[i])) return YES;
+    }
 
     // CoreMedia's opaque CF types do not use the __CF naming convention.
     // Keep this explicit: other opaque structures may be raw guest memory.
@@ -561,6 +578,13 @@ static BOOL LC32MethodReturnsOwnedResult(NSString *className,
        [className isEqualToString:@"ABNewPersonViewController"] &&
        [method.selectorString isEqualToString:@"newPersonViewDelegate"]) {
         return NO;
+    }
+    /* CF-returning create* selectors (e.g. createCGImage:fromRect:,
+     * createCGImage:fromRect:format:colorSpace:) follow the Create Rule and
+     * return +1 ownership that must be transferred via LC32HostToGuestOwnedObject. */
+    if(LC32EncodingIsOpaqueCFObjectPointer(method.returnType) &&
+       LC32SelectorIsInMethodFamily(method.selector, "create")) {
+        return YES;
     }
     return LC32SelectorIsInMethodFamily(method.selector, "alloc") ||
            LC32SelectorIsInMethodFamily(method.selector, "new") ||

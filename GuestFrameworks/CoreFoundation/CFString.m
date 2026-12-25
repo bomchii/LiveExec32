@@ -1,8 +1,29 @@
 #import <CoreFoundation/CoreFoundation+LC32.h>
+#import <objc/runtime.h>
 
 #include <limits.h>
 #include <stdint.h>
 #include <stdarg.h>
+
+static const void *kLC32CFExternalCharsKey = &kLC32CFExternalCharsKey;
+
+@interface LC32CFExternalCharsBox : NSObject {
+@public
+    UniChar *_chars;
+    CFIndex _length;
+    CFIndex _capacity;
+    CFAllocatorRef _externalAllocator;
+}
+@end
+
+@implementation LC32CFExternalCharsBox
+- (void)dealloc {
+    if(_chars && _externalAllocator && _externalAllocator != kCFAllocatorNull) {
+        CFAllocatorDeallocate(_externalAllocator, _chars);
+    }
+    [super dealloc];
+}
+@end
 
 static Boolean LC32CFStringValidLength(CFIndex length) {
     return length >= 0 && (uint64_t)length <= INT32_MAX;
@@ -134,6 +155,75 @@ CFStringRef CFStringCreateWithCharactersNoCopy(
     (void)contentsDeallocator;
     return CFStringCreateWithCharacters(allocator, characters,
                                         numCharacters);
+}
+
+CFMutableStringRef CFStringCreateMutableWithExternalCharactersNoCopy(
+        CFAllocatorRef alloc, UniChar *chars, CFIndex numChars,
+        CFIndex capacity, CFAllocatorRef externalCharactersAllocator) {
+    if(!LC32CFStringValidLength(numChars) ||
+       !LC32CFStringValidLength(capacity) ||
+       capacity < numChars ||
+       (numChars > 0 && !chars)) {
+        return NULL;
+    }
+    CFMutableStringRef result = CFStringCreateMutable(alloc, capacity);
+    if(!result) return NULL;
+    if(numChars > 0 && chars) {
+        CFStringAppendCharacters(result, chars, numChars);
+    }
+    LC32CFExternalCharsBox *box = [[LC32CFExternalCharsBox alloc] init];
+    if(box) {
+        box->_chars = chars;
+        box->_length = numChars;
+        box->_capacity = capacity;
+        box->_externalAllocator = externalCharactersAllocator;
+        objc_setAssociatedObject((id)result, kLC32CFExternalCharsKey, box,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [box release];
+    }
+    return result;
+}
+
+void CFStringSetExternalCharactersNoCopy(
+        CFMutableStringRef theString, UniChar *chars,
+        CFIndex length, CFIndex capacity) {
+    if(!theString || !LC32CFStringValidLength(length) ||
+       !LC32CFStringValidLength(capacity) ||
+       capacity < length ||
+       (length > 0 && !chars)) {
+        return;
+    }
+    LC32CFExternalCharsBox *box = objc_getAssociatedObject(
+        (id)theString, kLC32CFExternalCharsKey);
+    if(!box) {
+        box = [[LC32CFExternalCharsBox alloc] init];
+        if(box) {
+            box->_externalAllocator = kCFAllocatorNull;
+            objc_setAssociatedObject((id)theString, kLC32CFExternalCharsKey,
+                                     box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [box release];
+        }
+    }
+    if(box) {
+        if(box->_chars && box->_chars != chars &&
+           box->_externalAllocator &&
+           box->_externalAllocator != kCFAllocatorNull) {
+            CFAllocatorDeallocate(box->_externalAllocator, box->_chars);
+        }
+        box->_chars = chars;
+        box->_length = length;
+        box->_capacity = capacity;
+    }
+    if(length > 0 && chars) {
+        CFStringRef replacement = CFStringCreateWithCharacters(
+            kCFAllocatorDefault, chars, length);
+        if(replacement) {
+            CFStringReplaceAll(theString, replacement);
+            CFRelease(replacement);
+        }
+    } else {
+        CFStringReplaceAll(theString, CFSTR(""));
+    }
 }
 
 CFStringRef CFStringCreateWithSubstring(CFAllocatorRef allocator,

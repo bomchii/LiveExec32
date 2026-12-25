@@ -2438,12 +2438,18 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
         case LC32CoreFoundationOpRunLoopGetMain: {
             if(!RequireSlots(call, 0)) return 0;
             CFRunLoopRef runLoop = CFRunLoopGetMain();
-            return runLoop ? [(id)runLoop guest_self] : 0;
+            if(!runLoop) return 0;
+            LC32KeepBorrowedResultWithOwner(
+                (id)runLoop, [NSRunLoop mainRunLoop]);
+            return [(id)runLoop guest_self];
         }
         case LC32CoreFoundationOpRunLoopGetCurrent: {
             if(!RequireSlots(call, 0)) return 0;
             CFRunLoopRef runLoop = CFRunLoopGetCurrent();
-            return runLoop ? [(id)runLoop guest_self] : 0;
+            if(!runLoop) return 0;
+            LC32KeepBorrowedResultWithOwner(
+                (id)runLoop, [NSRunLoop currentRunLoop]);
+            return [(id)runLoop guest_self];
         }
         case LC32CoreFoundationOpRunLoopAddCommonMode: {
             if(!RequireSlots(call, 2)) return 0;
@@ -3973,14 +3979,27 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
         }
         case LC32CoreFoundationOpUUIDGetBytes: {
             if(!RequireSlots(call, 2)) return 0;
-            CFUUIDRef uuid = SlotHostObject<CFUUIDRef>(call, 0);
-            return uuid && WriteGuestValue(SlotU32(call, 1), CFUUIDGetUUIDBytes(uuid));
+            id object = SlotHostObject<id>(call, 0);
+            if(!object) return 0;
+            if([object isKindOfClass:[NSUUID class]]) {
+                CFUUIDBytes bytes = {};
+                static_assert(sizeof(bytes) == 16);
+                [(NSUUID *)object getUUIDBytes:&bytes.byte0];
+                return WriteGuestValue(SlotU32(call, 1), bytes);
+            }
+            return WriteGuestValue(SlotU32(call, 1),
+                CFUUIDGetUUIDBytes((CFUUIDRef)object));
         }
         case LC32CoreFoundationOpUUIDCreateString: {
             if(!RequireSlots(call, 1)) return 0;
-            CFUUIDRef uuid = SlotHostObject<CFUUIDRef>(call, 0);
-            return uuid ? GuestForCreatedObject(CFUUIDCreateString(
-                kCFAllocatorDefault, uuid)) : 0;
+            id object = SlotHostObject<id>(call, 0);
+            if(!object) return 0;
+            if([object isKindOfClass:[NSUUID class]]) {
+                NSString *string = [[(NSUUID *)object UUIDString] copy];
+                return GuestForCreatedObject((CFTypeRef)string);
+            }
+            return GuestForCreatedObject(CFUUIDCreateString(
+                kCFAllocatorDefault, (CFUUIDRef)object));
         }
         case LC32CoreFoundationOpGetTypeID: {
             if(!RequireSlots(call, 1)) return 0;

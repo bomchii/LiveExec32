@@ -1,8 +1,39 @@
 #import <Foundation/Foundation+LC32.h>
 #import <CoreFoundation/CoreFoundation.h>
 
+#include <pthread.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+
+enum {
+    LC32CStringQuarantineSlots = 64,
+    LC32CStringQuarantineMaxBytes = 4096,
+};
+
+static pthread_mutex_t LC32CStringQuarantineMutex = PTHREAD_MUTEX_INITIALIZER;
+static char *LC32CStringQuarantineRing[LC32CStringQuarantineSlots];
+static size_t LC32CStringQuarantineIndex = 0;
+
+static const char *LC32QuarantineCString(id owner, const char *source,
+                                         uint32_t required) {
+    if(!source || !required) return NULL;
+    if(required > LC32CStringQuarantineMaxBytes) {
+        return source;
+    }
+    char *copy = (char *)malloc(required);
+    if(!copy) return source;
+    memcpy(copy, source, required);
+    pthread_mutex_lock(&LC32CStringQuarantineMutex);
+    char *evicted = LC32CStringQuarantineRing[LC32CStringQuarantineIndex];
+    LC32CStringQuarantineRing[LC32CStringQuarantineIndex] = copy;
+    LC32CStringQuarantineIndex =
+        (LC32CStringQuarantineIndex + 1) % LC32CStringQuarantineSlots;
+    pthread_mutex_unlock(&LC32CStringQuarantineMutex);
+    free(evicted);
+    (void)owner;
+    return copy;
+}
 
 @implementation NSString (LC32CString)
 
@@ -28,8 +59,10 @@
     if(!required) return NULL;
     char *bytes = LC32GetAssociatedGuestBuffer(self, required);
     if(!bytes) return NULL;
-    return LC32CopyHostStringUTF8(self.host_self, bytes, required) == required
-        ? bytes : NULL;
+    if(LC32CopyHostStringUTF8(self.host_self, bytes, required) != required) {
+        return NULL;
+    }
+    return LC32QuarantineCString(self, bytes, required);
 }
 
 - (const char *)cStringUsingEncoding:(NSStringEncoding)encoding {
@@ -38,9 +71,11 @@
     if(!required) return NULL;
     char *bytes = LC32GetAssociatedGuestBuffer(self, required);
     if(!bytes) return NULL;
-    return LC32CopyHostStringBytes(
-        self.host_self, (uint32_t)encoding, bytes, required) == required
-        ? bytes : NULL;
+    if(LC32CopyHostStringBytes(
+            self.host_self, (uint32_t)encoding, bytes, required) != required) {
+        return NULL;
+    }
+    return LC32QuarantineCString(self, bytes, required);
 }
 
 - (const char *)cString {
