@@ -26,6 +26,8 @@ LC32_BUILD_INFO_HEADER := $(THEOS_PROJECT_DIR)/.theos/LC32BuildInfo.h
 log.m_CFLAGS = -include "$(LC32_BUILD_INFO_HEADER)"
 
 DYNARMIC_ROOT := $(abspath ../../External/dynarmic)
+DYNARMIC_SRC_DIR := $(THEOS_PROJECT_DIR)/.theos/obj/dynarmic-src
+DYNARMIC_PATCHES := $(sort $(wildcard $(abspath ../../patches/dynarmic)/*.patch))
 DYNARMIC_BUILD_DIR := $(THEOS_PROJECT_DIR)/.theos/obj/dynarmic
 DYNARMIC_STATIC_LIBS := \
 	$(DYNARMIC_BUILD_DIR)/src/dynarmic/libdynarmic.a \
@@ -139,8 +141,22 @@ lc32-dynarmic-static:
 		echo "External/dynarmic is missing; initialize the submodule" >&2; \
 		exit 1; \
 	}
+	@stamp_file="$(DYNARMIC_SRC_DIR)/.dynarmic-patch-stamp"; \
+	mkdir -p "$(DYNARMIC_SRC_DIR)"; \
+	current_key="$$({ \
+		git -C "$(DYNARMIC_ROOT)" rev-parse HEAD 2>/dev/null || true; \
+		cksum "$(DYNARMIC_ROOT)/CMakeLists.txt" $(DYNARMIC_PATCHES); \
+	} | cksum)"; \
+	if test ! -f "$$stamp_file" || test "$$(cat "$$stamp_file")" != "$$current_key"; then \
+		rsync -a --delete --exclude=.git "$(DYNARMIC_ROOT)/" "$(DYNARMIC_SRC_DIR)/"; \
+		for p in $(DYNARMIC_PATCHES); do \
+			test -f "$$p" || continue; \
+			patch -p1 --batch --forward -d "$(DYNARMIC_SRC_DIR)" < "$$p" || exit 1; \
+		done; \
+		printf '%s\n' "$$current_key" > "$$stamp_file"; \
+	fi
 	cmake $(DYNARMIC_CMAKE_WARNING_FLAGS) \
-		-S "$(DYNARMIC_ROOT)" -B "$(DYNARMIC_BUILD_DIR)" \
+		-S "$(DYNARMIC_SRC_DIR)" -B "$(DYNARMIC_BUILD_DIR)" \
 		$(DYNARMIC_CMAKE_POLICY_FLAGS) \
 		-DDYNARMIC_USE_BUNDLED_EXTERNALS=ON \
 		-DDYNARMIC_FRONTENDS=A32 \
