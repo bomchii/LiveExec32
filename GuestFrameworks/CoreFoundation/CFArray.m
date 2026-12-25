@@ -526,17 +526,46 @@ void CFArraySortValues(CFMutableArrayRef array, CFRange range,
 
 /*
  * Legacy iOS binaries emitted references to the shared empty NSArray
- * singleton symbol (___NSArray0__). Initialize it lazily as a genuine
- * immutable empty CoreFoundation array so it requires no Foundation link
- * dependency and stays valid across retain/release traffic.
+ * singleton symbol (___NSArray0__). Do NOT call CFArrayCreate() inside a
+ * CoreFoundation constructor: dyld runs mod_init_funcs before
+ * LC32FrameworkInit() calls LC32SetInvokeGuestFuncPtr, so any host->guest
+ * callback (e.g. -[NSObject(LC32) guest_self] -> guest_dlsym) faults at
+ * pc=0x0. Instead, allocate an immortal guest proxy subclass directly and
+ * bind its host peer without re-entering guest code, matching CFConstants.m.
  */
+@interface LC32CFImmortalEmptyArray : NSArray
+@end
+
+@implementation LC32CFImmortalEmptyArray
+- (id)retain { return self; }
+- (oneway void)release {}
+- (id)autorelease { return self; }
+- (NSUInteger)retainCount { return (NSUInteger)-1; }
+- (NSUInteger)count { return 0; }
+- (id)objectAtIndex:(NSUInteger)index {
+    [NSException raise:NSRangeException
+                format:@"*** -[LC32CFImmortalEmptyArray objectAtIndex:]: index %lu beyond bounds for empty array",
+                       (unsigned long)index];
+    return nil;
+}
+- (id)copyWithZone:(NSZone *)zone {
+    (void)zone;
+    return self;
+}
+@end
+
 __attribute__((visibility("default")))
 id __NSArray0__ = nil;
 
 __attribute__((constructor))
 static void LC32InitializeEmptyArraySingleton(void) {
     if(!__NSArray0__) {
-        __NSArray0__ = (id)CFArrayCreate(
-            kCFAllocatorDefault, NULL, 0, &kCFTypeArrayCallBacks);
+        Class cls = objc_getClass("LC32CFImmortalEmptyArray");
+        id guestObject = cls ? class_createInstance(cls, 0) : nil;
+        const uint64_t hostObject = LC32Dlsym("LC32HostEmptyArraySingleton", NO);
+        if(guestObject && hostObject) {
+            [guestObject bindHostSelf:hostObject];
+        }
+        __NSArray0__ = guestObject;
     }
 }

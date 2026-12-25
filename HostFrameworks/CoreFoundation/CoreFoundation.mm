@@ -4932,6 +4932,16 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
     return 0;
 }
 
+extern "C" uint64_t LC32HostEmptyArraySingleton(void) {
+    static NSArray *emptyArray = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        emptyArray = [[NSArray alloc] init];
+    });
+    return static_cast<uint64_t>(
+        reinterpret_cast<uintptr_t>((__bridge void *)emptyArray));
+}
+
 __END_DECLS
 
 #pragma clang diagnostic pop
