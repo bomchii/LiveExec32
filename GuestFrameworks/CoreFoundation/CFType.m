@@ -9,11 +9,20 @@ static CFTypeID LC32KnownTypeID(LC32CoreFoundationKnownType type) {
         LC32CoreFoundationOpGetKnownTypeID, LC32_CF_U32(type));
 }
 
+@protocol LC32GuestCFTypeID
+@optional
+- (CFTypeID)LC32_guestCFTypeID;
+@end
+
 CFTypeID CFGetTypeID(CFTypeRef object) {
-    if(object && LC32CFAllocatorIsBuiltin((CFAllocatorRef)object))
+    if(!object) return 0;
+    if(LC32CFAllocatorIsBuiltin((CFAllocatorRef)object))
         return CFAllocatorGetTypeID();
-    return object ? (CFTypeID)LC32_CF_CALL(
-        LC32CoreFoundationOpGetTypeID, LC32_CF_HOST(object)) : 0;
+    id obj = (id)object;
+    if([obj respondsToSelector:@selector(LC32_guestCFTypeID)])
+        return [obj LC32_guestCFTypeID];
+    return (CFTypeID)LC32_CF_CALL(
+        LC32CoreFoundationOpGetTypeID, LC32_CF_HOST(object));
 }
 
 CFTypeRef CFAutorelease(CFTypeRef object) {
