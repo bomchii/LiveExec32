@@ -1594,7 +1594,9 @@ vImage_Error vImageUnpremultiplyData_RGBA8888(const vImage_Buffer *src,
     return LC32UnpremultiplyData_AlphaLast8888(src, dest, flags);
 }
 
+#ifndef vImageUnpremultiplyData_BGRA8888
 vImage_Error vImageUnpremultiplyData_BGRA8888(const vImage_Buffer *src,
         const vImage_Buffer *dest, vImage_Flags flags) {
     return LC32UnpremultiplyData_AlphaLast8888(src, dest, flags);
 }
+#endif
