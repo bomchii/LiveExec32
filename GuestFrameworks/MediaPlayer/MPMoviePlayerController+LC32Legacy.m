@@ -52,6 +52,16 @@ static NSTimeInterval LC32MovieCurrentPlaybackTime(
     return ((NSTimeInterval (*)(id, SEL))imp)(player, sel);
 }
 
+static NSTimeInterval LC32MovieInitialPlaybackTime(
+        MPMoviePlayerController *player) {
+    SEL sel = @selector(initialPlaybackTime);
+    if(![player respondsToSelector:sel]) return 0.0;
+    IMP imp = [player methodForSelector:sel];
+    if(!imp) return 0.0;
+    NSTimeInterval value = ((NSTimeInterval (*)(id, SEL))imp)(player, sel);
+    return (isfinite(value) && value > 0.0) ? value : 0.0;
+}
+
 @interface LC32MoviePlaybackState : NSObject {
 @private
     uint64_t _generation;
@@ -300,8 +310,10 @@ static void LC32PostMovieWatchdogFinishBurst(
     }
 
     const NSTimeInterval rawInitialTime = LC32MovieCurrentPlaybackTime(self);
+    const NSTimeInterval soughtInitialTime = LC32MovieInitialPlaybackTime(self);
     const NSTimeInterval initialTime =
-        isfinite(rawInitialTime) ? rawInitialTime : 0.0;
+        (isfinite(rawInitialTime) && rawInitialTime > 0.0)
+            ? rawInitialTime : soughtInitialTime;
 
     if(![state shouldFireForGeneration:generation]) return;
 

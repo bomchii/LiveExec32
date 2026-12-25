@@ -3,10 +3,12 @@
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import "../LC32/bridge.h"
+#import "../LC32/LiveExec32Shared.h"
 #import "../LC32/host_selector_hooks.h"
 #import "LegacyNibLoading.h"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 @interface NSBundle (LC32GuestNibLoading)
 - (NSArray *)lc32_guestLoadNibNamed:(NSString *)name owner:(id)owner
@@ -555,3 +557,226 @@ static NSInteger LC32ClampDisplayLinkFPS(NSInteger desiredFPS) {
 }
 @end
 #endif
+
+#pragma mark - Legacy keyboard userInfo synthesis (MRC)
+
+static BOOL LC32IsKeyboardNotificationName(NSNotificationName name) {
+    if(!name) return NO;
+    return [name isEqualToString:UIKeyboardWillShowNotification] ||
+           [name isEqualToString:UIKeyboardDidShowNotification] ||
+           [name isEqualToString:UIKeyboardWillHideNotification] ||
+           [name isEqualToString:UIKeyboardDidHideNotification] ||
+           [name isEqualToString:UIKeyboardWillChangeFrameNotification] ||
+           [name isEqualToString:UIKeyboardDidChangeFrameNotification];
+}
+
+static NSDictionary *LC32AugmentKeyboardUserInfo(NSDictionary *userInfo) {
+    if(!userInfo || ![userInfo isKindOfClass:NSDictionary.class]) {
+        return userInfo;
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    BOOL hasBounds = userInfo[UIKeyboardBoundsUserInfoKey] != nil;
+    BOOL hasCenterBegin = userInfo[UIKeyboardCenterBeginUserInfoKey] != nil;
+    BOOL hasCenterEnd = userInfo[UIKeyboardCenterEndUserInfoKey] != nil;
+    if(hasBounds && hasCenterBegin && hasCenterEnd) return userInfo;
+
+    NSValue *beginValue = userInfo[UIKeyboardFrameBeginUserInfoKey];
+    NSValue *endValue = userInfo[UIKeyboardFrameEndUserInfoKey];
+    BOOL validBegin = [beginValue isKindOfClass:NSValue.class] &&
+        strcmp(beginValue.objCType, @encode(CGRect)) == 0;
+    BOOL validEnd = [endValue isKindOfClass:NSValue.class] &&
+        strcmp(endValue.objCType, @encode(CGRect)) == 0;
+    if(!validBegin && !validEnd) return userInfo;
+
+    NSMutableDictionary *augmented = [userInfo mutableCopy];
+    if(!hasCenterBegin && validBegin) {
+        CGRect beginRect = beginValue.CGRectValue;
+        CGPoint center = CGPointMake(
+            CGRectGetMidX(beginRect), CGRectGetMidY(beginRect));
+        augmented[UIKeyboardCenterBeginUserInfoKey] =
+            [NSValue valueWithCGPoint:center];
+    }
+    if(validEnd) {
+        CGRect endRect = endValue.CGRectValue;
+        if(!hasCenterEnd) {
+            CGPoint center = CGPointMake(
+                CGRectGetMidX(endRect), CGRectGetMidY(endRect));
+            augmented[UIKeyboardCenterEndUserInfoKey] =
+                [NSValue valueWithCGPoint:center];
+        }
+        if(!hasBounds) {
+            CGRect bounds = CGRectMake(
+                0.0, 0.0, endRect.size.width, endRect.size.height);
+            augmented[UIKeyboardBoundsUserInfoKey] =
+                [NSValue valueWithCGRect:bounds];
+        }
+    }
+#pragma clang diagnostic pop
+    return [augmented autorelease];
+}
+
+static void (*LC32OrigPostNotificationNameObjectUserInfo)(
+    id, SEL, NSNotificationName, id, NSDictionary *);
+static void (*LC32OrigPostNotification)(id, SEL, NSNotification *);
+
+static void LC32HookPostNotificationNameObjectUserInfo(
+        id self, SEL _cmd, NSNotificationName name, id object,
+        NSDictionary *userInfo) {
+    if(userInfo && LC32IsKeyboardNotificationName(name)) {
+        userInfo = LC32AugmentKeyboardUserInfo(userInfo);
+    }
+    if(LC32OrigPostNotificationNameObjectUserInfo) {
+        LC32OrigPostNotificationNameObjectUserInfo(
+            self, _cmd, name, object, userInfo);
+    }
+}
+
+static void LC32HookPostNotification(
+        id self, SEL _cmd, NSNotification *notification) {
+    if(notification && notification.userInfo &&
+            LC32IsKeyboardNotificationName(notification.name)) {
+        NSDictionary *augmented =
+            LC32AugmentKeyboardUserInfo(notification.userInfo);
+        if(augmented != notification.userInfo) {
+            notification = [NSNotification notificationWithName:notification.name
+                                                         object:notification.object
+                                                       userInfo:augmented];
+        }
+    }
+    if(LC32OrigPostNotification) {
+        LC32OrigPostNotification(self, _cmd, notification);
+    }
+}
+
+@interface LC32KeyboardNotificationHooks : NSObject
+@end
+
+@implementation LC32KeyboardNotificationHooks
++ (void)load {
+    Class centerClass = NSNotificationCenter.class;
+    Method post3 = class_getInstanceMethod(
+        centerClass, @selector(postNotificationName:object:userInfo:));
+    if(post3) {
+        LC32OrigPostNotificationNameObjectUserInfo =
+            (void (*)(id, SEL, NSNotificationName, id, NSDictionary *))
+                method_getImplementation(post3);
+        method_setImplementation(
+            post3, (IMP)LC32HookPostNotificationNameObjectUserInfo);
+    }
+    Method post1 = class_getInstanceMethod(
+        centerClass, @selector(postNotification:));
+    if(post1) {
+        LC32OrigPostNotification =
+            (void (*)(id, SEL, NSNotification *))
+                method_getImplementation(post1);
+        method_setImplementation(post1, (IMP)LC32HookPostNotification);
+    }
+}
+@end
+
+#pragma mark - SDK <8 fullscreen sheet presentation (MRC)
+
+@interface UIViewController (LC32LegacySheetPresentation)
+- (void)lc32_guestPresentViewController:(UIViewController *)viewControllerToPresent
+                               animated:(BOOL)flag
+                             completion:(void (^)(void))completion;
+@end
+
+@implementation UIViewController (LC32LegacySheetPresentation)
++ (void)load {
+    LC32RegisterHostSelectorHook(self,
+        @selector(presentViewController:animated:completion:),
+        {@selector(lc32_guestPresentViewController:animated:completion:),
+         nullptr});
+}
+
+- (void)lc32_guestPresentViewController:(UIViewController *)viewControllerToPresent
+                               animated:(BOOL)flag
+                             completion:(void (^)(void))completion {
+    const uint32_t sdk = LC32GetGuestExecutableSDKVersion();
+    if(sdk != 0 && sdk < 0x00080000 && viewControllerToPresent &&
+            ![viewControllerToPresent isKindOfClass:UIAlertController.class]) {
+        UIModalPresentationStyle style =
+            viewControllerToPresent.modalPresentationStyle;
+        const BOOL isPhone =
+            UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone;
+        BOOL forceFullScreen = NO;
+        if(@available(iOS 13.0, *)) {
+            if(style == UIModalPresentationAutomatic) {
+                forceFullScreen = YES;
+            }
+        }
+        if(isPhone && (style == UIModalPresentationPageSheet ||
+                       style == UIModalPresentationFormSheet)) {
+            forceFullScreen = YES;
+        }
+        if(forceFullScreen) {
+            viewControllerToPresent.modalPresentationStyle =
+                UIModalPresentationFullScreen;
+        }
+    }
+    const SEL original = @selector(presentViewController:animated:completion:);
+    using Present = void (*)(id, SEL, UIViewController *, BOOL, void (^)(void));
+    ((Present)LC32NativeHostMethod(self, original))(
+        self, original, viewControllerToPresent, flag, completion);
+}
+@end
+
+#pragma mark - UIApplication absent-method fallbacks (MRC)
+
+static NSUInteger LC32AppEnabledRemoteNotificationTypes(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return 0;
+}
+
+static void LC32AppRegisterForRemoteNotificationTypes(
+        id self, SEL _cmd, NSUInteger types) {
+    (void)self;
+    (void)_cmd;
+    (void)types;
+}
+
+static void LC32AppSetNetworkActivityIndicatorVisible(
+        id self, SEL _cmd, BOOL visible) {
+    (void)self;
+    (void)_cmd;
+    (void)visible;
+}
+
+static BOOL LC32AppIsNetworkActivityIndicatorVisible(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return NO;
+}
+
+@interface LC32LegacyUIApplicationFallbacks : NSObject
+@end
+
+@implementation LC32LegacyUIApplicationFallbacks
++ (void)load {
+    Class appClass = UIApplication.class;
+    char uintTypes[16];
+    char regTypes[32];
+    char setVisTypes[32];
+    char getVisTypes[16];
+    snprintf(uintTypes, sizeof(uintTypes), "%s@:", @encode(NSUInteger));
+    snprintf(regTypes, sizeof(regTypes), "v@:%s", @encode(NSUInteger));
+    snprintf(setVisTypes, sizeof(setVisTypes), "v@:%s", @encode(BOOL));
+    snprintf(getVisTypes, sizeof(getVisTypes), "%s@:", @encode(BOOL));
+
+    LC32AddLegacyMethodIfAbsent(
+        appClass, sel_registerName("enabledRemoteNotificationTypes"),
+        reinterpret_cast<IMP>(LC32AppEnabledRemoteNotificationTypes), uintTypes);
+    LC32AddLegacyMethodIfAbsent(
+        appClass, sel_registerName("registerForRemoteNotificationTypes:"),
+        reinterpret_cast<IMP>(LC32AppRegisterForRemoteNotificationTypes), regTypes);
+    LC32AddLegacyMethodIfAbsent(
+        appClass, sel_registerName("setNetworkActivityIndicatorVisible:"),
+        reinterpret_cast<IMP>(LC32AppSetNetworkActivityIndicatorVisible), setVisTypes);
+    LC32AddLegacyMethodIfAbsent(
+        appClass, sel_registerName("isNetworkActivityIndicatorVisible"),
+        reinterpret_cast<IMP>(LC32AppIsNetworkActivityIndicatorVisible), getVisTypes);
+}
+@end

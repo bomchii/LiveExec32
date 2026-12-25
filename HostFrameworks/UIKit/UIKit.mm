@@ -124,6 +124,7 @@ struct LC32GuestUIKitPolicy {
     bool statusBarHidden;
     bool constrainsControllerOrientations;
     bool usesLegacyInitialOrientation;
+    bool usesMixedLandscapeLaunch;
 };
 
 const LC32GuestUIKitPolicy& LC32GuestInterfacePolicy(void);
@@ -370,6 +371,7 @@ const LC32GuestUIKitPolicy& LC32GuestInterfacePolicy(void) {
         false,
         false,
         false,
+        false,
     };
     /* UIKit can query native controller policy while the shim dylib is
      * loading. Do not permanently cache the fallback until LC32RunGuest has
@@ -414,6 +416,13 @@ const LC32GuestUIKitPolicy& LC32GuestInterfacePolicy(void) {
         }
         if(!declared) declared = UIInterfaceOrientationMaskPortrait;
 
+        const bool usesMixedLandscapeLaunch =
+            hasSupportedOrientationArray &&
+            UIInterfaceOrientationIsLandscape(preferred) &&
+            (preferredMask & declared) != 0 &&
+            (declared & (UIInterfaceOrientationMaskPortrait |
+                         UIInterfaceOrientationMaskPortraitUpsideDown)) != 0;
+
         policy.declaredOrientations = declared;
         policy.preferredOrientation =
             preferredMask & declared
@@ -424,6 +433,8 @@ const LC32GuestUIKitPolicy& LC32GuestInterfacePolicy(void) {
             hasSupportedOrientationArray;
         policy.usesLegacyInitialOrientation =
             usesLegacyInitialOrientation;
+        policy.usesMixedLandscapeLaunch =
+            usesMixedLandscapeLaunch;
     });
     return policy;
 }
@@ -636,6 +647,63 @@ bool LC32ClassIsUIViewController(Class cls) {
         if(current == viewControllerClass) return true;
     }
     return false;
+}
+
+bool LC32ClassIsUIView(Class cls) {
+    const Class viewClass = UIView.class;
+    for(Class current = cls; current;
+            current = class_getSuperclass(current)) {
+        if(current == viewClass) return true;
+    }
+    return false;
+}
+
+bool LC32IsUnityViewControllerBase(UIViewController *controller) {
+    if(!controller) return false;
+    for(Class current = object_getClass(controller); current;
+            current = class_getSuperclass(current)) {
+        const char *name = class_getName(current);
+        if(name && strcmp(name, "UnityViewControllerBase") == 0) {
+            return true;
+        }
+        if(current == UIViewController.class) break;
+    }
+    return false;
+}
+
+void LC32GuestDrawRect(UIView *view, SEL selector, CGRect rect) {
+    if(!Dynarmic_guest_thread_is_registered()) return;
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if(ctx) {
+        CGContextSaveGState(ctx);
+        const CGAffineTransform ctm = CGContextGetCTM(ctx);
+        if(ctm.d > 0.0 && ctm.b == 0.0 && ctm.c == 0.0) {
+            const CGRect bounds = LC32NativeViewBounds(view);
+            CGContextTranslateCTM(ctx, 0.0, bounds.size.height);
+            CGContextScaleCTM(ctx, 1.0, -1.0);
+        }
+    }
+    float x = static_cast<float>(rect.origin.x);
+    float y = static_cast<float>(rect.origin.y);
+    float w = static_cast<float>(rect.size.width);
+    float h = static_cast<float>(rect.size.height);
+    u32 xBits, yBits, wBits, hBits;
+    memcpy(&xBits, &x, sizeof(xBits));
+    memcpy(&yBits, &y, sizeof(yBits));
+    memcpy(&wBits, &w, sizeof(wBits));
+    memcpy(&hBits, &h, sizeof(hBits));
+    u32 arguments[] = {
+        [view guest_self],
+        guest_sel_registerName(sel_getName(selector)),
+        xBits,
+        yBits,
+        wBits,
+        hBits,
+    };
+    (void)guest_objc_msgSend(sizeof(arguments) / sizeof(*arguments), arguments);
+    if(ctx) {
+        CGContextRestoreGState(ctx);
+    }
 }
 
 bool LC32GuestClassHierarchyDefinesSelector(Class cls, SEL selector) {
@@ -1993,8 +2061,12 @@ UIInterfaceOrientation LC32LegacyRootWindowGeometry(
     CALayer *layer = LC32NativeViewLayer(view);
     static Class eaglLayer = NSClassFromString(@"CAEAGLLayer");
     static Class metalLayer = NSClassFromString(@"CAMetalLayer");
-    if(!((eaglLayer && [layer isKindOfClass:eaglLayer]) ||
-            (metalLayer && [layer isKindOfClass:metalLayer])))
+    const bool isDirectRenderer =
+        (eaglLayer && [layer isKindOfClass:eaglLayer]) ||
+        (metalLayer && [layer isKindOfClass:metalLayer]);
+    const bool isUnityTurn = LC32IsUnityViewControllerBase(root) &&
+        LC32LayerContainsRenderer(layer);
+    if(!isDirectRenderer && !isUnityTurn)
         return UIInterfaceOrientationUnknown;
     if(!LC32TransformNearlyEquals(LC32NativeViewTransform(window),
             CGAffineTransformIdentity) || !CATransform3DIsIdentity(
@@ -2334,6 +2406,14 @@ void LC32ApplyLegacyWindowPolicy(UIWindow *window) {
     }
     UIInterfaceOrientationMask geometryOrientations =
         requestedMask & orientations ? requestedMask : orientations;
+    if(policy.usesMixedLandscapeLaunch && !requestedMask &&
+            !(currentMask & UIInterfaceOrientationMaskLandscape)) {
+        const UIInterfaceOrientationMask mixedPreferredMask =
+            LC32MaskForInterfaceOrientation(policy.preferredOrientation);
+        if(mixedPreferredMask && (orientations & mixedPreferredMask)) {
+            geometryOrientations = mixedPreferredMask;
+        }
+    }
     /* A legacy controller which accepts exactly one orientation is a more
      * precise local policy than a permissive Info.plist. Do not publish this
      * inference into the process-wide explicit-request state. */
@@ -3126,7 +3206,15 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
 @end
 
 extern "C" void LC32UIKitPrepareGuestClass(Class cls) {
-    if(!cls || !LC32ClassIsUIViewController(cls)) return;
+    if(!cls) return;
+    if(LC32ClassIsUIView(cls)) {
+        Method guestDrawRect = LC32ClassOwnMethod(cls, @selector(drawRect:));
+        if(guestDrawRect && method_getImplementation(guestDrawRect) ==
+                (IMP)&LC32InvokeGuestSelector) {
+            method_setImplementation(guestDrawRect, (IMP)&LC32GuestDrawRect);
+        }
+    }
+    if(!LC32ClassIsUIViewController(cls)) return;
 
     /* Preserve native and inherited -loadView implementations. A synthesized
      * class's own void trampoline is the only method which needs the legacy
@@ -3672,6 +3760,28 @@ int LC32_UIKit_UIApplicationMain(u32 r2, u32 r3, u32 sp) {
     NSString *delegateClassName = (id)Dynarmic_current_user_callbacks()->MemoryRead64(sp += 8);
 
     NSLog(@"UIApplicationMain(%d, 0x%x, %@, %@)\n", argc, guest_argv, principalClassName, delegateClassName);
+    static id defaultsSyncBgObserver;
+    static id defaultsSyncTermObserver;
+    if(!defaultsSyncBgObserver) {
+        defaultsSyncBgObserver = [NSNotificationCenter.defaultCenter
+            addObserverForName:UIApplicationDidEnterBackgroundNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *notification) {
+            [[NSUserDefaults standardUserDefaults] synchronize];
+        }];
+    }
+    if(!defaultsSyncTermObserver) {
+        defaultsSyncTermObserver = [NSNotificationCenter.defaultCenter
+            addObserverForName:UIApplicationWillTerminateNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *notification) {
+            [[NSUserDefaults standardUserDefaults] synchronize];
+        }];
+    }
+    (void)defaultsSyncBgObserver;
+    (void)defaultsSyncTermObserver;
 #if LC32_UIKIT_COMPATIBILITY
     static id launchObserver;
     if(LC32UIKitLegacyCompatibilityEnabled() || LC32NativeLegacyRotationEnabled()) {

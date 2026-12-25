@@ -17,6 +17,7 @@ const void *kSessionKey = &kSessionKey;
 const void *kPreparedKey = &kPreparedKey;
 const void *kPresentedMoviePlayerKey = &kPresentedMoviePlayerKey;
 const void *kFallbackVolumeKey = &kFallbackVolumeKey;
+void *kPlayerItemStatusContext = &kPlayerItemStatusContext;
 
 NSString *const kAVItemDidPlayToEndNotification = @"AVPlayerItemDidPlayToEndTimeNotification";
 NSString *const kAVItemFailedToPlayToEndNotification = @"AVPlayerItemFailedToPlayToEndTimeNotification";
@@ -219,12 +220,14 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
 @property(nonatomic, strong) UIButton *closeButton;
 @property(atomic, assign, getter=isPaused) BOOL paused;
 @property(atomic, assign, getter=isFinished) BOOL finished;
+@property(atomic, assign) BOOL observingStatus;
 
 - (instancetype)initWithMoviePlayer:(id)moviePlayer contentURL:(NSURL *)contentURL;
 - (void)startWithItemClass:(Class)itemClass
                playerClass:(Class)playerClass
              playerVCClass:(Class)playerVCClass;
 - (void)pause;
+- (void)stopObservingPlayerItemStatus;
 - (void)finishWithReason:(NSInteger)reason postNotification:(BOOL)postNotification;
 @end
 
@@ -239,7 +242,52 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
     return self;
 }
 
+- (void)stopObservingPlayerItemStatus {
+    id playerItem = _playerItem;
+    if (self.observingStatus && playerItem) {
+        self.observingStatus = NO;
+        @try {
+            [playerItem removeObserver:self
+                            forKeyPath:@"status"
+                               context:kPlayerItemStatusContext];
+        } @catch (NSException *) {
+        }
+    }
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+    if (context != kPlayerItemStatusContext) {
+        [super observeValueForKeyPath:keyPath
+                             ofObject:object
+                               change:change
+                              context:context];
+        return;
+    }
+    if (self.isFinished) return;
+    NSInteger status = 0;
+    id newValue = change[NSKeyValueChangeNewKey];
+    if ([newValue respondsToSelector:@selector(integerValue)]) {
+        status = [newValue integerValue];
+    } else if (object) {
+        @try {
+            id value = [object valueForKey:@"status"];
+            if ([value respondsToSelector:@selector(integerValue)]) {
+                status = [value integerValue];
+            }
+        } @catch (NSException *) {
+            status = 0;
+        }
+    }
+    if (status == 2) { // AVPlayerItemStatusFailed
+        [self finishWithReason:1 postNotification:YES];
+    }
+}
+
 - (void)dealloc {
+    [self stopObservingPlayerItemStatus];
     [NSNotificationCenter.defaultCenter removeObserver:self];
     LC32MovieOverlayWindow *window = _overlayWindow;
     id player = _player;
@@ -288,6 +336,16 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
         if (!moviePlayer || !self.contentURL) {
             [self finishWithReason:1 postNotification:NO];
             return;
+        }
+
+        if (self.contentURL.isFileURL) {
+            NSString *path = self.contentURL.path;
+            if (!path || ![NSFileManager.defaultManager fileExistsAtPath:path]) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self finishWithReason:1 postNotification:YES];
+                });
+                return;
+            }
         }
 
         SEL itemFactorySel = @selector(playerItemWithURL:);
@@ -391,6 +449,16 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
         self.closeButton = closeButton;
         self.paused = NO;
 
+        @try {
+            [playerItem addObserver:self
+                         forKeyPath:@"status"
+                            options:NSKeyValueObservingOptionNew
+                            context:kPlayerItemStatusContext];
+            self.observingStatus = YES;
+        } @catch (NSException *) {
+            self.observingStatus = NO;
+        }
+
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
         [center addObserver:self
                    selector:@selector(handlePlayerItemDidFinish:)
@@ -407,6 +475,23 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
             overlayWindow.hidden = NO;
             if (closeButton) {
                 [overlayWindow bringSubviewToFront:closeButton];
+            }
+        }
+
+        double initialPlaybackTime = 0.0;
+        @try {
+            id value = [moviePlayer valueForKey:@"initialPlaybackTime"];
+            if ([value respondsToSelector:@selector(doubleValue)]) {
+                initialPlaybackTime = [value doubleValue];
+            }
+        } @catch (NSException *) {
+            initialPlaybackTime = 0.0;
+        }
+        if (isfinite(initialPlaybackTime) && initialPlaybackTime > 0.0) {
+            SEL seekSel = @selector(seekToTime:);
+            if ([player respondsToSelector:seekSel]) {
+                ((SeekToTimeIMP)objc_msgSend)(
+                    player, seekSel, CMTimeMakeWithSeconds(initialPlaybackTime, 600));
             }
         }
 
@@ -489,6 +574,7 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
         if (self.isFinished) return;
         self.finished = YES;
 
+        [self stopObservingPlayerItemStatus];
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
         [center removeObserver:self name:kAVItemDidPlayToEndNotification object:nil];
         [center removeObserver:self name:kAVItemFailedToPlayToEndNotification object:nil];
@@ -616,6 +702,7 @@ void LC32MoviePlayerStop(id self, SEL _cmd) {
     LC32AVPlayerOverlaySession *session = LC32ActiveSession(self);
     if (session) {
         [session finishWithReason:2 postNotification:YES];
+        return;
     }
     if (sOrigStop) sOrigStop(self, _cmd);
 }

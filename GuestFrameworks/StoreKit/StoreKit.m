@@ -48,6 +48,11 @@ static BOOL LC32StoreKitOfflineMode(void) {
     return YES;
 }
 
+static BOOL LC32StoreKitUnlockAll(void) {
+    const char *env = getenv("LC32_STOREKIT_UNLOCK_ALL");
+    return env && env[0] != '\0' && strcmp(env, "0") != 0;
+}
+
 static NSHashTable *LC32StoreKitObservers(void) {
     static NSHashTable *observers;
     static dispatch_once_t onceToken;
@@ -57,11 +62,53 @@ static NSHashTable *LC32StoreKitObservers(void) {
     return observers;
 }
 
+static NSMutableArray *LC32StoreKitPendingTransactions(void) {
+    static NSMutableArray *transactions;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        transactions = [[NSMutableArray alloc] init];
+    });
+    return transactions;
+}
+
+static NSArray *LC32StoreKitObserverSnapshot(void) {
+    NSHashTable *table = LC32StoreKitObservers();
+    @synchronized(table) {
+        return [table allObjects];
+    }
+}
+
+@interface LC32OfflinePaymentTransaction : NSObject
+@property (nonatomic, strong) SKPayment *payment;
+@property (nonatomic, assign) SKPaymentTransactionState transactionState;
+@property (nonatomic, strong) NSError *error;
+@property (nonatomic, copy) NSString *transactionIdentifier;
+@property (nonatomic, strong) NSDate *transactionDate;
+@property (nonatomic, strong) SKPaymentTransaction *originalTransaction;
+@property (nonatomic, copy) NSArray *downloads;
+@property (nonatomic, copy) NSData *transactionReceipt;
+@end
+
+@implementation LC32OfflinePaymentTransaction
+@end
+
+@interface LC32OfflineProduct : NSObject
+@property (nonatomic, copy) NSString *productIdentifier;
+@property (nonatomic, copy) NSString *localizedTitle;
+@property (nonatomic, copy) NSString *localizedDescription;
+@property (nonatomic, strong) NSDecimalNumber *price;
+@property (nonatomic, strong) NSLocale *priceLocale;
+@property (nonatomic, assign, getter=isDownloadable) BOOL downloadable;
+@end
+
+@implementation LC32OfflineProduct
+@end
+
 @implementation SKPaymentQueue (LC32OfflineCompatibility)
 
 + (BOOL)canMakePayments {
     if(LC32StoreKitOfflineMode()) {
-        return NO;
+        return LC32StoreKitUnlockAll();
     }
     static uint64_t hostSelector __attribute__((aligned(8)));
     const uint64_t selector = LC32CachedHostSelector(
@@ -104,7 +151,10 @@ static NSHashTable *LC32StoreKitObservers(void) {
 
 - (NSArray<SKPaymentTransaction *> *)transactions {
     if(LC32StoreKitOfflineMode()) {
-        return @[];
+        NSMutableArray *pending = LC32StoreKitPendingTransactions();
+        @synchronized(pending) {
+            return [pending copy];
+        }
     }
     static uint64_t hostSelector __attribute__((aligned(8)));
     const uint64_t selector = LC32CachedHostSelector(
@@ -114,7 +164,45 @@ static NSHashTable *LC32StoreKitObservers(void) {
 }
 
 - (void)addPayment:(SKPayment *)payment {
-    if(!payment || LC32StoreKitOfflineMode()) return;
+    if(!payment) return;
+    if(LC32StoreKitOfflineMode()) {
+        LC32OfflinePaymentTransaction *transaction =
+            [[LC32OfflinePaymentTransaction alloc] init];
+        transaction.payment = payment;
+        transaction.transactionDate = [NSDate date];
+        transaction.transactionIdentifier = [[NSUUID UUID] UUIDString];
+        transaction.downloads = @[];
+        if(LC32StoreKitUnlockAll()) {
+            transaction.transactionState = SKPaymentTransactionStatePurchased;
+            transaction.error = nil;
+            transaction.transactionReceipt = [NSData data];
+        } else {
+            transaction.transactionState = SKPaymentTransactionStateFailed;
+            transaction.error = [NSError errorWithDomain:SKErrorDomain
+                                                    code:SKErrorPaymentCancelled
+                                                userInfo:@{
+                NSLocalizedDescriptionKey:
+                    @"In-app purchases are unavailable offline"
+            }];
+        }
+
+        NSMutableArray *pending = LC32StoreKitPendingTransactions();
+        @synchronized(pending) {
+            [pending addObject:transaction];
+        }
+
+        NSArray *snapshot = LC32StoreKitObserverSnapshot();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSArray *updated = @[(SKPaymentTransaction *)transaction];
+            for(id observer in snapshot) {
+                if([observer respondsToSelector:
+                        @selector(paymentQueue:updatedTransactions:)]) {
+                    [observer paymentQueue:self updatedTransactions:updated];
+                }
+            }
+        });
+        return;
+    }
     static uint64_t hostSelector __attribute__((aligned(8)));
     const uint64_t selector = LC32CachedHostSelector(
         &hostSelector, _cmd, NO);
@@ -123,7 +211,24 @@ static NSHashTable *LC32StoreKitObservers(void) {
 }
 
 - (void)finishTransaction:(SKPaymentTransaction *)transaction {
-    if(!transaction || LC32StoreKitOfflineMode()) return;
+    if(!transaction) return;
+    if(LC32StoreKitOfflineMode()) {
+        NSMutableArray *pending = LC32StoreKitPendingTransactions();
+        @synchronized(pending) {
+            [pending removeObject:transaction];
+        }
+        NSArray *snapshot = LC32StoreKitObserverSnapshot();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSArray *removed = @[transaction];
+            for(id observer in snapshot) {
+                if([observer respondsToSelector:
+                        @selector(paymentQueue:removedTransactions:)]) {
+                    [observer paymentQueue:self removedTransactions:removed];
+                }
+            }
+        });
+        return;
+    }
     static uint64_t hostSelector __attribute__((aligned(8)));
     const uint64_t selector = LC32CachedHostSelector(
         &hostSelector, _cmd, NO);
@@ -133,11 +238,7 @@ static NSHashTable *LC32StoreKitObservers(void) {
 
 - (void)restoreCompletedTransactions {
     if(LC32StoreKitOfflineMode()) {
-        NSHashTable *table = LC32StoreKitObservers();
-        NSArray *snapshot = nil;
-        @synchronized(table) {
-            snapshot = [table allObjects];
-        }
+        NSArray *snapshot = LC32StoreKitObserverSnapshot();
         dispatch_async(dispatch_get_main_queue(), ^{
             for(id observer in snapshot) {
                 if([observer respondsToSelector:
@@ -205,9 +306,28 @@ static const void *kLC32RequestCancelledKey = &kLC32RequestCancelledKey;
             self, kLC32ProductIdentifiersKey);
         LC32OfflineProductsResponse *response =
             [[LC32OfflineProductsResponse alloc] init];
-        response.products = @[];
-        response.invalidProductIdentifiers = identifiers
-            ? [identifiers allObjects] : @[];
+        if(LC32StoreKitUnlockAll()) {
+            NSMutableArray *products =
+                [NSMutableArray arrayWithCapacity:identifiers.count];
+            NSLocale *locale = [NSLocale currentLocale];
+            for(NSString *identifier in identifiers) {
+                LC32OfflineProduct *product =
+                    [[LC32OfflineProduct alloc] init];
+                product.productIdentifier = identifier;
+                product.localizedTitle = identifier;
+                product.localizedDescription = @"";
+                product.price = [NSDecimalNumber zero];
+                product.priceLocale = locale;
+                product.downloadable = NO;
+                [products addObject:product];
+            }
+            response.products = products;
+            response.invalidProductIdentifiers = @[];
+        } else {
+            response.products = @[];
+            response.invalidProductIdentifiers = identifiers
+                ? [identifiers allObjects] : @[];
+        }
         objc_setAssociatedObject(self, kLC32RequestCancelledKey,
             @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         dispatch_async(dispatch_get_main_queue(), ^{

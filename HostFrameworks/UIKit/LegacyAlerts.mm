@@ -30,6 +30,8 @@ struct NativeMethod {
 NativeMethod alertPolicy, publicPresent, modernPresent, viewInit, viewHosting;
 NativeMethod windowPolicy, publicDismiss, privateDismiss, finishDismiss, finishDismissWithController;
 NativeMethod alertAnimator, builtinDelegate, builtinDuration, builtinAnimator;
+NativeMethod alertViewDismiss;
+const void *kLC32EarlyDismissPendingKey = &kLC32EarlyDismissPendingKey;
 
 void *CodeAddress(void *address) {
 #if __has_feature(ptrauth_calls)
@@ -108,6 +110,79 @@ BOOL BuiltinAnimatesAlert(id animator) {
         IsAlert([(UIPresentationController *)delegate presentedViewController]);
 }
 
+void CleanupOrphanedAlertWindows(void) {
+    Class shimWindowClass = NSClassFromString(@"_UIAlertControllerShimPresenterWindow");
+    if(!shimWindowClass) return;
+    UIApplication *app = UIApplication.sharedApplication;
+    if(!app) return;
+
+    NSMutableArray<UIWindow *> *allWindows = [NSMutableArray array];
+    for(UIScene *scene in app.connectedScenes) {
+        if([scene isKindOfClass:UIWindowScene.class]) {
+            [allWindows addObjectsFromArray:((UIWindowScene *)scene).windows];
+        }
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if(allWindows.count == 0 && app.windows.count > 0) {
+        [allWindows addObjectsFromArray:app.windows];
+    }
+#pragma clang diagnostic pop
+
+    UIWindow *fallbackKeyWindow = nil;
+    for(UIWindow *window in allWindows) {
+        if(![window isKindOfClass:shimWindowClass] && !window.hidden &&
+                window.windowLevel == UIWindowLevelNormal) {
+            fallbackKeyWindow = window;
+            break;
+        }
+    }
+
+    for(UIWindow *window in allWindows) {
+        if(![window isKindOfClass:shimWindowClass]) continue;
+        UIViewController *root = window.rootViewController;
+        UIViewController *presented = root.presentedViewController;
+        BOOL hasActiveAlert = presented && IsAlert(presented) &&
+            !presented.isBeingDismissed && presented.view.window != nil;
+        if(!hasActiveAlert && !window.hidden) {
+            BOOL wasKey = window.isKeyWindow;
+            window.hidden = YES;
+            if(wasKey && fallbackKeyWindow) {
+                [fallbackKeyWindow makeKeyWindow];
+            }
+        }
+    }
+}
+
+void ScheduleOrphanedAlertWindowCleanup(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CleanupOrphanedAlertWindows();
+    });
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+            CleanupOrphanedAlertWindows();
+        });
+}
+
+void DismissAlertViewSafely(id self, SEL selector, NSInteger buttonIndex, BOOL animated) {
+    __weak id weakSelf = self;
+    void (^doDismiss)(void) = ^{
+        id strongSelf = weakSelf;
+        if(!strongSelf) return;
+        objc_setAssociatedObject(strongSelf, kLC32EarlyDismissPendingKey,
+            @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        ((void (*)(id, SEL, NSInteger, BOOL))alertViewDismiss.original)(
+            strongSelf, selector, buttonIndex, animated);
+        ScheduleOrphanedAlertWindowCleanup();
+    };
+    if(NSThread.isMainThread) {
+        doDismiss();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), doDismiss);
+    }
+}
+
 BOOL UseModernAlertPolicy(id, SEL) { return YES; }
 
 void ResumeLegacyPresentation(UIViewController *self, SEL, UIViewController *presented,
@@ -164,28 +239,44 @@ id InitializeAlertView(id self __attribute__((ns_consumed)), SEL selector, CGRec
 }
 
 void Dismiss(UIViewController *self, SEL selector, int transition, void (^completion)(void)) {
-    PolicyScope scope(DismissesAlert(self), publicDismiss);
+    BOOL isAlert = DismissesAlert(self);
+    PolicyScope scope(isAlert, publicDismiss);
     ((void (*)(id, SEL, int, void (^)(void)))publicDismiss.original)(
         self, selector, transition, completion);
+    if(isAlert) {
+        ScheduleOrphanedAlertWindowCleanup();
+    }
 }
 
 void DismissFrom(UIViewController *self, SEL selector, int transition,
                  UIViewController *from, void (^completion)(void)) {
-    PolicyScope scope(from ? IsAlert(from) : DismissesAlert(self), privateDismiss);
+    BOOL isAlert = from ? IsAlert(from) : DismissesAlert(self);
+    PolicyScope scope(isAlert, privateDismiss);
     ((void (*)(id, SEL, int, UIViewController *, void (^)(void)))privateDismiss.original)(
         self, selector, transition, from, completion);
+    if(isAlert) {
+        ScheduleOrphanedAlertWindowCleanup();
+    }
 }
 
 void FinishDismiss(UIViewController *self, SEL selector) {
-    PolicyScope scope(DismissesAlert(self), finishDismiss);
+    BOOL isAlert = DismissesAlert(self);
+    PolicyScope scope(isAlert, finishDismiss);
     ((void (*)(id, SEL))finishDismiss.original)(self, selector);
+    if(isAlert) {
+        ScheduleOrphanedAlertWindowCleanup();
+    }
 }
 
 void FinishDismissWithController(UIViewController *self, SEL selector, UIViewController *dismissed) {
     // Newer UIKit passes the dismissed child explicitly; the old no-argument
     // selector is only a notification there. Older releases use the latter.
-    PolicyScope scope(IsAlert(dismissed), finishDismissWithController);
+    BOOL isAlert = IsAlert(dismissed);
+    PolicyScope scope(isAlert, finishDismissWithController);
     ((void (*)(id, SEL, UIViewController *))finishDismissWithController.original)(self, selector, dismissed);
+    if(isAlert) {
+        ScheduleOrphanedAlertWindowCleanup();
+    }
 }
 
 void AnimateAlert(id self, SEL selector, id<UIViewControllerContextTransitioning> context,
@@ -263,6 +354,14 @@ bool PrepareHooks(void) {
                object_getClass(NSClassFromString(@"_UIAlertControllerShimPresenterWindow")),
                "_transformLayerRotationsAreEnabled", "B", {}, nativeImage.dli_fbase))
         Replace(shimWindowPolicy, (IMP)UseModernAlertPolicy);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if(Prepare(alertViewDismiss,
+               UIAlertView.class,
+               "dismissWithClickedButtonIndex:animated:",
+               "v", {@encode(NSInteger), "B"}, nativeImage.dli_fbase))
+        Replace(alertViewDismiss, (IMP)DismissAlertViewSafely);
+#pragma clang diagnostic pop
     Replace(alertPolicy, (IMP)UseModernAlertPolicy);
     Replace(publicPresent, (IMP)Present);
     Replace(viewInit, (IMP)InitializeAlertView);

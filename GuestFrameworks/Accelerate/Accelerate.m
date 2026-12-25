@@ -352,6 +352,53 @@ void vDSP_vsq(const float *__A, vDSP_Stride __IA,
     }
 }
 
+void vDSP_vssq(const float *__A, vDSP_Stride __IA,
+        float *__C, vDSP_Stride __IC, vDSP_Length __N) {
+    if(!__A || !__C) return;
+    for(vDSP_Length i = 0; i < __N; ++i) {
+        const float v = __A[(vDSP_Stride)i * __IA];
+        __C[(vDSP_Stride)i * __IC] = v * fabsf(v);
+    }
+}
+
+void vDSP_zvabs(const DSPSplitComplex *__A, vDSP_Stride __IA,
+        float *__C, vDSP_Stride __IC, vDSP_Length __N) {
+    if(!__A || !__A->realp || !__A->imagp || !__C) return;
+    for(vDSP_Length i = 0; i < __N; ++i) {
+        const float re = __A->realp[(vDSP_Stride)i * __IA];
+        const float im = __A->imagp[(vDSP_Stride)i * __IA];
+        __C[(vDSP_Stride)i * __IC] = hypotf(re, im);
+    }
+}
+
+void vDSP_vrampmul(const float *__I, vDSP_Stride __IS,
+        float *__Start, const float *__Step,
+        float *__O, vDSP_Stride __OS, vDSP_Length __N) {
+    if(!__I || !__Start || !__Step || !__O) return;
+    double cur = (double)*__Start;
+    const double step = (double)*__Step;
+    for(vDSP_Length i = 0; i < __N; ++i) {
+        __O[(vDSP_Stride)i * __OS] =
+            __I[(vDSP_Stride)i * __IS] * (float)cur;
+        cur += step;
+    }
+    *__Start = (float)cur;
+}
+
+void vDSP_vrampmulD(const double *__I, vDSP_Stride __IS,
+        double *__Start, const double *__Step,
+        double *__O, vDSP_Stride __OS, vDSP_Length __N) {
+    if(!__I || !__Start || !__Step || !__O) return;
+    double cur = *__Start;
+    const double step = *__Step;
+    for(vDSP_Length i = 0; i < __N; ++i) {
+        __O[(vDSP_Stride)i * __OS] =
+            __I[(vDSP_Stride)i * __IS] * cur;
+        cur += step;
+    }
+    *__Start = cur;
+}
+
 void vDSP_vrvrs(float *__C, vDSP_Stride __IC, vDSP_Length __N) {
     if(!__C || __N < 2) return;
     const vDSP_Length half = __N / 2;
@@ -1387,4 +1434,167 @@ vImage_Error vImageBoxConvolve_ARGB8888(const vImage_Buffer *src,
 
     free(tempSrc);
     return kvImageNoError;
+}
+
+vImage_Error vImageBuffer_Init(vImage_Buffer *buf,
+        vImagePixelCount height, vImagePixelCount width,
+        uint32_t pixelBits, vImage_Flags flags) {
+    if(!buf) return kvImageNullPointerArgument;
+    if(pixelBits == 0) return kvImageInvalidParameter;
+    if((size_t)width > (SIZE_MAX - 7u) / (size_t)pixelBits) {
+        return kvImageMemoryAllocationError;
+    }
+    const size_t minRowBytes = ((size_t)width * (size_t)pixelBits + 7u) / 8u;
+    const size_t alignment = 16u;
+    buf->height = height;
+    buf->width = width;
+    if(flags & kvImageNoAllocate) {
+        buf->data = NULL;
+        buf->rowBytes = minRowBytes;
+        return (vImage_Error)alignment;
+    }
+    if(minRowBytes > SIZE_MAX - (alignment - 1u)) {
+        return kvImageMemoryAllocationError;
+    }
+    const size_t alignedRowBytes = (minRowBytes + (alignment - 1u)) & ~(alignment - 1u);
+    if(height > 0 && alignedRowBytes > SIZE_MAX / (size_t)height) {
+        return kvImageMemoryAllocationError;
+    }
+    const size_t totalBytes = (size_t)height * alignedRowBytes;
+    void *ptr = NULL;
+    if(totalBytes == 0) {
+        ptr = malloc(alignment);
+        if(!ptr) return kvImageMemoryAllocationError;
+    } else if(posix_memalign(&ptr, alignment, totalBytes) != 0) {
+        return kvImageMemoryAllocationError;
+    }
+    buf->data = ptr;
+    buf->rowBytes = alignedRowBytes;
+    return kvImageNoError;
+}
+
+vImage_Error vImageConvert_Planar8toARGB8888(
+        const vImage_Buffer *alpha, const vImage_Buffer *red,
+        const vImage_Buffer *green, const vImage_Buffer *blue,
+        const vImage_Buffer *dest, vImage_Flags flags) {
+    (void)flags;
+    if(!alpha || !red || !green || !blue || !dest ||
+       !alpha->data || !red->data || !green->data || !blue->data || !dest->data) {
+        return kvImageNullPointerArgument;
+    }
+    const vImagePixelCount w = dest->width;
+    const vImagePixelCount h = dest->height;
+    if(alpha->width != w || alpha->height != h ||
+       red->width != w || red->height != h ||
+       green->width != w || green->height != h ||
+       blue->width != w || blue->height != h) {
+        return kvImageBufferSizeMismatch;
+    }
+    const uint8_t *aBase = (const uint8_t *)alpha->data;
+    const uint8_t *rBase = (const uint8_t *)red->data;
+    const uint8_t *gBase = (const uint8_t *)green->data;
+    const uint8_t *bBase = (const uint8_t *)blue->data;
+    uint8_t *dBase = (uint8_t *)dest->data;
+    for(vImagePixelCount y = 0; y < h; ++y) {
+        const uint8_t *aRow = aBase + (size_t)y * alpha->rowBytes;
+        const uint8_t *rRow = rBase + (size_t)y * red->rowBytes;
+        const uint8_t *gRow = gBase + (size_t)y * green->rowBytes;
+        const uint8_t *bRow = bBase + (size_t)y * blue->rowBytes;
+        uint8_t *dRow = dBase + (size_t)y * dest->rowBytes;
+        for(vImagePixelCount x = 0; x < w; ++x) {
+            uint8_t *dp = dRow + (size_t)x * 4u;
+            dp[0] = aRow[x];
+            dp[1] = rRow[x];
+            dp[2] = gRow[x];
+            dp[3] = bRow[x];
+        }
+    }
+    return kvImageNoError;
+}
+
+vImage_Error vImageConvert_ARGB8888toPlanar8(
+        const vImage_Buffer *src, const vImage_Buffer *alpha,
+        const vImage_Buffer *red, const vImage_Buffer *green,
+        const vImage_Buffer *blue, vImage_Flags flags) {
+    (void)flags;
+    if(!src || !alpha || !red || !green || !blue ||
+       !src->data || !alpha->data || !red->data || !green->data || !blue->data) {
+        return kvImageNullPointerArgument;
+    }
+    const vImagePixelCount w = src->width;
+    const vImagePixelCount h = src->height;
+    if(alpha->width != w || alpha->height != h ||
+       red->width != w || red->height != h ||
+       green->width != w || green->height != h ||
+       blue->width != w || blue->height != h) {
+        return kvImageBufferSizeMismatch;
+    }
+    const uint8_t *sBase = (const uint8_t *)src->data;
+    uint8_t *aBase = (uint8_t *)alpha->data;
+    uint8_t *rBase = (uint8_t *)red->data;
+    uint8_t *gBase = (uint8_t *)green->data;
+    uint8_t *bBase = (uint8_t *)blue->data;
+    for(vImagePixelCount y = 0; y < h; ++y) {
+        const uint8_t *sRow = sBase + (size_t)y * src->rowBytes;
+        uint8_t *aRow = aBase + (size_t)y * alpha->rowBytes;
+        uint8_t *rRow = rBase + (size_t)y * red->rowBytes;
+        uint8_t *gRow = gBase + (size_t)y * green->rowBytes;
+        uint8_t *bRow = bBase + (size_t)y * blue->rowBytes;
+        for(vImagePixelCount x = 0; x < w; ++x) {
+            const uint8_t *sp = sRow + (size_t)x * 4u;
+            aRow[x] = sp[0];
+            rRow[x] = sp[1];
+            gRow[x] = sp[2];
+            bRow[x] = sp[3];
+        }
+    }
+    return kvImageNoError;
+}
+
+static vImage_Error LC32UnpremultiplyData_AlphaLast8888(
+        const vImage_Buffer *src, const vImage_Buffer *dest,
+        vImage_Flags flags) {
+    (void)flags;
+    if(!src || !dest || !src->data || !dest->data) {
+        return kvImageNullPointerArgument;
+    }
+    if(src->width != dest->width || src->height != dest->height) {
+        return kvImageBufferSizeMismatch;
+    }
+    const uint8_t *srcBase = (const uint8_t *)src->data;
+    uint8_t *dstBase = (uint8_t *)dest->data;
+    for(vImagePixelCount y = 0; y < src->height; ++y) {
+        const uint8_t *sRow = srcBase + (size_t)y * src->rowBytes;
+        uint8_t *dRow = dstBase + (size_t)y * dest->rowBytes;
+        for(vImagePixelCount x = 0; x < src->width; ++x) {
+            const uint8_t *sp = sRow + (size_t)x * 4u;
+            uint8_t *dp = dRow + (size_t)x * 4u;
+            const uint32_t a = sp[3];
+            dp[3] = (uint8_t)a;
+            if(a == 0) {
+                dp[0] = 0;
+                dp[1] = 0;
+                dp[2] = 0;
+            } else {
+                const uint32_t half = a / 2u;
+                uint32_t c0 = (sp[0] * 255u + half) / a;
+                uint32_t c1 = (sp[1] * 255u + half) / a;
+                uint32_t c2 = (sp[2] * 255u + half) / a;
+                dp[0] = (uint8_t)(c0 > 255u ? 255u : c0);
+                dp[1] = (uint8_t)(c1 > 255u ? 255u : c1);
+                dp[2] = (uint8_t)(c2 > 255u ? 255u : c2);
+            }
+        }
+    }
+    return kvImageNoError;
+}
+
+vImage_Error vImageUnpremultiplyData_RGBA8888(const vImage_Buffer *src,
+        const vImage_Buffer *dest, vImage_Flags flags) {
+    return LC32UnpremultiplyData_AlphaLast8888(src, dest, flags);
+}
+
+vImage_Error vImageUnpremultiplyData_BGRA8888(const vImage_Buffer *src,
+        const vImage_Buffer *dest, vImage_Flags flags) {
+    return LC32UnpremultiplyData_AlphaLast8888(src, dest, flags);
 }

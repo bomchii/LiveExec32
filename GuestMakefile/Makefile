@@ -152,6 +152,12 @@ AudioToolbox_LDFLAGS = \
   -compatibility_version 1.0.0 \
   -current_version 1.0.0
 
+AudioUnit_FRAMEWORKS = LC32 AudioToolbox
+AudioUnit_LDFLAGS = \
+  -compatibility_version 1.0.0 \
+  -current_version 1.0.0 \
+  -Wl,-reexport_library,$(THEOS_OBJ_DIR)/AudioToolbox.framework/AudioToolbox
+
 CFNetwork_FRAMEWORKS = LC32
 CFNetwork_LDFLAGS = \
   -compatibility_version 1.0.0 \
@@ -271,6 +277,20 @@ NewsstandKit_FILES = $(filter-out \
   $(GENERATED_FRAMEWORKS_ROOT)/NewsstandKit/NKAssetDownload.m, \
   $(call framework_sources,NewsstandKit))
 
+ExternalAccessory_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/ExternalAccessory/EAAccessoryManager.m, \
+  $(call framework_sources,ExternalAccessory))
+
+VideoToolbox_FRAMEWORKS = LC32 CoreFoundation
+VideoToolbox_LDFLAGS = \
+  -compatibility_version 1.0.0 \
+  -current_version 1.0.0
+
+MediaAccessibility_FRAMEWORKS = LC32 CoreFoundation
+MediaAccessibility_LDFLAGS = \
+  -compatibility_version 1.0.0 \
+  -current_version 1.0.0
+
 CoreLocation_FILES = $(filter-out \
   $(GENERATED_FRAMEWORKS_ROOT)/CoreLocation/CLLocationManager.m, \
   $(call framework_sources,CoreLocation))
@@ -357,6 +377,12 @@ Foundation.all.framework.variables: | \
   CoreFoundation.all.framework.variables CFNetwork.all.framework.variables
 AVFoundation: | AVFAudio
 AVFoundation.all.framework.variables: | AVFAudio.all.framework.variables
+AudioUnit: | AudioToolbox
+AudioUnit.all.framework.variables: | AudioToolbox.all.framework.variables
+VideoToolbox: | CoreFoundation
+VideoToolbox.all.framework.variables: | CoreFoundation.all.framework.variables
+MediaAccessibility: | CoreFoundation
+MediaAccessibility.all.framework.variables: | CoreFoundation.all.framework.variables
 CoreVideo: | CoreFoundation
 CoreVideo.all.framework.variables: | CoreFoundation.all.framework.variables
 ImageIO: | CoreFoundation

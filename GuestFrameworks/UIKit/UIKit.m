@@ -468,8 +468,7 @@ static void LC32DisableLegacyAdMobNetworking(void) {
     }
 
     const char *disableLegacyAds = getenv("LC32_DISABLE_LEGACY_ADS");
-    if(!disableLegacyAds || disableLegacyAds[0] == '\0' ||
-            strcmp(disableLegacyAds, "0") == 0) {
+    if(disableLegacyAds && strcmp(disableLegacyAds, "0") == 0) {
         return;
     }
 
@@ -615,6 +614,37 @@ static void LC32DisableLegacyAdMobNetworking(void) {
         { "MCBrowserViewController", "show", NO },
         { "MobclixFullScreenAdViewController", "requestAd", NO },
         { "MobclixFullScreenAdViewController", "displayAdFromViewController:", NO },
+        { "UnityAds", "initialize:delegate:", YES },
+        { "UnityAds", "initialize:delegate:testMode:", YES },
+        { "UnityAds", "show:placementId:", YES },
+        { "UnityAds", "show:", YES },
+        { "UnityAds", "isReady", YES },
+        { "UnityAds", "isReady:", YES },
+        { "UnityAds", "canShow", YES },
+        { "UnityAds", "startWithGameId:", NO },
+        { "UnityAds", "startWithGameId:andViewController:", NO },
+        { "Upsight", "initialize", YES },
+        { "Upsight", "sendEvent:", YES },
+        { "Upsight", "recordAnalyticsEventWithName:", YES },
+        { "Upsight", "recordAnalyticsEventWithName:properties:", YES },
+        { "Everyplay", "initWithDelegate:", YES },
+        { "Everyplay", "initWithDelegate:andParentViewController:", YES },
+        { "Everyplay", "setClientId:clientSecret:redirectURI:", YES },
+        { "Everyplay", "showEveryplay", NO },
+        { "Everyplay", "startRecording", NO },
+        { "Everyplay", "stopRecording", NO },
+        { "Kamcord", "setDeveloperKey:developerSecret:appName:parentViewController:", YES },
+        { "Kamcord", "startRecording", YES },
+        { "Kamcord", "stopRecording", YES },
+        { "Kamcord", "showView", YES },
+        { "SOMABannerView", "asyncLoadNewBanner", NO },
+        { "SOMABannerView", "setAutoReloadEnabled:", NO },
+        { "OFHighScoreService", "setHighScore:forLeaderboard:onSuccess:onFailure:", YES },
+        { "OFHighScoreService", "setHighScore:withDisplayText:forLeaderboard:onSuccess:onFailure:", YES },
+        { "OFHighScoreService", "getPage:forLeaderboard:onSuccess:onFailure:", YES },
+        { "OFAchievementService", "unlockAchievement:onSuccess:onFailure:", YES },
+        { "OFAchievementService", "updateAchievement:andPercentComplete:andShowNotification:onSuccess:onFailure:", YES },
+        { "OFAchievementService", "getAchievementsForApplication:onSuccess:onFailure:", YES },
     };
 
     const size_t targetCount =
