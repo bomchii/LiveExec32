@@ -280,8 +280,14 @@ extern "C" u32 LC32_CoreVideo_Dispatch(u32 operation, u32 guestCall) {
                 if(V(i + 1)) Write(V(i + 1), coordinates[i]);
             return 0;
         }
-        case LC32CVImageBufferGetColorSpace:
-            NEED(1); return PIXEL ? Borrowed(CVImageBufferGetColorSpace(PIXEL)) : 0;
+        case LC32CVImageBufferGetColorSpace: {
+            NEED(1);
+#if TARGET_OS_OSX
+            return PIXEL ? Borrowed(CVImageBufferGetColorSpace(PIXEL)) : 0;
+#else
+            return 0;
+#endif
+        }
         case LC32CVImageBufferGetEncodedSize:
         case LC32CVImageBufferGetDisplaySize: {
             NEED(2);
