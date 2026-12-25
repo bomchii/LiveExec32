@@ -420,8 +420,37 @@ void _LC32XpcPatchGlobals(void)
 """
 write_text("xpc_globals.c", glob_c)
 
-# 5. xpc_misc.c: fix fetch-add refcount check (> 0 leaked every object!).
+# 5. xpc_misc.c: fix fetch-add refcount check (> 0 leaked every object!) and
+#    route syslog() to stderr to avoid a libsystem_asl cycle.
 misc_c = read_text("xpc_misc.c")
+misc_c = must_replace(
+    misc_c,
+    "#include <syslog.h>",
+    """#include <stdarg.h>
+#include <stdio.h>
+#ifndef LOG_ERR
+#define LOG_ERR 3
+#endif
+#ifndef LOG_WARNING
+#define LOG_WARNING 4
+#endif
+#ifndef LOG_INFO
+#define LOG_INFO 6
+#endif
+#ifndef LOG_DEBUG
+#define LOG_DEBUG 7
+#endif
+static void _lc32_xpc_syslog(int pri, const char *fmt, ...) {
+    (void)pri;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    fputc('\\n', stderr);
+    va_end(ap);
+}
+#define syslog _lc32_xpc_syslog""",
+    "xpc_misc.c:syslog->stderr",
+)
 misc_c = must_replace(
     misc_c,
     "if (atomic_fetchadd_int(&xo->xo_refcnt, -1) > 0)",
