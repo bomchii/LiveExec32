@@ -1,6 +1,7 @@
 @import Darwin;
 @import CoreGraphics;
 @import CoreText;
+@import ObjectiveC;
 #include "bridge.h"
 #include "LC32CoreGraphicsHost.h"
 #include "../../GuestFrameworks/CoreGraphics/LC32CoreGraphicsBridge.h"
@@ -29,11 +30,14 @@ constexpr size_t kMaximumFontGlyphs = 1024u * 1024u;
 struct BitmapBacking {
     CGContextRef context = nullptr;
     u32 guestData = 0;
+    size_t width = 0;
     size_t guestBytesPerRow = 0;
     size_t hostBytesPerRow = 0;
     size_t height = 0;
     size_t guestByteCount = 0;
     size_t mappedGuestByteCount = 0;
+    u32 bitsPerComponent = 0;
+    u32 bitmapInfo = 0;
     bool ownsGuestData = false;
     u32 guestReleaseCallback = 0;
     u32 guestReleaseInfo = 0;
@@ -42,6 +46,8 @@ struct BitmapBacking {
 
 struct DataProviderBacking {
     std::vector<uint8_t> bytes;
+    std::mutex bytesMutex;
+    CGDataProviderRef provider = nullptr;
     u32 guestInfo = 0;
     u32 guestData = 0;
     u32 guestSize = 0;
@@ -49,11 +55,123 @@ struct DataProviderBacking {
     std::atomic<bool> releaseCalled{false};
 };
 
+std::mutex dataProviderBackingsMutex;
+std::unordered_map<CGDataProviderRef, std::shared_ptr<DataProviderBacking>>
+    dataProviderBackings;
+
+void RefreshDataProviderBacking(CGDataProviderRef provider) {
+    if(!provider) return;
+    std::shared_ptr<DataProviderBacking> backing;
+    {
+        std::lock_guard<std::mutex> lock(dataProviderBackingsMutex);
+        auto it = dataProviderBackings.find(provider);
+        if(it == dataProviderBackings.end()) return;
+        backing = it->second;
+    }
+    if(!backing || !backing->guestData || !backing->guestSize ||
+       backing->releaseCalled.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::vector<uint8_t> scratch(backing->guestSize);
+    if(Dynarmic_mem_1read(backing->guestData, backing->guestSize,
+            reinterpret_cast<char *>(scratch.data())) != 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> copyLock(backing->bytesMutex);
+    if(backing->bytes.size() >= backing->guestSize) {
+        std::memcpy(backing->bytes.data(), scratch.data(), backing->guestSize);
+    }
+}
+
+void RefreshImageDataProvider(CGImageRef image) {
+    if(!image) return;
+    CGDataProviderRef provider = CGImageGetDataProvider(image);
+    if(provider) RefreshDataProviderBacking(provider);
+}
+
+CGImageRef CreateArgb1555AlphaPreservingImageIfMixed(
+        const uint8_t *bytes, size_t width, size_t height,
+        size_t bytesPerRow, u32 bitsPerComponent, u32 bitmapInfo,
+        CGColorSpaceRef colorSpace, CGColorRenderingIntent intent,
+        bool shouldInterpolate) {
+    if(!bytes || !width || !height || bitsPerComponent != 5) return nullptr;
+    const u32 byteOrder = bitmapInfo & kCGBitmapByteOrderMask;
+    const u32 alphaInfo = bitmapInfo & kCGBitmapAlphaInfoMask;
+    if(byteOrder != kCGBitmapByteOrder16Little) return nullptr;
+    if(alphaInfo != kCGImageAlphaNoneSkipFirst &&
+       alphaInfo != kCGImageAlphaPremultipliedFirst &&
+       alphaInfo != kCGImageAlphaFirst) {
+        return nullptr;
+    }
+    if(width > SIZE_MAX / 2 || bytesPerRow < width * 2) return nullptr;
+    if(height > kMaximumBitmapBytes / (width * 4)) return nullptr;
+
+    bool sawZero = false;
+    bool sawOne = false;
+    for(size_t y = 0; y < height && !(sawZero && sawOne); ++y) {
+        const uint8_t *row = bytes + y * bytesPerRow;
+        for(size_t x = 0; x < width; ++x) {
+            const uint8_t hi = row[x * 2 + 1];
+            if(hi & 0x80u) sawOne = true;
+            else sawZero = true;
+            if(sawZero && sawOne) break;
+        }
+    }
+    if(!(sawZero && sawOne)) return nullptr;
+
+    const size_t outRowBytes = width * 4;
+    const size_t outSize = outRowBytes * height;
+    std::vector<uint8_t> rgba(outSize);
+    for(size_t y = 0; y < height; ++y) {
+        const uint8_t *src = bytes + y * bytesPerRow;
+        uint8_t *dst = rgba.data() + y * outRowBytes;
+        for(size_t x = 0; x < width; ++x) {
+            const uint16_t px = static_cast<uint16_t>(src[x * 2]) |
+                                (static_cast<uint16_t>(src[x * 2 + 1]) << 8);
+            if(px & 0x8000u) {
+                const uint8_t r5 = static_cast<uint8_t>((px >> 10) & 0x1Fu);
+                const uint8_t g5 = static_cast<uint8_t>((px >> 5) & 0x1Fu);
+                const uint8_t b5 = static_cast<uint8_t>(px & 0x1Fu);
+                dst[x * 4 + 0] = static_cast<uint8_t>((r5 << 3) | (r5 >> 2));
+                dst[x * 4 + 1] = static_cast<uint8_t>((g5 << 3) | (g5 >> 2));
+                dst[x * 4 + 2] = static_cast<uint8_t>((b5 << 3) | (b5 >> 2));
+                dst[x * 4 + 3] = 255u;
+            } else {
+                dst[x * 4 + 0] = 0u;
+                dst[x * 4 + 1] = 0u;
+                dst[x * 4 + 2] = 0u;
+                dst[x * 4 + 3] = 0u;
+            }
+        }
+    }
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, rgba.data(),
+        static_cast<CFIndex>(outSize));
+    if(!data) return nullptr;
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+    CFRelease(data);
+    if(!provider) return nullptr;
+    CGColorSpaceRef space = colorSpace
+        ? CGColorSpaceRetain(colorSpace) : CGColorSpaceCreateDeviceRGB();
+    CGImageRef image = CGImageCreate(width, height, 8, 32, outRowBytes, space,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big,
+        provider, nullptr, shouldInterpolate, intent);
+    CGColorSpaceRelease(space);
+    CGDataProviderRelease(provider);
+    return image;
+}
+
 void ReleaseDataProviderBacking(void *info, const void *, size_t) {
     std::unique_ptr<std::shared_ptr<DataProviderBacking>> owner(
         static_cast<std::shared_ptr<DataProviderBacking> *>(info));
     const auto backing = *owner;
     backing->releaseCalled.store(true, std::memory_order_release);
+    if(backing->provider) {
+        std::lock_guard<std::mutex> lock(dataProviderBackingsMutex);
+        auto it = dataProviderBackings.find(backing->provider);
+        if(it != dataProviderBackings.end() && it->second == backing) {
+            dataProviderBackings.erase(it);
+        }
+    }
     if(!backing->guestRelease) return;
     u32 arguments[] = {
         backing->guestInfo, backing->guestData, backing->guestSize,
@@ -830,10 +948,13 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             if(guestData) {
                 backing = new BitmapBacking();
                 backing->guestData = guestData;
+                backing->width = width;
                 backing->guestBytesPerRow = bytesPerRow;
                 backing->hostBytesPerRow = hostBytesPerRow;
                 backing->height = height;
                 backing->guestByteCount = byteCount;
+                backing->bitsPerComponent = SlotU32(call, 3);
+                backing->bitmapInfo = SlotU32(call, 6);
                 if(hostByteCount) {
                     backing->bytes = std::make_unique<uint8_t[]>(hostByteCount);
                     memset(backing->bytes.get(), 0, hostByteCount);
@@ -869,10 +990,13 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
                 backing = new BitmapBacking();
                 backing->ownsGuestData = true;
                 backing->guestData = 0;
+                backing->width = width;
                 backing->guestBytesPerRow = effectiveBpr;
                 backing->hostBytesPerRow = effectiveBpr;
                 backing->height = height;
                 backing->guestByteCount = effectiveByteCount;
+                backing->bitsPerComponent = SlotU32(call, 3);
+                backing->bitmapInfo = SlotU32(call, 6);
                 backing->bytes = std::make_unique<uint8_t[]>(effectiveByteCount);
                 memset(backing->bytes.get(), 0, effectiveByteCount);
                 hostData = backing->bytes.get();
@@ -939,6 +1063,7 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
             CGImageRef image = SlotHostObject<CGImageRef>(call, 5);
             if(!context || !image) return 0;
+            RefreshImageDataProvider(image);
             BitmapBacking *backing = FindBitmapBacking(context);
             SyncGuestToHostBitmapBacking(context, backing);
             if(opcode == LC32CoreGraphicsOpContextDrawTiledImage)
@@ -1092,6 +1217,12 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             if(!provider &&
                     !backing->releaseCalled.load(std::memory_order_acquire))
                 delete owner;
+            if(provider &&
+                    !backing->releaseCalled.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lock(dataProviderBackingsMutex);
+                backing->provider = provider;
+                dataProviderBackings[provider] = backing;
+            }
             return provider
                 ? LC32GuestObjectForOwnedHostObject(provider) : 0;
         }
@@ -1114,6 +1245,7 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
                 SlotHostObject<CGDataProviderRef>(call, 0);
             if(!provider ||
                CFGetTypeID(provider) != CGDataProviderGetTypeID()) return 0;
+            RefreshDataProviderBacking(provider);
             CFDataRef data = CGDataProviderCopyData(provider);
             return data ? LC32GuestObjectForOwnedHostObject(data) : 0;
         }
@@ -1273,6 +1405,7 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
                 }
             }
 
+            RefreshDataProviderBacking(provider);
             CGImageRef image = CGImageCreate(width, height,
                 bitsPerComponent, bitsPerPixel, bytesPerRow, space,
                 static_cast<CGBitmapInfo>(SlotU32(call, 6)), provider,
@@ -1312,6 +1445,7 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
                 return 0;
             }
 
+            RefreshDataProviderBacking(provider);
             CGImageRef mask = CGImageMaskCreate(width, height,
                 bitsPerComponent, bitsPerPixel, bytesPerRow, provider,
                 decode, shouldInterpolate != 0);
@@ -1360,6 +1494,7 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             const auto intent = static_cast<CGColorRenderingIntent>(intentValue);
             const bool isJPEG = static_cast<LC32CoreGraphicsOpcode>(opcode) ==
                 LC32CoreGraphicsOpImageCreateWithJPEGDataProvider;
+            RefreshDataProviderBacking(provider);
 
             if(!guestDecode) {
                 CGImageRef image = isJPEG
@@ -1621,7 +1756,18 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             if(!RequireCoreGraphicsSlots(call, 1)) return 0;
             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
             if(!context) return 0;
-            SyncGuestToHostBitmapBacking(context, FindBitmapBacking(context));
+            BitmapBacking *backing = FindBitmapBacking(context);
+            SyncGuestToHostBitmapBacking(context, backing);
+            if(backing && backing->bytes && backing->bitsPerComponent == 5) {
+                CGImageRef alphaImage = CreateArgb1555AlphaPreservingImageIfMixed(
+                    backing->bytes.get(), backing->width, backing->height,
+                    backing->hostBytesPerRow, backing->bitsPerComponent,
+                    backing->bitmapInfo, CGBitmapContextGetColorSpace(context),
+                    kCGRenderingIntentDefault, false);
+                if(alphaImage) {
+                    return LC32GuestObjectForOwnedHostObject(alphaImage);
+                }
+            }
             CGImageRef image = CGBitmapContextCreateImage(context);
             return image ? LC32GuestObjectForOwnedHostObject(image) : 0;
         }
@@ -1986,6 +2132,7 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
             CGImageRef mask = SlotHostObject<CGImageRef>(call, 5);
             if(!context || !mask) return 0;
+            RefreshImageDataProvider(mask);
             CGContextClipToMask(context, SlotRect(call, 1), mask);
             return 1;
         }

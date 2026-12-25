@@ -6,6 +6,7 @@
 
 #include <dlfcn.h>
 #include <objc/message.h>
+#include <objc/runtime.h>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -1389,7 +1390,172 @@ OSStatus EnsureNativeAudioSessionInitialized() {
 
 id SharedAVAudioSession();
 
+std::mutex gAudioSessionBridgeMutex;
+uint32_t gLegacyAudioSessionCategory = 0x736F6C6Fu; /* 'solo' */
+NSUInteger gLegacyAudioSessionOptions = 0;
+
+std::mutex gActiveAudioPlayersMutex;
+NSHashTable *gActiveAudioPlayers = nil;
+BOOL (*gOriginalAVAudioPlayerPlay)(id, SEL) = nullptr;
+BOOL (*gOriginalAVAudioPlayerPlayAtTime)(id, SEL, NSTimeInterval) = nullptr;
+
+bool HasHostMicrophoneUsageDescription() {
+    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+    id description = info[@"NSMicrophoneUsageDescription"];
+    if([description isKindOfClass:NSString.class] &&
+       [(NSString *)description length] > 0) {
+        return true;
+    }
+    id localized = [NSBundle.mainBundle
+        objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"];
+    return [localized isKindOfClass:NSString.class] &&
+           [(NSString *)localized length] > 0;
+}
+
+void RecordActiveAVAudioPlayer(id player) {
+    if(!player) return;
+    std::lock_guard<std::mutex> lock(gActiveAudioPlayersMutex);
+    if(!gActiveAudioPlayers) {
+        gActiveAudioPlayers = [[NSHashTable alloc]
+            initWithOptions:(NSPointerFunctionsWeakMemory |
+                             NSPointerFunctionsObjectPointerPersonality)
+                   capacity:16];
+    }
+    [gActiveAudioPlayers addObject:player];
+}
+
+BOOL TrackedAVAudioPlayerPlay(id self, SEL _cmd) {
+    RecordActiveAVAudioPlayer(self);
+    return gOriginalAVAudioPlayerPlay
+        ? gOriginalAVAudioPlayerPlay(self, _cmd) : NO;
+}
+
+BOOL TrackedAVAudioPlayerPlayAtTime(id self, SEL _cmd, NSTimeInterval time) {
+    RecordActiveAVAudioPlayer(self);
+    return gOriginalAVAudioPlayerPlayAtTime
+        ? gOriginalAVAudioPlayerPlayAtTime(self, _cmd, time) : NO;
+}
+
+void EnsureAVAudioPlayerTrackingInstalled() {
+    static std::atomic<bool> installed{false};
+    if(installed.load(std::memory_order_acquire)) return;
+    Class cls = NSClassFromString(@"AVAudioPlayer");
+    if(!cls) return;
+    std::lock_guard<std::mutex> lock(gActiveAudioPlayersMutex);
+    if(installed.load(std::memory_order_relaxed)) return;
+    Method playMethod = class_getInstanceMethod(cls, sel_registerName("play"));
+    if(playMethod) {
+        gOriginalAVAudioPlayerPlay = reinterpret_cast<BOOL (*)(id, SEL)>(
+            method_getImplementation(playMethod));
+        method_setImplementation(playMethod,
+            reinterpret_cast<IMP>(TrackedAVAudioPlayerPlay));
+    }
+    Method playAtTimeMethod =
+        class_getInstanceMethod(cls, sel_registerName("playAtTime:"));
+    if(playAtTimeMethod) {
+        gOriginalAVAudioPlayerPlayAtTime =
+            reinterpret_cast<BOOL (*)(id, SEL, NSTimeInterval)>(
+                method_getImplementation(playAtTimeMethod));
+        method_setImplementation(playAtTimeMethod,
+            reinterpret_cast<IMP>(TrackedAVAudioPlayerPlayAtTime));
+    }
+    installed.store(true, std::memory_order_release);
+}
+
+void StopActiveGuestAudioPlayers() {
+    NSArray *snapshot = nil;
+    {
+        std::lock_guard<std::mutex> lock(gActiveAudioPlayersMutex);
+        if(gActiveAudioPlayers) {
+            snapshot = [gActiveAudioPlayers allObjects];
+            [gActiveAudioPlayers removeAllObjects];
+        }
+    }
+    SEL isPlayingSel = sel_registerName("isPlaying");
+    SEL stopSel = sel_registerName("stop");
+    for(id player in snapshot) {
+        if([player respondsToSelector:isPlayingSel] &&
+           [player respondsToSelector:stopSel]) {
+            const BOOL playing =
+                reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(
+                    player, isPlayingSel);
+            if(playing) {
+                reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(
+                    player, stopSel);
+            }
+        }
+    }
+}
+
+NSString *AVCategoryForLegacyCategory(uint32_t category, bool *needsMic) {
+    if(needsMic) *needsMic = false;
+    switch(category) {
+        case 0x616D6269u: /* 'ambi' AmbientSound */
+            return @"AVAudioSessionCategoryAmbient";
+        case 0x736F6C6Fu: /* 'solo' SoloAmbientSound */
+            return @"AVAudioSessionCategorySoloAmbient";
+        case 0x6D656469u: /* 'medi' MediaPlayback */
+            return @"AVAudioSessionCategoryPlayback";
+        case 0x72656361u: /* 'reca' RecordAudio */
+            if(needsMic) *needsMic = true;
+            return @"AVAudioSessionCategoryRecord";
+        case 0x706C6172u: /* 'plar' PlayAndRecord */
+            if(needsMic) *needsMic = true;
+            return @"AVAudioSessionCategoryPlayAndRecord";
+        case 0x6D707274u: /* 'mprt' MultiRoute */
+            return @"AVAudioSessionCategoryMultiRoute";
+        case 0x61707263u: /* 'aprc' AudioProcessing */
+            return @"AVAudioSessionCategoryAmbient";
+        default:
+            return nil;
+    }
+}
+
+OSStatus ApplyBridgedAVAudioSessionCategory() {
+    id session = SharedAVAudioSession();
+    if(!session) return kAudioSessionUnsupportedPropertyError;
+    uint32_t legacyCategory = 0;
+    NSUInteger options = 0;
+    {
+        std::lock_guard<std::mutex> lock(gAudioSessionBridgeMutex);
+        legacyCategory = gLegacyAudioSessionCategory;
+        options = gLegacyAudioSessionOptions;
+    }
+    bool needsMic = false;
+    NSString *category = AVCategoryForLegacyCategory(legacyCategory, &needsMic);
+    if(!category) return noErr;
+    if(needsMic && !HasHostMicrophoneUsageDescription()) {
+        // Avoid TCC crash when the host bundle lacks NSMicrophoneUsageDescription.
+        if(legacyCategory == 0x706C6172u /* 'plar' */) {
+            category = @"AVAudioSessionCategoryPlayback";
+        } else {
+            return noErr;
+        }
+    }
+    SEL setCatOptsSel = sel_registerName("setCategory:withOptions:error:");
+    SEL setCatSel = sel_registerName("setCategory:error:");
+    NSError *error = nil;
+    BOOL ok = NO;
+    if([session respondsToSelector:setCatOptsSel]) {
+        ok = reinterpret_cast<BOOL (*)(id, SEL, NSString *, NSUInteger, NSError **)>(
+            objc_msgSend)(session, setCatOptsSel, category, options, &error);
+    } else if([session respondsToSelector:setCatSel]) {
+        ok = reinterpret_cast<BOOL (*)(id, SEL, NSString *, NSError **)>(
+            objc_msgSend)(session, setCatSel, category, &error);
+    } else {
+        return kAudioSessionUnsupportedPropertyError;
+    }
+    return ok ? noErr : (error ? static_cast<OSStatus>(error.code)
+                               : kAudioSessionUnspecifiedError);
+}
+
 OSStatus SetNativeAudioSessionActive(BOOL active) {
+    EnsureAVAudioPlayerTrackingInstalled();
+    if(!active) {
+        // Stop active guest AVAudioPlayer instances before deactivating
+        // the shared session (avoids Dungeon Defenders 2 deactivation failure).
+        StopActiveGuestAudioPlayers();
+    }
     id session = SharedAVAudioSession();
     SEL selector = sel_registerName("setActive:error:");
     if(session && [session respondsToSelector:selector]) {
@@ -1461,6 +1627,56 @@ OSStatus DispatchAudioSessionSetProperty(
         otherMixableAudioShouldDuck.store(duck ? 1u : 0u,
             std::memory_order_relaxed);
         return noErr;
+    }
+
+    // Bridge legacy AudioSession category/route properties to AVAudioSession.
+    if(property == 0x61636174u /* 'acat' AudioCategory */) {
+        if(dataSize != sizeof(UInt32))
+            return kAudioSessionBadPropertySizeError;
+        UInt32 category = 0;
+        memcpy(&category, bytes.data(), sizeof(category));
+        {
+            std::lock_guard<std::mutex> lock(gAudioSessionBridgeMutex);
+            gLegacyAudioSessionCategory = category;
+        }
+        return ApplyBridgedAVAudioSessionCategory();
+    }
+    if(property == 0x6F767264u /* 'ovrd' OverrideAudioRoute */) {
+        if(dataSize != sizeof(UInt32))
+            return kAudioSessionBadPropertySizeError;
+        UInt32 route = 0;
+        memcpy(&route, bytes.data(), sizeof(route));
+        id session = SharedAVAudioSession();
+        SEL overrideSel = sel_registerName("overrideOutputAudioPort:error:");
+        if(session && [session respondsToSelector:overrideSel]) {
+            const NSUInteger portOverride = (route == 0x73706B72u /* 'spkr' */)
+                ? 0x73706B72u /* AVAudioSessionPortOverrideSpeaker */ : 0u;
+            NSError *error = nil;
+            const BOOL ok =
+                reinterpret_cast<BOOL (*)(id, SEL, NSUInteger, NSError **)>(
+                    objc_msgSend)(session, overrideSel, portOverride, &error);
+            if(ok) return noErr;
+            return noErr;
+        }
+        return noErr;
+    }
+    if(property == 0x6373706Bu /* 'cspk' OverrideCategoryDefaultToSpeaker */ ||
+       property == 0x636D6978u /* 'cmix' OverrideCategoryMixWithOthers */ ||
+       property == 0x63626C75u /* 'cblu' OverrideCategoryEnableBluetoothInput */) {
+        if(dataSize != sizeof(UInt32))
+            return kAudioSessionBadPropertySizeError;
+        UInt32 enabled = 0;
+        memcpy(&enabled, bytes.data(), sizeof(enabled));
+        NSUInteger flag = 0;
+        if(property == 0x636D6978u) flag = 1u;      /* MixWithOthers */
+        else if(property == 0x63626C75u) flag = 4u; /* AllowBluetooth */
+        else if(property == 0x6373706Bu) flag = 8u; /* DefaultToSpeaker */
+        {
+            std::lock_guard<std::mutex> lock(gAudioSessionBridgeMutex);
+            if(enabled) gLegacyAudioSessionOptions |= flag;
+            else gLegacyAudioSessionOptions &= ~flag;
+        }
+        return ApplyBridgedAVAudioSessionCategory();
     }
 
     const OSStatus initializationStatus =
@@ -3806,19 +4022,56 @@ OSStatus DispatchExtAudioFileRead(const LC32AudioToolboxCall &call) {
             ? storage[index].data() : nullptr;
     }
 
-    UInt32 returnedFrames = frameCount;
-    OSStatus status;
+    std::vector<u32> writtenBytes(bufferCount, 0);
+    UInt32 totalFramesRead = 0;
+    OSStatus status = noErr;
     {
         std::lock_guard<std::mutex> lock(entry->mutex);
         if(!entry->file) return kAudio_ParamError;
-        status = ExtAudioFileRead(entry->file, &returnedFrames, hostList);
+        // Compressed codecs can return short reads before EOF; loop until the
+        // requested frame count is filled, EOF (0), buffer full, or error.
+        while(totalFramesRead < frameCount) {
+            bool bufferFull = false;
+            for(u32 index = 0; index < bufferCount; ++index) {
+                const u32 cap = guestBuffers[index].byteSize;
+                const u32 used = writtenBytes[index];
+                if(cap && used >= cap) {
+                    bufferFull = true;
+                    break;
+                }
+                const u32 remaining = cap - used;
+                hostList->mBuffers[index].mNumberChannels =
+                    guestBuffers[index].channels;
+                hostList->mBuffers[index].mDataByteSize = remaining;
+                hostList->mBuffers[index].mData = remaining
+                    ? (storage[index].data() + used) : nullptr;
+            }
+            if(bufferFull) break;
+            UInt32 ioFrames = frameCount - totalFramesRead;
+            status = ExtAudioFileRead(entry->file, &ioFrames, hostList);
+            if(status != noErr || ioFrames == 0) break;
+            bool overflow = false;
+            for(u32 index = 0; index < bufferCount; ++index) {
+                const u32 remaining =
+                    guestBuffers[index].byteSize - writtenBytes[index];
+                const u32 chunkBytes = hostList->mBuffers[index].mDataByteSize;
+                if(chunkBytes > remaining) {
+                    overflow = true;
+                    break;
+                }
+                writtenBytes[index] += chunkBytes;
+            }
+            if(overflow) {
+                status = kAudio_ParamError;
+                break;
+            }
+            totalFramesRead += ioFrames;
+        }
     }
-    if(!WriteGuestU32(SlotU32(call, 1), returnedFrames))
+    if(!WriteGuestU32(SlotU32(call, 1), totalFramesRead))
         return kAudio_ParamError;
     for(u32 index = 0; index < bufferCount; ++index) {
-        const u32 returnedBytes = hostList->mBuffers[index].mDataByteSize;
-        if(returnedBytes > guestBuffers[index].byteSize)
-            return kAudio_ParamError;
+        const u32 returnedBytes = writtenBytes[index];
         const u32 guestBufferAddress = static_cast<u32>(
             guestBuffersAddress + index * sizeof(GuestAudioBuffer));
         if(!WriteGuestU32(guestBufferAddress + offsetof(GuestAudioBuffer, byteSize),

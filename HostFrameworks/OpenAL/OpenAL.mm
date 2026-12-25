@@ -10,11 +10,13 @@
 #include <cfloat>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -47,8 +49,150 @@ std::mutex gHandleMutex;
 std::vector<HandleEntry> gHandles;
 std::unordered_map<void *, uint32_t> gDeviceTokens;
 std::unordered_map<void *, uint32_t> gContextTokens;
+constexpr ALenum kAlFormatMonoIma4 = 0x1300u;
+constexpr ALenum kAlFormatStereoIma4 = 0x1301u;
+constexpr size_t kIma4PacketBytes = 34u;
+constexpr size_t kIma4SamplesPerPacket = 64u;
+
+static bool DecodeAppleIma4Packet(const uint8_t *packet,
+                                  int16_t *outSamples,
+                                  size_t outStride) {
+    static constexpr int kStepTable[89] = {
+            7,     8,     9,    10,    11,    12,    13,    14,    16,    17,
+           19,    21,    23,    25,    28,    31,    34,    37,    41,    45,
+           50,    55,    60,    66,    73,    80,    88,    97,   107,   118,
+          130,   143,   157,   173,   190,   209,   230,   253,   279,   307,
+          337,   371,   408,   449,   494,   544,   598,   658,   724,   796,
+          876,   963,  1060,  1166,  1282,  1411,  1552,  1707,  1878,  2066,
+         2272,  2499,  2749,  3024,  3327,  3660,  4026,  4428,  4871,  5358,
+         5894,  6484,  7132,  7845,  8630,  9493, 10442, 11487, 12635, 13899,
+        15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+    };
+    static constexpr int kIndexTable[16] = {
+        -1, -1, -1, -1, 2, 4, 6, 8,
+        -1, -1, -1, -1, 2, 4, 6, 8
+    };
+    const uint16_t header = (static_cast<uint16_t>(packet[0]) << 8) |
+                             static_cast<uint16_t>(packet[1]);
+    int predictor = static_cast<int>(static_cast<int16_t>(header & 0xFF80u));
+    int stepIndex = static_cast<int>(header & 0x007Fu);
+    if(stepIndex > 88) stepIndex = 88;
+    size_t outIdx = 0;
+    for(size_t i = 2u; i < kIma4PacketBytes; ++i) {
+        const uint8_t byte = packet[i];
+        for(int n = 0; n < 2; ++n) {
+            const int nibble = (n == 0) ? (byte & 0x0Fu) : (byte >> 4);
+            const int step = kStepTable[stepIndex];
+            int diff = step >> 3;
+            if(nibble & 1) diff += step >> 2;
+            if(nibble & 2) diff += step >> 1;
+            if(nibble & 4) diff += step;
+            if(nibble & 8) predictor -= diff;
+            else predictor += diff;
+            if(predictor > 32767) predictor = 32767;
+            else if(predictor < -32768) predictor = -32768;
+            stepIndex += kIndexTable[nibble];
+            if(stepIndex < 0) stepIndex = 0;
+            else if(stepIndex > 88) stepIndex = 88;
+            outSamples[outIdx * outStride] = static_cast<int16_t>(predictor);
+            ++outIdx;
+        }
+    }
+    return true;
+}
+
+static bool DecodeAppleIma4ToPcm16(const uint8_t *data, size_t size,
+                                   bool stereo,
+                                   std::vector<int16_t> &outPcm) {
+    const size_t channels = stereo ? 2u : 1u;
+    const size_t blockBytes = kIma4PacketBytes * channels;
+    if(size % blockBytes != 0) return false;
+    const size_t packetGroups = size / blockBytes;
+    const size_t totalSamples = packetGroups * kIma4SamplesPerPacket * channels;
+    outPcm.resize(totalSamples);
+    for(size_t g = 0; g < packetGroups; ++g) {
+        const uint8_t *src = data + g * blockBytes;
+        int16_t *dst = outPcm.data() + g * kIma4SamplesPerPacket * channels;
+        if(stereo) {
+            DecodeAppleIma4Packet(src, dst, 2u);
+            DecodeAppleIma4Packet(src + kIma4PacketBytes, dst + 1u, 2u);
+        } else {
+            DecodeAppleIma4Packet(src, dst, 1u);
+        }
+    }
+    return true;
+}
+
 std::atomic<uint32_t> gSilentCurrentContextToken{0};
 std::atomic<double> gFallbackMixerOutputRate{44100.0};
+std::atomic<ALint> gFallbackRenderingQuality{1};
+std::atomic<ALint> gFallbackMaxiumumBusses{128};
+
+std::mutex gASAMutex;
+std::unordered_map<uint64_t, std::vector<uint8_t>> gASASourceProperties;
+std::unordered_map<uint32_t, std::vector<uint8_t>> gASAListenerProperties;
+
+struct SourceNotificationSub {
+    uint32_t contextToken = 0;
+    ALuint sid = 0;
+    ALuint notificationID = 0;
+    uint32_t guestProc = 0;
+    uint32_t guestUserData = 0;
+    ALint lastState = AL_INITIAL;
+    ALint lastProcessed = 0;
+};
+
+struct FiredSourceNotification {
+    ALuint sid = 0;
+    ALuint notificationID = 0;
+    uint32_t guestProc = 0;
+    uint32_t guestUserData = 0;
+};
+
+std::mutex gNotificationMutex;
+std::condition_variable gNotificationCV;
+std::vector<SourceNotificationSub> gNotificationSubs;
+bool gNotificationThreadStarted = false;
+
+static void DeliverGuestSourceNotification(
+        const FiredSourceNotification &note) {
+    if(!note.guestProc) return;
+    LC32GuestBlockCallbackDescriptor descriptor = {};
+    descriptor.kind = LC32GuestBlockCallbackKindFunction;
+    descriptor.guestInvoke = note.guestProc;
+    descriptor.argumentCount = 3;
+    descriptor.resultKind = LC32GuestBlockValueVoid;
+    descriptor.arguments[0].kind = LC32GuestBlockValueUnsigned32;
+    descriptor.arguments[0].value = note.sid;
+    descriptor.arguments[1].kind = LC32GuestBlockValueUnsigned32;
+    descriptor.arguments[1].value = note.notificationID;
+    descriptor.arguments[2].kind = LC32GuestBlockValueUnsigned32;
+    descriptor.arguments[2].value = note.guestUserData;
+    (void)Dynarmic_submit_guest_function_callback(&descriptor);
+}
+
+static void EnsureNotificationThreadStartedLocked();
+static void SourceNotificationPollLoop();
+
+static void RemoveNotificationsForSource(uint32_t contextToken, ALuint sid) {
+    std::lock_guard<std::mutex> lock(gNotificationMutex);
+    gNotificationSubs.erase(
+        std::remove_if(gNotificationSubs.begin(), gNotificationSubs.end(),
+            [contextToken, sid](const SourceNotificationSub &s) {
+                return s.contextToken == contextToken && s.sid == sid;
+            }),
+        gNotificationSubs.end());
+}
+
+static void RemoveNotificationsForContext(uint32_t contextToken) {
+    std::lock_guard<std::mutex> lock(gNotificationMutex);
+    gNotificationSubs.erase(
+        std::remove_if(gNotificationSubs.begin(), gNotificationSubs.end(),
+            [contextToken](const SourceNotificationSub &s) {
+                return s.contextToken == contextToken;
+            }),
+        gNotificationSubs.end());
+}
 
 static bool HasMicrophoneUsageDescription() {
     NSDictionary *info = NSBundle.mainBundle.infoDictionary;
@@ -381,6 +525,96 @@ static ALCcontext *ContextForToken(uint32_t token, bool *valid) {
 
 #include "SilentContext.h"
 
+static void SourceNotificationPollLoop() {
+    while(true) {
+        std::vector<SourceNotificationSub> snapshot;
+        {
+            std::unique_lock<std::mutex> lock(gNotificationMutex);
+            gNotificationCV.wait_for(lock, std::chrono::milliseconds(20), [] {
+                return !gNotificationSubs.empty();
+            });
+            if(gNotificationSubs.empty()) continue;
+            snapshot = gNotificationSubs;
+        }
+
+        std::vector<FiredSourceNotification> fired;
+        const bool silent = UseSilentSimulatorContext();
+        const double now = silent ? SilentNow() : 0.0;
+        for(auto &sub : snapshot) {
+            ALint curState = sub.lastState;
+            ALint curProcessed = sub.lastProcessed;
+            bool ok = false;
+            if(silent) {
+                std::lock_guard<std::mutex> lock(gSilentMutex);
+                auto cit = gSilentContexts.find(sub.contextToken);
+                if(cit != gSilentContexts.end()) {
+                    auto &ctx = cit->second;
+                    auto sit = ctx.sources.find(sub.sid);
+                    auto dit = gSilentDevices.find(ctx.device);
+                    if(sit != ctx.sources.end() && dit != gSilentDevices.end()) {
+                        AdvanceSilentSource(sit->second, dit->second, now,
+                                            ctx.suspended);
+                        curState = sit->second.state;
+                        curProcessed = sit->second.looping()
+                            ? 0 : static_cast<ALint>(sit->second.cursor);
+                        ok = true;
+                    }
+                }
+            } else if(alcGetCurrentContext() != nullptr) {
+                alGetSourcei(sub.sid, AL_SOURCE_STATE, &curState);
+                alGetSourcei(sub.sid, AL_BUFFERS_PROCESSED, &curProcessed);
+                ok = true;
+            }
+            if(!ok) continue;
+            bool shouldFire = false;
+            if(sub.notificationID == AL_SOURCE_STATE &&
+               curState != sub.lastState) {
+                shouldFire = true;
+            } else if(sub.notificationID == AL_BUFFERS_PROCESSED &&
+                      curProcessed > sub.lastProcessed) {
+                shouldFire = true;
+            } else if(sub.notificationID == 0x9000u /* AL_QUEUE_HAS_LOOPED */ &&
+                      curState == AL_PLAYING &&
+                      curProcessed < sub.lastProcessed) {
+                shouldFire = true;
+            }
+            if(shouldFire) {
+                fired.push_back({sub.sid, sub.notificationID,
+                                 sub.guestProc, sub.guestUserData});
+            }
+            sub.lastState = curState;
+            sub.lastProcessed = curProcessed;
+        }
+
+        if(!snapshot.empty()) {
+            std::lock_guard<std::mutex> lock(gNotificationMutex);
+            for(auto &live : gNotificationSubs) {
+                for(const auto &updated : snapshot) {
+                    if(live.contextToken == updated.contextToken &&
+                       live.sid == updated.sid &&
+                       live.notificationID == updated.notificationID &&
+                       live.guestProc == updated.guestProc &&
+                       live.guestUserData == updated.guestUserData) {
+                        live.lastState = updated.lastState;
+                        live.lastProcessed = updated.lastProcessed;
+                        break;
+                    }
+                }
+            }
+        }
+
+        for(const auto &note : fired) {
+            DeliverGuestSourceNotification(note);
+        }
+    }
+}
+
+static void EnsureNotificationThreadStartedLocked() {
+    if(gNotificationThreadStarted) return;
+    gNotificationThreadStarted = true;
+    std::thread(SourceNotificationPollLoop).detach();
+}
+
 } // namespace
 
 extern "C" __attribute__((visibility("default")))
@@ -393,7 +627,19 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
     bool valid = false;
 
     if(UseSilentSimulatorContext() && opcode > LC32_OPENAL_OP_INVALID &&
-       opcode < LC32_OPENAL_OP_alcCreateContext) {
+       opcode < LC32_OPENAL_OP_alcCreateContext &&
+       opcode != LC32_OPENAL_OP_alSourceAddNotification &&
+       opcode != LC32_OPENAL_OP_alSourceRemoveNotification) {
+        if(opcode == LC32_OPENAL_OP_alDeleteSources) {
+            const uint32_t ctxToken = gSilentCurrentContextToken.load();
+            const ALsizei count = static_cast<ALsizei>(w[0]);
+            std::vector<ALuint> deleted;
+            if(count > 0 && ReadGuestArray(w[1], count, &deleted)) {
+                for(ALuint sid : deleted) {
+                    RemoveNotificationsForSource(ctxToken, sid);
+                }
+            }
+        }
         return DispatchSilentAL(opcode, packet) &&
             WriteGuest(guestPacket, &packet, sizeof(packet)) ? 1u : 0u;
     }
@@ -560,6 +806,10 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
             const ALsizei count = static_cast<ALsizei>(w[0]);
             std::vector<ALuint> sources;
             if (!ReadGuestArray(w[1], count, &sources)) return 0;
+            for (ALuint sid : sources) {
+                RemoveNotificationsForSource(
+                    gSilentCurrentContextToken.load(), sid);
+            }
             alDeleteSources(count, sources.data());
             break;
         }
@@ -714,14 +964,29 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
             w[0] = alIsBuffer(static_cast<ALuint>(w[0]));
             break;
         case LC32_OPENAL_OP_alBufferData: {
+            const ALenum format = static_cast<ALenum>(w[1]);
             const ALsizei size = static_cast<ALsizei>(w[3]);
+            const ALsizei freq = static_cast<ALsizei>(w[4]);
             size_t byteCount = 0;
             if (!TransferSize<uint8_t>(size, &byteCount)) return 0;
             std::vector<uint8_t> bytes;
             if (!ReadGuestArray(w[2], size, &bytes)) return 0;
-            alBufferData(static_cast<ALuint>(w[0]),
-                         static_cast<ALenum>(w[1]), bytes.data(), size,
-                         static_cast<ALsizei>(w[4]));
+            if (format == kAlFormatMonoIma4 || format == kAlFormatStereoIma4) {
+                const bool stereo = (format == kAlFormatStereoIma4);
+                std::vector<int16_t> pcm;
+                if (!DecodeAppleIma4ToPcm16(bytes.data(), bytes.size(),
+                                            stereo, pcm)) {
+                    break;
+                }
+                const ALsizei pcmBytes =
+                    static_cast<ALsizei>(pcm.size() * sizeof(int16_t));
+                alBufferData(static_cast<ALuint>(w[0]),
+                             stereo ? AL_FORMAT_STEREO16 : AL_FORMAT_MONO16,
+                             pcm.data(), pcmBytes, freq);
+            } else {
+                alBufferData(static_cast<ALuint>(w[0]), format,
+                             bytes.data(), size, freq);
+            }
             break;
         }
         case LC32_OPENAL_OP_alBufferf:
@@ -874,6 +1139,7 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
             const uint32_t token = w[0];
             ALCcontext *context = ContextForToken(token, &valid);
             if (valid && context != nullptr) {
+                RemoveNotificationsForContext(token);
                 if(UseSilentSimulatorContext()) {
                     std::lock_guard<std::mutex> lock(gSilentMutex);
                     gSilentContexts.erase(token);
@@ -1102,6 +1368,250 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
             std::memcpy(&bits, &rate, sizeof(bits));
             w[0] = static_cast<uint32_t>(bits & 0xffffffffu);
             w[1] = static_cast<uint32_t>(bits >> 32);
+            break;
+        }
+        case LC32_OPENAL_OP_alcMacOSXRenderingQuality: {
+            const ALint value = static_cast<ALint>(w[0]);
+            gFallbackRenderingQuality.store(value, std::memory_order_release);
+            if (!UseSilentSimulatorContext()) {
+                using Proc = ALvoid (*)(ALint);
+                auto proc = reinterpret_cast<Proc>(
+                    alcGetProcAddress(nullptr, "alcMacOSXRenderingQuality"));
+                if (!proc) {
+                    proc = reinterpret_cast<Proc>(
+                        dlsym(RTLD_DEFAULT, "alcMacOSXRenderingQuality"));
+                }
+                if (proc) proc(value);
+            }
+            break;
+        }
+        case LC32_OPENAL_OP_alcMacOSXGetRenderingQuality: {
+            ALint value = gFallbackRenderingQuality.load(std::memory_order_acquire);
+            if (!UseSilentSimulatorContext()) {
+                using Proc = ALint (*)();
+                auto proc = reinterpret_cast<Proc>(
+                    alcGetProcAddress(nullptr, "alcMacOSXGetRenderingQuality"));
+                if (!proc) {
+                    proc = reinterpret_cast<Proc>(
+                        dlsym(RTLD_DEFAULT, "alcMacOSXGetRenderingQuality"));
+                }
+                if (proc) value = proc();
+            }
+            w[0] = static_cast<uint32_t>(value);
+            break;
+        }
+        case LC32_OPENAL_OP_alcMacOSXMixerMaxiumumBusses: {
+            const ALint value = static_cast<ALint>(w[0]);
+            gFallbackMaxiumumBusses.store(value, std::memory_order_release);
+            if (!UseSilentSimulatorContext()) {
+                using Proc = ALvoid (*)(const ALint);
+                auto proc = reinterpret_cast<Proc>(
+                    alcGetProcAddress(nullptr, "alcMacOSXMixerMaxiumumBusses"));
+                if (!proc) {
+                    proc = reinterpret_cast<Proc>(
+                        dlsym(RTLD_DEFAULT, "alcMacOSXMixerMaxiumumBusses"));
+                }
+                if (proc) proc(value);
+            }
+            break;
+        }
+        case LC32_OPENAL_OP_alcMacOSXGetMixerMaxiumumBusses: {
+            ALint value = gFallbackMaxiumumBusses.load(std::memory_order_acquire);
+            if (!UseSilentSimulatorContext()) {
+                using Proc = ALint (*)();
+                auto proc = reinterpret_cast<Proc>(
+                    alcGetProcAddress(nullptr, "alcMacOSXGetMixerMaxiumumBusses"));
+                if (!proc) {
+                    proc = reinterpret_cast<Proc>(
+                        dlsym(RTLD_DEFAULT, "alcMacOSXGetMixerMaxiumumBusses"));
+                }
+                if (proc) value = proc();
+            }
+            w[0] = static_cast<uint32_t>(value);
+            break;
+        }
+        case LC32_OPENAL_OP_alcASASetSource:
+        case LC32_OPENAL_OP_alcASASetListener: {
+            const bool isSource = (opcode == LC32_OPENAL_OP_alcASASetSource);
+            const ALuint prop = w[0];
+            const ALuint source = isSource ? w[1] : 0u;
+            const uint32_t dataAddr = isSource ? w[2] : w[1];
+            const ALuint dataSize = isSource ? w[3] : w[2];
+            if (dataSize > kMaxGuestTransfer || (dataSize && !dataAddr)) {
+                w[0] = AL_INVALID_VALUE;
+                break;
+            }
+            std::vector<uint8_t> bytes(dataSize);
+            if (dataSize && !ReadGuest(dataAddr, bytes.data(), dataSize)) {
+                w[0] = AL_INVALID_VALUE;
+                break;
+            }
+            {
+                std::lock_guard<std::mutex> lock(gASAMutex);
+                if (isSource) {
+                    const uint64_t key =
+                        (static_cast<uint64_t>(source) << 32) | prop;
+                    gASASourceProperties[key] = bytes;
+                } else {
+                    gASAListenerProperties[prop] = bytes;
+                }
+            }
+            ALenum err = AL_NO_ERROR;
+            if (!UseSilentSimulatorContext()) {
+                if (isSource) {
+                    using Proc = ALenum (*)(ALuint, ALuint, ALvoid *, ALuint);
+                    auto proc = reinterpret_cast<Proc>(
+                        alcGetProcAddress(nullptr, "alcASASetSource"));
+                    if (!proc) proc = reinterpret_cast<Proc>(
+                        dlsym(RTLD_DEFAULT, "alcASASetSource"));
+                    if (proc) err = proc(prop, source,
+                        dataSize ? bytes.data() : nullptr, dataSize);
+                } else {
+                    using Proc = ALenum (*)(ALuint, ALvoid *, ALuint);
+                    auto proc = reinterpret_cast<Proc>(
+                        alcGetProcAddress(nullptr, "alcASASetListener"));
+                    if (!proc) proc = reinterpret_cast<Proc>(
+                        dlsym(RTLD_DEFAULT, "alcASASetListener"));
+                    if (proc) err = proc(prop,
+                        dataSize ? bytes.data() : nullptr, dataSize);
+                }
+            }
+            w[0] = static_cast<uint32_t>(err);
+            break;
+        }
+        case LC32_OPENAL_OP_alcASAGetSource:
+        case LC32_OPENAL_OP_alcASAGetListener: {
+            const bool isSource = (opcode == LC32_OPENAL_OP_alcASAGetSource);
+            const ALuint prop = w[0];
+            const ALuint source = isSource ? w[1] : 0u;
+            const uint32_t dataAddr = isSource ? w[2] : w[1];
+            const uint32_t sizeAddr = isSource ? w[3] : w[2];
+            if (!sizeAddr) {
+                w[0] = AL_INVALID_VALUE;
+                break;
+            }
+            ALuint dataSize = 0;
+            if (!ReadGuest(sizeAddr, &dataSize, sizeof(dataSize)) ||
+                dataSize > kMaxGuestTransfer) {
+                w[0] = AL_INVALID_VALUE;
+                break;
+            }
+            std::vector<uint8_t> bytes(dataSize);
+            bool handledByHost = false;
+            ALenum err = AL_NO_ERROR;
+            if (!UseSilentSimulatorContext()) {
+                if (isSource) {
+                    using Proc = ALenum (*)(ALuint, ALuint, ALvoid *, ALuint *);
+                    auto proc = reinterpret_cast<Proc>(
+                        alcGetProcAddress(nullptr, "alcASAGetSource"));
+                    if (!proc) proc = reinterpret_cast<Proc>(
+                        dlsym(RTLD_DEFAULT, "alcASAGetSource"));
+                    if (proc) {
+                        err = proc(prop, source,
+                            (dataSize && dataAddr) ? bytes.data() : nullptr,
+                            &dataSize);
+                        handledByHost = true;
+                    }
+                } else {
+                    using Proc = ALenum (*)(ALuint, ALvoid *, ALuint *);
+                    auto proc = reinterpret_cast<Proc>(
+                        alcGetProcAddress(nullptr, "alcASAGetListener"));
+                    if (!proc) proc = reinterpret_cast<Proc>(
+                        dlsym(RTLD_DEFAULT, "alcASAGetListener"));
+                    if (proc) {
+                        err = proc(prop,
+                            (dataSize && dataAddr) ? bytes.data() : nullptr,
+                            &dataSize);
+                        handledByHost = true;
+                    }
+                }
+            }
+            if (!handledByHost) {
+                std::lock_guard<std::mutex> lock(gASAMutex);
+                std::vector<uint8_t> *stored = nullptr;
+                if (isSource) {
+                    const uint64_t key =
+                        (static_cast<uint64_t>(source) << 32) | prop;
+                    auto it = gASASourceProperties.find(key);
+                    if (it != gASASourceProperties.end()) stored = &it->second;
+                } else {
+                    auto it = gASAListenerProperties.find(prop);
+                    if (it != gASAListenerProperties.end()) stored = &it->second;
+                }
+                if (stored) {
+                    const ALuint copyLen = std::min<ALuint>(
+                        dataSize, static_cast<ALuint>(stored->size()));
+                    if (copyLen) {
+                        std::memcpy(bytes.data(), stored->data(), copyLen);
+                    }
+                    dataSize = static_cast<ALuint>(stored->size());
+                } else {
+                    if (dataSize) std::memset(bytes.data(), 0, dataSize);
+                }
+            }
+            (void)WriteGuest(sizeAddr, &dataSize, sizeof(dataSize));
+            if (err == AL_NO_ERROR && dataAddr && dataSize &&
+                dataSize <= bytes.size()) {
+                (void)WriteGuest(dataAddr, bytes.data(), dataSize);
+            }
+            w[0] = static_cast<uint32_t>(err);
+            break;
+        }
+        case LC32_OPENAL_OP_alSourceAddNotification: {
+            const ALuint sid = w[0];
+            const ALuint notificationID = w[1];
+            const uint32_t guestProc = w[2];
+            const uint32_t guestUserData = w[3];
+            if (!guestProc) {
+                w[0] = AL_INVALID_VALUE;
+                break;
+            }
+            const uint32_t ctxToken = gSilentCurrentContextToken.load();
+            ALint initState = AL_INITIAL;
+            ALint initProcessed = 0;
+            if (UseSilentSimulatorContext()) {
+                std::lock_guard<std::mutex> lock(gSilentMutex);
+                auto cit = gSilentContexts.find(ctxToken);
+                if (cit != gSilentContexts.end()) {
+                    auto sit = cit->second.sources.find(sid);
+                    if (sit != cit->second.sources.end()) {
+                        initState = sit->second.state;
+                        initProcessed = sit->second.looping()
+                            ? 0 : static_cast<ALint>(sit->second.cursor);
+                    }
+                }
+            } else if (alcGetCurrentContext() != nullptr) {
+                alGetSourcei(sid, AL_SOURCE_STATE, &initState);
+                alGetSourcei(sid, AL_BUFFERS_PROCESSED, &initProcessed);
+            }
+            {
+                std::lock_guard<std::mutex> lock(gNotificationMutex);
+                gNotificationSubs.push_back({ctxToken, sid, notificationID,
+                    guestProc, guestUserData, initState, initProcessed});
+                EnsureNotificationThreadStartedLocked();
+            }
+            gNotificationCV.notify_one();
+            w[0] = AL_NO_ERROR;
+            break;
+        }
+        case LC32_OPENAL_OP_alSourceRemoveNotification: {
+            const ALuint sid = w[0];
+            const ALuint notificationID = w[1];
+            const uint32_t guestProc = w[2];
+            const uint32_t guestUserData = w[3];
+            const uint32_t ctxToken = gSilentCurrentContextToken.load();
+            std::lock_guard<std::mutex> lock(gNotificationMutex);
+            gNotificationSubs.erase(
+                std::remove_if(gNotificationSubs.begin(),
+                    gNotificationSubs.end(),
+                    [ctxToken, sid, notificationID, guestProc, guestUserData](
+                        const SourceNotificationSub &s) {
+                        return s.contextToken == ctxToken && s.sid == sid &&
+                               s.notificationID == notificationID &&
+                               s.guestProc == guestProc &&
+                               s.guestUserData == guestUserData;
+                    }),
+                gNotificationSubs.end());
             break;
         }
         default:

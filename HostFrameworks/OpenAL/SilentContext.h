@@ -5,8 +5,15 @@ using SilentProperties = std::unordered_map<ALenum, std::vector<double>>;
 
 struct SilentBuffer {
     ALint size = 0, frequency = 0, bits = 16, channels = 1;
+    bool ima4 = false;
     double duration() const {
-        return frequency ? double(size) / (double(frequency) * channels * (bits / 8.0)) : 0;
+        if(!frequency) return 0;
+        if(ima4) {
+            const double packetBytes = channels == 2 ? 68.0 : 34.0;
+            const double samples = (double(size) / packetBytes) * 64.0;
+            return samples / double(frequency);
+        }
+        return double(size) / (double(frequency) * channels * (bits / 8.0));
     }
 };
 struct SilentSource {
@@ -326,9 +333,15 @@ static bool DispatchSilentAL(uint32_t opcode, LC32OpenALPacket &packet) {
             auto it = d.buffers.find(w[0]);
             if(it == d.buffers.end()) { c.fail(AL_INVALID_NAME); break; }
             if(SilentBufferInUse(c.device, w[0])) { c.fail(AL_INVALID_OPERATION); break; }
-            const unsigned frameBytes = BytesPerCaptureSample(w[1]);
-            if(!frameBytes) { c.fail(AL_INVALID_ENUM); break; }
-            if(int32_t(w[3]) < 0 || w[3] > kMaxGuestTransfer || int32_t(w[4]) <= 0 || w[3] % frameBytes) { c.fail(AL_INVALID_VALUE); break; }
+            const ALenum fmt = static_cast<ALenum>(w[1]);
+            const bool isMonoIma4 = (fmt == kAlFormatMonoIma4);
+            const bool isStereoIma4 = (fmt == kAlFormatStereoIma4);
+            const bool isIma4 = isMonoIma4 || isStereoIma4;
+            const unsigned unitBytes = isIma4
+                ? (isStereoIma4 ? 68u : 34u)
+                : BytesPerCaptureSample(fmt);
+            if(!unitBytes) { c.fail(AL_INVALID_ENUM); break; }
+            if(int32_t(w[3]) < 0 || w[3] > kMaxGuestTransfer || int32_t(w[4]) <= 0 || w[3] % unitBytes) { c.fail(AL_INVALID_VALUE); break; }
             // Validate/copy guest storage in bounded pieces, but don't retain
             // PCM that a null renderer never consumes.
             char bytes[4096];
@@ -338,9 +351,12 @@ static bool DispatchSilentAL(uint32_t opcode, LC32OpenALPacket &packet) {
                 if(address + count > (UINT64_C(1) << 32) || !ReadGuest(address, bytes, count)) return false;
                 offset += count;
             }
-            it->second = {int32_t(w[3]), int32_t(w[4]),
-                (w[1] == AL_FORMAT_MONO8 || w[1] == AL_FORMAT_STEREO8) ? 8 : 16,
-                (w[1] == AL_FORMAT_MONO8 || w[1] == AL_FORMAT_MONO16) ? 1 : 2};
+            const ALint bits = isIma4 ? 16 :
+                ((fmt == AL_FORMAT_MONO8 || fmt == AL_FORMAT_STEREO8) ? 8 : 16);
+            const ALint channels = (fmt == AL_FORMAT_MONO8 ||
+                                    fmt == AL_FORMAT_MONO16 ||
+                                    isMonoIma4) ? 1 : 2;
+            it->second = {int32_t(w[3]), int32_t(w[4]), bits, channels, isIma4};
             break;
         }
         case LC32_OPENAL_OP_alSourceQueueBuffers:

@@ -207,7 +207,8 @@ static const char *const kLC32OpenALExtensions =
     "AL_EXT_STATIC_BUFFER AL_EXT_OFFSET AL_EXT_LINEAR_DISTANCE "
     "AL_EXT_EXPONENT_DISTANCE AL_EXT_IMA4 AL_EXT_SOURCE_NOTIFICATIONS";
 static const char *const kLC32OpenALCExtensions =
-    "ALC_EXT_STATIC_BUFFER ALC_EXT_MAC_OSX ALC_EXT_CAPTURE ALC_ENUMERATION_EXT";
+    "ALC_EXT_STATIC_BUFFER ALC_EXT_MAC_OSX ALC_EXT_ASA "
+    "ALC_EXT_CAPTURE ALC_ENUMERATION_EXT";
 
 static ALboolean LC32OpenALExtensionListContains(const char *list,
                                                  const char *name) {
@@ -357,6 +358,70 @@ ALdouble alcMacOSXGetMixerOutputRate(void) {
     return LC32OpenALDoubleResult(packet.words[0], packet.words[1]);
 }
 
+ALvoid alcMacOSXRenderingQuality(ALint value) {
+    LC32_OPENAL_PACKET();
+    packet.words[0] = LC32_OPENAL_WORD(value);
+    LC32_OPENAL_CALL(alcMacOSXRenderingQuality);
+}
+
+ALint alcMacOSXGetRenderingQuality(void) {
+    LC32_OPENAL_PACKET();
+    LC32_OPENAL_CALL(alcMacOSXGetRenderingQuality);
+    return (ALint)packet.words[0];
+}
+
+ALvoid alcMacOSXMixerMaxiumumBusses(const ALint value) {
+    LC32_OPENAL_PACKET();
+    packet.words[0] = LC32_OPENAL_WORD(value);
+    LC32_OPENAL_CALL(alcMacOSXMixerMaxiumumBusses);
+}
+
+ALint alcMacOSXGetMixerMaxiumumBusses(void) {
+    LC32_OPENAL_PACKET();
+    LC32_OPENAL_CALL(alcMacOSXGetMixerMaxiumumBusses);
+    return (ALint)packet.words[0];
+}
+
+ALenum alcASAGetSource(ALuint property, ALuint source,
+                       ALvoid *data, ALuint *dataSize) {
+    LC32_OPENAL_PACKET();
+    packet.words[0] = LC32_OPENAL_WORD(property);
+    packet.words[1] = LC32_OPENAL_WORD(source);
+    packet.words[2] = LC32_OPENAL_PTR(data);
+    packet.words[3] = LC32_OPENAL_PTR(dataSize);
+    LC32_OPENAL_CALL(alcASAGetSource);
+    return (ALenum)packet.words[0];
+}
+
+ALenum alcASASetSource(ALuint property, ALuint source,
+                       ALvoid *data, ALuint dataSize) {
+    LC32_OPENAL_PACKET();
+    packet.words[0] = LC32_OPENAL_WORD(property);
+    packet.words[1] = LC32_OPENAL_WORD(source);
+    packet.words[2] = LC32_OPENAL_PTR(data);
+    packet.words[3] = LC32_OPENAL_WORD(dataSize);
+    LC32_OPENAL_CALL(alcASASetSource);
+    return (ALenum)packet.words[0];
+}
+
+ALenum alcASAGetListener(ALuint property, ALvoid *data, ALuint *dataSize) {
+    LC32_OPENAL_PACKET();
+    packet.words[0] = LC32_OPENAL_WORD(property);
+    packet.words[1] = LC32_OPENAL_PTR(data);
+    packet.words[2] = LC32_OPENAL_PTR(dataSize);
+    LC32_OPENAL_CALL(alcASAGetListener);
+    return (ALenum)packet.words[0];
+}
+
+ALenum alcASASetListener(ALuint property, ALvoid *data, ALuint dataSize) {
+    LC32_OPENAL_PACKET();
+    packet.words[0] = LC32_OPENAL_WORD(property);
+    packet.words[1] = LC32_OPENAL_PTR(data);
+    packet.words[2] = LC32_OPENAL_WORD(dataSize);
+    LC32_OPENAL_CALL(alcASASetListener);
+    return (ALenum)packet.words[0];
+}
+
 ALCboolean alcIsExtensionPresent(ALCdevice *device, const ALCchar *extname) {
     (void)device;
     return LC32OpenALExtensionListContains(kLC32OpenALCExtensions, extname)
@@ -399,20 +464,24 @@ typedef ALvoid (*LC32ALSourceNotificationProc)(ALuint sid,
 ALenum alSourceAddNotification(ALuint sid, ALuint notificationID,
                                LC32ALSourceNotificationProc notifyProc,
                                ALvoid *userData) {
-    (void)sid;
-    (void)notificationID;
-    (void)notifyProc;
-    (void)userData;
-    return AL_NO_ERROR;
+    LC32_OPENAL_PACKET();
+    packet.words[0] = LC32_OPENAL_WORD(sid);
+    packet.words[1] = LC32_OPENAL_WORD(notificationID);
+    packet.words[2] = LC32_OPENAL_PTR(notifyProc);
+    packet.words[3] = LC32_OPENAL_PTR(userData);
+    LC32_OPENAL_CALL(alSourceAddNotification);
+    return (ALenum)packet.words[0];
 }
 
 ALvoid alSourceRemoveNotification(ALuint sid, ALuint notificationID,
                                   LC32ALSourceNotificationProc notifyProc,
                                   ALvoid *userData) {
-    (void)sid;
-    (void)notificationID;
-    (void)notifyProc;
-    (void)userData;
+    LC32_OPENAL_PACKET();
+    packet.words[0] = LC32_OPENAL_WORD(sid);
+    packet.words[1] = LC32_OPENAL_WORD(notificationID);
+    packet.words[2] = LC32_OPENAL_PTR(notifyProc);
+    packet.words[3] = LC32_OPENAL_PTR(userData);
+    LC32_OPENAL_CALL(alSourceRemoveNotification);
 }
 
 #define LC32_OPENAL_PROC(NAME) \
@@ -523,6 +592,14 @@ static void *LC32OpenALLookupALCProc(const char *name) {
     LC32_OPENAL_PROC(alcCaptureSamples);
     LC32_OPENAL_PROC(alcMacOSXMixerOutputRate);
     LC32_OPENAL_PROC(alcMacOSXGetMixerOutputRate);
+    LC32_OPENAL_PROC(alcMacOSXRenderingQuality);
+    LC32_OPENAL_PROC(alcMacOSXGetRenderingQuality);
+    LC32_OPENAL_PROC(alcMacOSXMixerMaxiumumBusses);
+    LC32_OPENAL_PROC(alcMacOSXGetMixerMaxiumumBusses);
+    LC32_OPENAL_PROC(alcASAGetSource);
+    LC32_OPENAL_PROC(alcASASetSource);
+    LC32_OPENAL_PROC(alcASAGetListener);
+    LC32_OPENAL_PROC(alcASASetListener);
     /* Apple's static-buffer extension is also queried through the ALC API. */
     LC32_OPENAL_PROC(alBufferDataStatic);
     return NULL;

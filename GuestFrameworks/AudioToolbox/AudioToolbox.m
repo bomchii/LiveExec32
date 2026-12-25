@@ -5,9 +5,27 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#pragma clang diagnostic ignored "-Wsign-compare"
+#pragma clang diagnostic ignored "-Wconversion"
+#pragma clang diagnostic ignored "-Wshadow"
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#pragma clang diagnostic ignored "-Wpedantic"
+#pragma clang diagnostic ignored "-Wdouble-promotion"
+#pragma clang diagnostic ignored "-Wcast-align"
+#define TSF_STATIC
+#define TSF_IMPLEMENTATION
+#include "ThirdParty/tsf.h"
+#define TML_STATIC
+#define TML_IMPLEMENTATION
+#include "ThirdParty/tml.h"
+#pragma clang diagnostic pop
 
 #import "LC32AudioToolboxBridge.h"
 
@@ -314,9 +332,27 @@ typedef struct {
 } LC32SilentAudioParamEntry;
 
 enum {
-    LC32SilentAudioMaximumMixerBuses = 32,
-    LC32SilentAudioMixerParameterCount = 6,
+    LC32SilentAudioMaximumMixerBuses = 128,
+    LC32SilentAudioMixerParameterCount = 12,
+    LC32SilentAudioMaxActiveNotes = 64,
+    LC32AUSamplerPropertyLoadInstrument = 4102,
+    LC32MusicDevicePropertySoundBankURL = 1100,
 };
+
+typedef struct {
+    NoteInstanceID noteID;
+    int channel;
+    int key;
+    BOOL active;
+} LC32ActiveNoteEntry;
+
+typedef struct {
+    CFURLRef fileURL;
+    UInt8 instrumentType;
+    UInt8 bankMSB;
+    UInt8 bankLSB;
+    UInt8 presetID;
+} LC32AUSamplerInstrumentData;
 
 typedef struct LC32SilentAudioUnit {
     uint32_t magic;
@@ -360,6 +396,8 @@ typedef struct LC32SilentAudioUnit {
     size_t renderNotifyCount;
     LC32AudioPropertyListener *propertyListeners;
     size_t propertyListenerCount;
+    tsf *soundFont;
+    LC32ActiveNoteEntry activeNotes[LC32SilentAudioMaxActiveNotes];
     pthread_mutex_t mutex;
     pthread_t renderThread;
     uint32_t stopRequested;
@@ -557,6 +595,10 @@ static void LC32SilentAudioRelease(LC32SilentAudioUnit *unit) {
     free(unit->extraParams);
     free(unit->renderNotifies);
     free(unit->propertyListeners);
+    if(unit->soundFont) {
+        tsf_close(unit->soundFont);
+        unit->soundFont = NULL;
+    }
     pthread_mutex_destroy(&unit->mutex);
     free(unit);
     if(connected) LC32SilentAudioRelease(connected);
@@ -725,6 +767,124 @@ static OSStatus LC32SilentAudioPullFromUnit(
         AudioBufferList *bufferList,
         UInt32 depth);
 
+static void LC32SilentAudioConvertBusToMonoFloat(
+        const AudioStreamBasicDescription *inFormat,
+        const AudioBufferList *busList,
+        UInt32 inFrames,
+        Float32 *dstMono) {
+    if(!inFormat || !busList || !busList->mNumberBuffers || !dstMono || !inFrames)
+        return;
+    const BOOL isFloat = (inFormat->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    const BOOL isSignedInt =
+        (inFormat->mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0;
+    const BOOL isNonInterleaved =
+        (inFormat->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    const UInt32 channels =
+        inFormat->mChannelsPerFrame ? inFormat->mChannelsPerFrame : 1u;
+    const UInt32 bits = inFormat->mBitsPerChannel
+        ? inFormat->mBitsPerChannel : (isFloat ? 32u : 16u);
+    const Float32 invChannels = 1.0f / (Float32)channels;
+    const AudioBuffer *buf0 = &busList->mBuffers[0];
+    if(!buf0->mData) return;
+
+    if(isNonInterleaved) {
+        const UInt32 bufs = busList->mNumberBuffers < channels
+            ? busList->mNumberBuffers : channels;
+        const Float32 invBufs = bufs ? (1.0f / (Float32)bufs) : 1.0f;
+        for(UInt32 f = 0; f < inFrames; ++f) {
+            Float32 sum = 0.0f;
+            for(UInt32 c = 0; c < bufs; ++c) {
+                const AudioBuffer *b = &busList->mBuffers[c];
+                if(!b->mData) continue;
+                if(isFloat && bits == 32u) {
+                    if((f + 1u) * sizeof(Float32) <= b->mDataByteSize)
+                        sum += ((const Float32 *)b->mData)[f];
+                } else if(isSignedInt && bits == 16u) {
+                    if((f + 1u) * sizeof(int16_t) <= b->mDataByteSize)
+                        sum += (Float32)((const int16_t *)b->mData)[f] *
+                               (1.0f / 32768.0f);
+                } else if(isSignedInt && bits == 32u) {
+                    if((f + 1u) * sizeof(int32_t) <= b->mDataByteSize)
+                        sum += (Float32)((const int32_t *)b->mData)[f] *
+                               (1.0f / 2147483648.0f);
+                }
+            }
+            dstMono[f] = sum * invBufs;
+        }
+        return;
+    }
+
+    for(UInt32 f = 0; f < inFrames; ++f) {
+        Float32 sum = 0.0f;
+        for(UInt32 c = 0; c < channels; ++c) {
+            const size_t idx = (size_t)f * channels + c;
+            if(isFloat && bits == 32u) {
+                if((idx + 1u) * sizeof(Float32) <= buf0->mDataByteSize)
+                    sum += ((const Float32 *)buf0->mData)[idx];
+            } else if(isSignedInt && bits == 16u) {
+                if((idx + 1u) * sizeof(int16_t) <= buf0->mDataByteSize)
+                    sum += (Float32)((const int16_t *)buf0->mData)[idx] *
+                           (1.0f / 32768.0f);
+            } else if(isSignedInt && bits == 32u) {
+                if((idx + 1u) * sizeof(int32_t) <= buf0->mDataByteSize)
+                    sum += (Float32)((const int32_t *)buf0->mData)[idx] *
+                           (1.0f / 2147483648.0f);
+            }
+        }
+        dstMono[f] = sum * invChannels;
+    }
+}
+
+static void LC32SilentAudioResampleLinear(
+        const Float32 *src, UInt32 srcFrames, double srcRate,
+        Float32 *dst, UInt32 dstFrames, double dstRate) {
+    if(!src || !dst || !srcFrames || !dstFrames) return;
+    if(srcRate <= 0.0 || dstRate <= 0.0 || srcRate == dstRate ||
+       srcFrames == dstFrames) {
+        const UInt32 copy = srcFrames < dstFrames ? srcFrames : dstFrames;
+        memcpy(dst, src, (size_t)copy * sizeof(Float32));
+        if(copy < dstFrames)
+            memset(dst + copy, 0, (size_t)(dstFrames - copy) * sizeof(Float32));
+        return;
+    }
+    const double ratio = srcRate / dstRate;
+    for(UInt32 i = 0; i < dstFrames; ++i) {
+        const double pos = (double)i * ratio;
+        const UInt32 i0 = (UInt32)pos;
+        if(i0 >= srcFrames) {
+            dst[i] = src[srcFrames - 1u];
+            continue;
+        }
+        const UInt32 i1 = (i0 + 1u < srcFrames) ? (i0 + 1u) : i0;
+        const Float32 frac = (Float32)(pos - (double)i0);
+        dst[i] = src[i0] + (src[i1] - src[i0]) * frac;
+    }
+}
+
+static BOOL LC32SilentAudioIsDirectMonoFloat32(
+        const AudioStreamBasicDescription *fmt) {
+    if(!fmt) return YES;
+    const BOOL isFloat = (fmt->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    const UInt32 bits = fmt->mBitsPerChannel;
+    const UInt32 ch = fmt->mChannelsPerFrame;
+    return isFloat && (bits == 0 || bits == 32u) && (ch == 0 || ch == 1u);
+}
+
+static UInt32 LC32SilentAudioComputeBusFrameCount(
+        const AudioStreamBasicDescription *inFmt,
+        double outRate, UInt32 outFrames) {
+    if(!inFmt || inFmt->mSampleRate <= 0.0 || outRate <= 0.0 ||
+       inFmt->mSampleRate == outRate) {
+        return outFrames;
+    }
+    const double scaled = (double)outFrames * (inFmt->mSampleRate / outRate);
+    UInt32 frames = (UInt32)(scaled + 0.5);
+    if(frames < 1u) frames = 1u;
+    if(frames > LC32SilentAudioMaximumFrames)
+        frames = LC32SilentAudioMaximumFrames;
+    return frames;
+}
+
 static OSStatus LC32SilentAudioMixIntoBufferList(
         LC32SilentAudioUnit *mixer,
         AudioUnitRenderActionFlags *actionFlags,
@@ -740,6 +900,7 @@ static OSStatus LC32SilentAudioMixIntoBufferList(
     LC32SilentAudioUnit *sourceSnapshot[LC32SilentAudioMaximumMixerBuses] = {0};
     UInt32 sourceOutputSnapshot[LC32SilentAudioMaximumMixerBuses] = {0};
     AURenderCallbackStruct callbackSnapshot[LC32SilentAudioMaximumMixerBuses] = {{0}};
+    AudioStreamBasicDescription inputFormatSnapshot[LC32SilentAudioMaximumMixerBuses];
     AudioUnitParameterValue gainSnapshot[LC32SilentAudioMaximumMixerBuses] = {0};
     AudioUnitParameterValue enableSnapshot[LC32SilentAudioMaximumMixerBuses] = {0};
     AudioUnitParameterValue panSnapshot[LC32SilentAudioMaximumMixerBuses] = {0};
@@ -761,6 +922,7 @@ static OSStatus LC32SilentAudioMixIntoBufferList(
     }
     for(UInt32 bus = 0; bus < busCount; ++bus) {
         callbackSnapshot[bus] = mixer->mixerRenderCallbacks[bus];
+        inputFormatSnapshot[bus] = mixer->mixerInputFormats[bus];
         gainSnapshot[bus] = mixer->mixerLinearGains[bus];
         enableSnapshot[bus] = isMultiChannel
             ? mixer->mixerEnable[bus]
@@ -773,6 +935,8 @@ static OSStatus LC32SilentAudioMixIntoBufferList(
     const AudioStreamBasicDescription outFormat = mixer->format;
     pthread_mutex_unlock(&mixer->mutex);
 
+    const double outRate =
+        outFormat.mSampleRate > 0.0 ? outFormat.mSampleRate : 44100.0;
     const BOOL nonInterleavedFloat =
         (outFormat.mFormatFlags & kAudioFormatFlagIsFloat) != 0 &&
         (outFormat.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0 &&
@@ -787,7 +951,6 @@ static OSStatus LC32SilentAudioMixIntoBufferList(
     }
 
     BOOL producedAudio = NO;
-    OSStatus result = noErr;
     for(UInt32 bus = 0; bus < busCount; ++bus) {
         const AURenderCallbackStruct callback = callbackSnapshot[bus];
         LC32SilentAudioUnit *sourceUnit = sourceSnapshot[bus];
@@ -803,7 +966,7 @@ static OSStatus LC32SilentAudioMixIntoBufferList(
                     sourceOutputSnapshot[bus], numberFrames, bufferList, depth + 1)
                 : callback.inputProc(callback.inputProcRefCon, &busFlags,
                     timeStamp, bus, numberFrames, bufferList);
-            if(status != noErr && result == noErr) result = status;
+            // Isolate per-bus errors so one failing bus never silences the mix.
             if(status == noErr &&
                (busFlags & kAudioUnitRenderAction_OutputIsSilence) == 0) {
                 producedAudio = YES;
@@ -812,34 +975,94 @@ static OSStatus LC32SilentAudioMixIntoBufferList(
             continue;
         }
 
+        const AudioStreamBasicDescription *inFmt = &inputFormatSnapshot[bus];
+        const double inRate =
+            inFmt->mSampleRate > 0.0 ? inFmt->mSampleRate : outRate;
+        const UInt32 inFrames = LC32SilentAudioComputeBusFrameCount(
+            inFmt, outRate, numberFrames);
+        const BOOL directMonoFloat =
+            LC32SilentAudioIsDirectMonoFloat32(inFmt) && inFrames == numberFrames;
+
         memset(temp, 0, tempBytes);
-        AudioBufferList busList = {
-            .mNumberBuffers = 1,
-            .mBuffers = {{
-                .mNumberChannels = 1,
-                .mDataByteSize = (UInt32)tempBytes,
-                .mData = temp,
-            }},
-        };
         AudioUnitRenderActionFlags busFlags = 0;
-        const OSStatus status = sourceUnit
-            ? LC32SilentAudioPullFromUnit(sourceUnit, &busFlags, timeStamp,
-                sourceOutputSnapshot[bus], numberFrames, &busList, depth + 1)
-            : callback.inputProc(callback.inputProcRefCon, &busFlags,
-                timeStamp, bus, numberFrames, &busList);
-        if(status != noErr) {
-            if(result == noErr) result = status;
-            continue;
-        }
-        if((busFlags & kAudioUnitRenderAction_OutputIsSilence) != 0) {
-            continue;
+        UInt32 avail = 0;
+        if(directMonoFloat) {
+            AudioBufferList busList = {
+                .mNumberBuffers = 1,
+                .mBuffers = {{
+                    .mNumberChannels = 1,
+                    .mDataByteSize = (UInt32)tempBytes,
+                    .mData = temp,
+                }},
+            };
+            const OSStatus status = sourceUnit
+                ? LC32SilentAudioPullFromUnit(sourceUnit, &busFlags, timeStamp,
+                    sourceOutputSnapshot[bus], numberFrames, &busList, depth + 1)
+                : callback.inputProc(callback.inputProcRefCon, &busFlags,
+                    timeStamp, bus, numberFrames, &busList);
+            if(status != noErr ||
+               (busFlags & kAudioUnitRenderAction_OutputIsSilence) != 0) {
+                continue;
+            }
+            avail = busList.mBuffers[0].mDataByteSize / sizeof(Float32);
+            if(avail > numberFrames) avail = numberFrames;
+        } else {
+            const BOOL isFloat = (inFmt->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+            const BOOL isNonInterleaved =
+                (inFmt->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+            const UInt32 inCh =
+                inFmt->mChannelsPerFrame ? inFmt->mChannelsPerFrame : 1u;
+            const UInt32 bits = inFmt->mBitsPerChannel
+                ? inFmt->mBitsPerChannel : (isFloat ? 32u : 16u);
+            const UInt32 sampleBytes = bits / 8u;
+            if(!sampleBytes || inCh > LC32SilentAudioMaximumChannels) continue;
+            const UInt32 numBufs = isNonInterleaved ? inCh : 1u;
+            const UInt32 bufCh = isNonInterleaved ? 1u : inCh;
+            const size_t perBufBytes =
+                (size_t)inFrames * bufCh * sampleBytes;
+            if(!perBufBytes || perBufBytes > LC32SilentAudioMaximumBufferBytes)
+                continue;
+            const size_t ablSize = offsetof(AudioBufferList, mBuffers) +
+                                   (size_t)numBufs * sizeof(AudioBuffer);
+            AudioBufferList *convList = calloc(1, ablSize);
+            uint8_t *rawBuf = calloc(numBufs, perBufBytes);
+            Float32 *monoSrc = calloc(inFrames, sizeof(Float32));
+            if(!convList || !rawBuf || !monoSrc) {
+                free(convList); free(rawBuf); free(monoSrc);
+                continue;
+            }
+            convList->mNumberBuffers = numBufs;
+            for(UInt32 c = 0; c < numBufs; ++c) {
+                convList->mBuffers[c].mNumberChannels = bufCh;
+                convList->mBuffers[c].mDataByteSize = (UInt32)perBufBytes;
+                convList->mBuffers[c].mData = rawBuf + (size_t)c * perBufBytes;
+            }
+            const OSStatus status = sourceUnit
+                ? LC32SilentAudioPullFromUnit(sourceUnit, &busFlags, timeStamp,
+                    sourceOutputSnapshot[bus], inFrames, convList, depth + 1)
+                : callback.inputProc(callback.inputProcRefCon, &busFlags,
+                    timeStamp, bus, inFrames, convList);
+            if(status == noErr &&
+               (busFlags & kAudioUnitRenderAction_OutputIsSilence) == 0) {
+                const UInt32 gotBytes = convList->mBuffers[0].mDataByteSize;
+                const UInt32 gotFrames = gotBytes / (bufCh * sampleBytes);
+                const UInt32 useFrames =
+                    gotFrames < inFrames ? gotFrames : inFrames;
+                LC32SilentAudioConvertBusToMonoFloat(
+                    inFmt, convList, useFrames, monoSrc);
+                LC32SilentAudioResampleLinear(
+                    monoSrc, useFrames, inRate, temp, numberFrames, outRate);
+                avail = numberFrames;
+            }
+            free(convList);
+            free(rawBuf);
+            free(monoSrc);
+            if(!avail) continue;
         }
         const Float32 gain = gainSnapshot[bus] * masterGain;
         const Float32 pan = panSnapshot[bus];
         const Float32 leftGain = gain * (pan <= 0.0f ? 1.0f : (1.0f - pan));
         const Float32 rightGain = gain * (pan >= 0.0f ? 1.0f : (1.0f + pan));
-        UInt32 avail = busList.mBuffers[0].mDataByteSize / sizeof(Float32);
-        if(avail > numberFrames) avail = numberFrames;
         Float32 *left = (Float32 *)bufferList->mBuffers[0].mData;
         UInt32 leftCap = bufferList->mBuffers[0].mDataByteSize / sizeof(Float32);
         if(avail > leftCap) avail = leftCap;
@@ -880,7 +1103,7 @@ static OSStatus LC32SilentAudioMixIntoBufferList(
             }
         }
     }
-    return result;
+    return noErr;
 }
 
 static OSStatus LC32SilentAudioPullFromUnit(
@@ -924,6 +1147,48 @@ static OSStatus LC32SilentAudioPullFromUnit(
         } else if(upstream) {
             status = LC32SilentAudioPullFromUnit(upstream, actionFlags,
                 timeStamp, 0, numberFrames, bufferList, depth + 1);
+        } else if(kind == LC32SilentAudioUnitKindMusicDevice && numberFrames > 0) {
+            pthread_mutex_lock(&source->mutex);
+            tsf *sf = source->soundFont;
+            if(sf && bufferList->mNumberBuffers >= 1 &&
+               bufferList->mBuffers[0].mData) {
+                const UInt32 frames = numberFrames <= LC32SilentAudioMaximumFrames
+                    ? numberFrames : LC32SilentAudioMaximumFrames;
+                Float32 *scratch = calloc((size_t)frames * 2u, sizeof(Float32));
+                if(scratch) {
+                    const int activeVoices = tsf_active_voice_count(sf);
+                    tsf_render_float(sf, scratch, (int)frames, 0);
+                    Float32 *out0 = (Float32 *)bufferList->mBuffers[0].mData;
+                    const UInt32 cap0 =
+                        bufferList->mBuffers[0].mDataByteSize / sizeof(Float32);
+                    const UInt32 n0 = frames < cap0 ? frames : cap0;
+                    if(bufferList->mNumberBuffers >= 2 &&
+                       bufferList->mBuffers[1].mData) {
+                        Float32 *out1 = (Float32 *)bufferList->mBuffers[1].mData;
+                        const UInt32 cap1 =
+                            bufferList->mBuffers[1].mDataByteSize / sizeof(Float32);
+                        const UInt32 n1 = frames < cap1 ? frames : cap1;
+                        memcpy(out0, scratch, (size_t)n0 * sizeof(Float32));
+                        memcpy(out1, scratch + frames,
+                               (size_t)n1 * sizeof(Float32));
+                    } else {
+                        for(UInt32 i = 0; i < n0; ++i) {
+                            out0[i] = 0.5f * (scratch[i] + scratch[frames + i]);
+                        }
+                    }
+                    free(scratch);
+                    if(activeVoices > 0) {
+                        *actionFlags &= ~kAudioUnitRenderAction_OutputIsSilence;
+                    } else {
+                        *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
+                    }
+                } else {
+                    *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
+                }
+            } else {
+                *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
+            }
+            pthread_mutex_unlock(&source->mutex);
         } else {
             *actionFlags |= kAudioUnitRenderAction_OutputIsSilence;
         }
@@ -946,6 +1211,7 @@ static OSStatus LC32SilentAudioRenderMixer(
     LC32SilentAudioUnit *sourceSnapshot[LC32SilentAudioMaximumMixerBuses] = {0};
     UInt32 sourceOutputSnapshot[LC32SilentAudioMaximumMixerBuses] = {0};
     AudioUnitParameterValue panSnapshot[LC32SilentAudioMaximumMixerBuses] = {0};
+    AudioStreamBasicDescription inputFormatSnapshot[LC32SilentAudioMaximumMixerBuses];
 
     pthread_mutex_lock(&mixer->mutex);
     if(mixer->magic != LC32SilentAudioUnitMagic ||
@@ -965,6 +1231,7 @@ static OSStatus LC32SilentAudioRenderMixer(
     for(UInt32 bus = 0; bus < pump->mixerInputBusCount; ++bus) {
         pump->mixerCallbackSnapshot[bus] =
             mixer->mixerRenderCallbacks[bus];
+        inputFormatSnapshot[bus] = mixer->mixerInputFormats[bus];
         pump->mixerLinearGainSnapshot[bus] =
             mixer->mixerLinearGains[bus];
         pump->mixerEnableSnapshot[bus] = isMultiChannel
@@ -995,8 +1262,9 @@ static OSStatus LC32SilentAudioRenderMixer(
         return kAudio_ParamError;
     }
 
+    const double outRate =
+        pump->format.mSampleRate > 0.0 ? pump->format.mSampleRate : 44100.0;
     BOOL producedAudio = NO;
-    OSStatus result = noErr;
     for(UInt32 bus = 0; bus < pump->mixerInputBusCount; ++bus) {
         const AURenderCallbackStruct callback =
             pump->mixerCallbackSnapshot[bus];
@@ -1007,41 +1275,99 @@ static OSStatus LC32SilentAudioRenderMixer(
             continue;
         }
 
-        memset(pump->mixerInputData, 0, pump->mixerInputDataBytes);
-        pump->mixerInputBufferList.mNumberBuffers = 1;
-        pump->mixerInputBufferList.mBuffers[0] = (AudioBuffer){
-            .mNumberChannels = 1,
-            .mDataByteSize = (UInt32)pump->mixerInputDataBytes,
-            .mData = pump->mixerInputData,
-        };
-        AudioUnitRenderActionFlags busFlags = 0;
-        const OSStatus status = sourceUnit
-            ? LC32SilentAudioPullFromUnit(sourceUnit, &busFlags, timeStamp,
-                sourceOutputSnapshot[bus], pump->numberFrames,
-                &pump->mixerInputBufferList, 1)
-            : callback.inputProc(callback.inputProcRefCon, &busFlags,
-                timeStamp, bus, pump->numberFrames,
-                &pump->mixerInputBufferList);
-        if(status != noErr) {
-            if(result == noErr) result = status;
-            continue;
-        }
-        if((busFlags & kAudioUnitRenderAction_OutputIsSilence) != 0)
-            continue;
-        if(pump->mixerInputBufferList.mNumberBuffers != 1 ||
-           pump->mixerInputBufferList.mBuffers[0].mNumberChannels != 1 ||
-           !pump->mixerInputBufferList.mBuffers[0].mData) {
-            if(result == noErr) result = kAudio_ParamError;
-            continue;
-        }
+        const AudioStreamBasicDescription *inFmt = &inputFormatSnapshot[bus];
+        const double inRate =
+            inFmt->mSampleRate > 0.0 ? inFmt->mSampleRate : outRate;
+        const UInt32 inFrames = LC32SilentAudioComputeBusFrameCount(
+            inFmt, outRate, pump->numberFrames);
+        const BOOL directMonoFloat =
+            LC32SilentAudioIsDirectMonoFloat32(inFmt) &&
+            inFrames == pump->numberFrames;
 
-        const UInt32 availableFrames =
-            pump->mixerInputBufferList.mBuffers[0].mDataByteSize /
-                sizeof(Float32);
-        const UInt32 frames = availableFrames < pump->numberFrames
-            ? availableFrames : pump->numberFrames;
+        memset(pump->mixerInputData, 0, pump->mixerInputDataBytes);
+        AudioUnitRenderActionFlags busFlags = 0;
+        UInt32 frames = 0;
+        if(directMonoFloat) {
+            pump->mixerInputBufferList.mNumberBuffers = 1;
+            pump->mixerInputBufferList.mBuffers[0] = (AudioBuffer){
+                .mNumberChannels = 1,
+                .mDataByteSize = (UInt32)pump->mixerInputDataBytes,
+                .mData = pump->mixerInputData,
+            };
+            const OSStatus status = sourceUnit
+                ? LC32SilentAudioPullFromUnit(sourceUnit, &busFlags, timeStamp,
+                    sourceOutputSnapshot[bus], pump->numberFrames,
+                    &pump->mixerInputBufferList, 1)
+                : callback.inputProc(callback.inputProcRefCon, &busFlags,
+                    timeStamp, bus, pump->numberFrames,
+                    &pump->mixerInputBufferList);
+            // Isolate per-bus errors so remaining buses keep rendering.
+            if(status != noErr ||
+               (busFlags & kAudioUnitRenderAction_OutputIsSilence) != 0)
+                continue;
+            if(pump->mixerInputBufferList.mNumberBuffers != 1 ||
+               !pump->mixerInputBufferList.mBuffers[0].mData)
+                continue;
+            const UInt32 availableFrames =
+                pump->mixerInputBufferList.mBuffers[0].mDataByteSize /
+                    sizeof(Float32);
+            frames = availableFrames < pump->numberFrames
+                ? availableFrames : pump->numberFrames;
+        } else {
+            const BOOL isFloat = (inFmt->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+            const BOOL isNonInterleaved =
+                (inFmt->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+            const UInt32 inCh =
+                inFmt->mChannelsPerFrame ? inFmt->mChannelsPerFrame : 1u;
+            const UInt32 bits = inFmt->mBitsPerChannel
+                ? inFmt->mBitsPerChannel : (isFloat ? 32u : 16u);
+            const UInt32 sampleBytes = bits / 8u;
+            if(!sampleBytes || inCh > LC32SilentAudioMaximumChannels) continue;
+            const UInt32 numBufs = isNonInterleaved ? inCh : 1u;
+            const UInt32 bufCh = isNonInterleaved ? 1u : inCh;
+            const size_t perBufBytes =
+                (size_t)inFrames * bufCh * sampleBytes;
+            if(!perBufBytes || perBufBytes > LC32SilentAudioMaximumBufferBytes)
+                continue;
+            const size_t ablSize = offsetof(AudioBufferList, mBuffers) +
+                                   (size_t)numBufs * sizeof(AudioBuffer);
+            AudioBufferList *convList = calloc(1, ablSize);
+            uint8_t *rawBuf = calloc(numBufs, perBufBytes);
+            Float32 *monoSrc = calloc(inFrames, sizeof(Float32));
+            if(!convList || !rawBuf || !monoSrc) {
+                free(convList); free(rawBuf); free(monoSrc);
+                continue;
+            }
+            convList->mNumberBuffers = numBufs;
+            for(UInt32 c = 0; c < numBufs; ++c) {
+                convList->mBuffers[c].mNumberChannels = bufCh;
+                convList->mBuffers[c].mDataByteSize = (UInt32)perBufBytes;
+                convList->mBuffers[c].mData = rawBuf + (size_t)c * perBufBytes;
+            }
+            const OSStatus status = sourceUnit
+                ? LC32SilentAudioPullFromUnit(sourceUnit, &busFlags, timeStamp,
+                    sourceOutputSnapshot[bus], inFrames, convList, 1)
+                : callback.inputProc(callback.inputProcRefCon, &busFlags,
+                    timeStamp, bus, inFrames, convList);
+            if(status == noErr &&
+               (busFlags & kAudioUnitRenderAction_OutputIsSilence) == 0) {
+                const UInt32 gotBytes = convList->mBuffers[0].mDataByteSize;
+                const UInt32 gotFrames = gotBytes / (bufCh * sampleBytes);
+                const UInt32 useFrames =
+                    gotFrames < inFrames ? gotFrames : inFrames;
+                LC32SilentAudioConvertBusToMonoFloat(
+                    inFmt, convList, useFrames, monoSrc);
+                LC32SilentAudioResampleLinear(monoSrc, useFrames, inRate,
+                    (Float32 *)pump->mixerInputData, pump->numberFrames, outRate);
+                frames = pump->numberFrames;
+            }
+            free(convList);
+            free(rawBuf);
+            free(monoSrc);
+            if(!frames) continue;
+        }
         const Float32 *input =
-            pump->mixerInputBufferList.mBuffers[0].mData;
+            (const Float32 *)pump->mixerInputData;
         const Float32 gain = pump->mixerLinearGainSnapshot[bus] * masterGain;
         const Float32 pan = panSnapshot[bus];
         const Float32 leftGain = gain * (pan <= 0.0f ? 1.0f : (1.0f - pan));
@@ -1068,7 +1394,7 @@ static OSStatus LC32SilentAudioRenderMixer(
             else if(right[frame] < -1.0f) right[frame] = -1.0f;
         }
     }
-    return result;
+    return noErr;
 }
 
 static OSStatus LC32SilentAudioRenderConverter(
@@ -1856,9 +2182,58 @@ static OSStatus LC32AudioUnitSetProperty(AudioUnit inUnit, AudioUnitPropertyID i
             }
             if(inScope == kAudioUnitScope_Output && inElement == 0) {
                 memcpy(&silent->format, format, sizeof(*format));
+                if(silent->soundFont && format->mSampleRate > 0.0) {
+                    tsf_set_output(silent->soundFont, TSF_STEREO_UNWEAVED,
+                        (int)format->mSampleRate, 0.0f);
+                }
                 pthread_mutex_unlock(&silent->mutex);
                 return noErr;
             }
+        }
+        if(silent->kind == LC32SilentAudioUnitKindMusicDevice &&
+           (inID == LC32AUSamplerPropertyLoadInstrument ||
+            inID == LC32MusicDevicePropertySoundBankURL)) {
+            CFURLRef url = NULL;
+            UInt8 bankMSB = 0;
+            UInt8 presetID = 0;
+            BOOL hasPreset = NO;
+            if(inID == LC32AUSamplerPropertyLoadInstrument &&
+               inDataSize >= sizeof(LC32AUSamplerInstrumentData)) {
+                const LC32AUSamplerInstrumentData *inst =
+                    (const LC32AUSamplerInstrumentData *)inData;
+                url = inst->fileURL;
+                bankMSB = inst->bankMSB;
+                presetID = inst->presetID;
+                hasPreset = YES;
+            } else if(inID == LC32MusicDevicePropertySoundBankURL &&
+                      inDataSize >= sizeof(CFURLRef)) {
+                url = *(const CFURLRef *)inData;
+            }
+            if(url) {
+                CFStringRef cfPath =
+                    CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle);
+                char pathBuf[1024] = {0};
+                const BOOL gotPath = cfPath &&
+                    CFStringGetCString(cfPath, pathBuf, sizeof(pathBuf),
+                                       kCFStringEncodingUTF8);
+                if(cfPath) CFRelease(cfPath);
+                if(gotPath && pathBuf[0]) {
+                    tsf *loaded = tsf_load_filename(pathBuf);
+                    if(loaded) {
+                        const int rate = silent->format.mSampleRate > 0.0
+                            ? (int)silent->format.mSampleRate : 44100;
+                        tsf_set_output(loaded, TSF_STEREO_UNWEAVED, rate, 0.0f);
+                        if(hasPreset) {
+                            tsf_channel_set_bank_preset(
+                                loaded, 0, (int)bankMSB, (int)presetID);
+                        }
+                        if(silent->soundFont) tsf_close(silent->soundFont);
+                        silent->soundFont = loaded;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&silent->mutex);
+            return noErr;
         }
         if(inID == kAudioUnitProperty_SetRenderCallback &&
            (inScope == kAudioUnitScope_Input ||
@@ -2207,7 +2582,7 @@ static BOOL LC32SilentAudioMixerParameterIsValid(
         case k3DMixerParam_Enable:
             return value >= 0.0f && value <= 1.0f;
     }
-    return NO;
+    return parameter < LC32SilentAudioMixerParameterCount;
 }
 
 OSStatus AudioUnitSetParameter(AudioUnit inUnit,
@@ -4049,6 +4424,8 @@ typedef struct LC32MusicSequenceState {
     LC32MusicTrackState **tracks;
     size_t trackCount;
     size_t trackCapacity;
+    tml_message *tmlMessages;
+    unsigned int tmlDurationMs;
     pthread_mutex_t mutex;
 } LC32MusicSequenceState;
 
@@ -4216,13 +4593,134 @@ OSStatus MusicPlayerStart(MusicPlayer inPlayer) {
     return noErr;
 }
 
+static double LC32MusicPlayerAdvanceBeats(LC32MusicSequenceState *seq,
+                                          MusicTimeStamp startBeat,
+                                          double elapsedSeconds) {
+    if(elapsedSeconds <= 0.0) return startBeat;
+    if(!seq || seq->magic != LC32MusicSequenceMagic || !seq->tempoTrack) {
+        return startBeat + elapsedSeconds * 2.0; /* 120 BPM default */
+    }
+    double currentBeat = startBeat;
+    double remaining = elapsedSeconds;
+    double bpm = 120.0;
+    pthread_mutex_lock(&seq->tempoTrack->mutex);
+    const LC32MusicEvent *events = seq->tempoTrack->events;
+    const size_t count = seq->tempoTrack->eventCount;
+    for(size_t i = 0; i < count && remaining > 0.0; ++i) {
+        if(events[i].eventType != kMusicEventType_ExtendedTempo ||
+           events[i].dataSize < sizeof(ExtendedTempoEvent) || !events[i].data) {
+            continue;
+        }
+        const ExtendedTempoEvent *te =
+            (const ExtendedTempoEvent *)events[i].data;
+        if(events[i].timeStamp <= currentBeat) {
+            if(te->bpm > 0.0) bpm = te->bpm;
+            continue;
+        }
+        const double beatsToNext = events[i].timeStamp - currentBeat;
+        const double secsToNext = beatsToNext * (60.0 / bpm);
+        if(remaining < secsToNext) {
+            currentBeat += remaining * (bpm / 60.0);
+            remaining = 0.0;
+            break;
+        }
+        currentBeat = events[i].timeStamp;
+        remaining -= secsToNext;
+        if(te->bpm > 0.0) bpm = te->bpm;
+    }
+    pthread_mutex_unlock(&seq->tempoTrack->mutex);
+    if(remaining > 0.0) {
+        currentBeat += remaining * (bpm / 60.0);
+    }
+    return currentBeat;
+}
+
+static void LC32MusicSequencePopulateFromTML(LC32MusicSequenceState *seq,
+                                             tml_message *messages) {
+    if(!seq || !messages) return;
+    unsigned int timeLength = 0;
+    int usedChannels = 0, usedPrograms = 0, totalNotesInt = 0;
+    unsigned int firstNote = 0;
+    tml_get_info(messages, &usedChannels, &usedPrograms, &totalNotesInt,
+                 &firstNote, &timeLength);
+    pthread_mutex_lock(&seq->mutex);
+    if(seq->tmlMessages) tml_free(seq->tmlMessages);
+    seq->tmlMessages = messages;
+    seq->tmlDurationMs = timeLength;
+    pthread_mutex_unlock(&seq->mutex);
+
+    MusicTrack track = NULL;
+    if(MusicSequenceNewTrack((MusicSequence)(uintptr_t)seq, &track) != noErr ||
+       !track) {
+        return;
+    }
+    double currentBeat = 0.0;
+    unsigned int lastMs = 0;
+    double bpm = 120.0;
+    for(tml_message *msg = messages; msg; msg = msg->next) {
+        if(msg->time >= lastMs) {
+            const double deltaSec = (double)(msg->time - lastMs) * 1e-3;
+            currentBeat += deltaSec * (bpm / 60.0);
+            lastMs = msg->time;
+        }
+        switch(msg->type) {
+            case TML_SET_TEMPO: {
+                const int usPerBeat = tml_get_tempo_value(msg);
+                if(usPerBeat > 0) {
+                    bpm = 60000000.0 / (double)usPerBeat;
+                    MusicTrackNewExtendedTempoEvent(
+                        (MusicTrack)(uintptr_t)seq->tempoTrack,
+                        currentBeat, bpm);
+                }
+                break;
+            }
+            case TML_NOTE_ON: {
+                MIDINoteMessage note = {
+                    .channel = msg->channel,
+                    .note = (UInt8)msg->key,
+                    .velocity = (UInt8)msg->velocity,
+                    .releaseVelocity = 0,
+                    .duration = 0.25f,
+                };
+                MusicTrackNewMIDINoteEvent(track, currentBeat, &note);
+                break;
+            }
+            case TML_CONTROL_CHANGE: {
+                MIDIChannelMessage cm = {
+                    .status = (UInt8)(0xB0u | (msg->channel & 0x0Fu)),
+                    .data1 = (UInt8)msg->control,
+                    .data2 = (UInt8)msg->control_value,
+                    .reserved = 0,
+                };
+                MusicTrackNewMIDIChannelEvent(track, currentBeat, &cm);
+                break;
+            }
+            case TML_PROGRAM_CHANGE: {
+                MIDIChannelMessage cm = {
+                    .status = (UInt8)(0xC0u | (msg->channel & 0x0Fu)),
+                    .data1 = (UInt8)msg->program,
+                    .data2 = 0,
+                    .reserved = 0,
+                };
+                MusicTrackNewMIDIChannelEvent(track, currentBeat, &cm);
+                break;
+            }
+            default:
+                break;
+        }
+    }
+}
+
 OSStatus MusicPlayerStop(MusicPlayer inPlayer) {
     LC32MusicPlayerState *player = LC32MusicPlayerForHandle(inPlayer);
     if(!player) return kAudio_ParamError;
     pthread_mutex_lock(&player->mutex);
     if(player->isPlaying) {
         const double elapsed = LC32MonotonicSeconds() - player->startWallSeconds;
-        if(elapsed > 0.0) player->baseTime += elapsed * 2.0;
+        if(elapsed > 0.0) {
+            player->baseTime = LC32MusicPlayerAdvanceBeats(
+                player->sequence, player->baseTime, elapsed);
+        }
         player->isPlaying = false;
     }
     pthread_mutex_unlock(&player->mutex);
@@ -4268,7 +4766,10 @@ OSStatus MusicPlayerGetTime(MusicPlayer inPlayer, MusicTimeStamp *outTime) {
     MusicTimeStamp time = player->baseTime;
     if(player->isPlaying) {
         const double elapsed = LC32MonotonicSeconds() - player->startWallSeconds;
-        if(elapsed > 0.0) time += elapsed * 2.0;
+        if(elapsed > 0.0) {
+            time = LC32MusicPlayerAdvanceBeats(
+                player->sequence, time, elapsed);
+        }
     }
     pthread_mutex_unlock(&player->mutex);
     *outTime = time;
@@ -4316,6 +4817,10 @@ OSStatus DisposeMusicSequence(MusicSequence inSequence) {
     LC32MusicSequenceState *seq = LC32MusicSequenceForHandle(inSequence);
     if(!seq) return kAudio_ParamError;
     seq->magic = 0;
+    if(seq->tmlMessages) {
+        tml_free(seq->tmlMessages);
+        seq->tmlMessages = NULL;
+    }
     for(size_t i = 0; i < seq->trackCount; ++i) {
         LC32MusicTrackDestroy(seq->tracks[i]);
     }
@@ -4332,8 +4837,21 @@ OSStatus MusicSequenceFileLoad(MusicSequence inSequence,
                                MusicSequenceLoadFlags inFlags) {
     (void)inFileTypeHint;
     (void)inFlags;
-    if(!LC32MusicSequenceForHandle(inSequence) || !inFileRef) {
+    LC32MusicSequenceState *seq = LC32MusicSequenceForHandle(inSequence);
+    if(!seq || !inFileRef) {
         return kAudio_ParamError;
+    }
+    CFStringRef cfPath =
+        CFURLCopyFileSystemPath(inFileRef, kCFURLPOSIXPathStyle);
+    char pathBuf[1024] = {0};
+    const BOOL gotPath = cfPath &&
+        CFStringGetCString(cfPath, pathBuf, sizeof(pathBuf),
+                           kCFStringEncodingUTF8);
+    if(cfPath) CFRelease(cfPath);
+    if(!gotPath || !pathBuf[0]) return kAudio_ParamError;
+    tml_message *messages = tml_load_filename(pathBuf);
+    if(messages) {
+        LC32MusicSequencePopulateFromTML(seq, messages);
     }
     return noErr;
 }
@@ -4344,8 +4862,17 @@ OSStatus MusicSequenceFileLoadData(MusicSequence inSequence,
                                    MusicSequenceLoadFlags inFlags) {
     (void)inFileTypeHint;
     (void)inFlags;
-    if(!LC32MusicSequenceForHandle(inSequence) || !inData) {
+    LC32MusicSequenceState *seq = LC32MusicSequenceForHandle(inSequence);
+    if(!seq || !inData) {
         return kAudio_ParamError;
+    }
+    const UInt8 *bytes = CFDataGetBytePtr(inData);
+    const CFIndex length = CFDataGetLength(inData);
+    if(bytes && length > 0 && length <= 0x7fffffff) {
+        tml_message *messages = tml_load_memory(bytes, (int)length);
+        if(messages) {
+            LC32MusicSequencePopulateFromTML(seq, messages);
+        }
     }
     return noErr;
 }
@@ -4669,13 +5196,40 @@ OSStatus MusicDeviceMIDIEvent(MusicDeviceComponent inUnit,
                               UInt32 inData1,
                               UInt32 inData2,
                               UInt32 inOffsetSampleFrame) {
-    (void)inStatus;
-    (void)inData1;
-    (void)inData2;
     (void)inOffsetSampleFrame;
-    if(!LC32SilentAudioUnitForHandle((AudioUnit)inUnit)) {
+    LC32SilentAudioUnit *silent = LC32SilentAudioUnitForHandle((AudioUnit)inUnit);
+    if(!silent) {
         return kAudio_ParamError;
     }
+    pthread_mutex_lock(&silent->mutex);
+    tsf *sf = silent->soundFont;
+    if(sf) {
+        const int cmd = (int)(inStatus & 0xF0u);
+        const int ch = (int)(inStatus & 0x0Fu);
+        const int d1 = (int)(inData1 & 0x7Fu);
+        const int d2 = (int)(inData2 & 0x7Fu);
+        switch(cmd) {
+            case 0x80:
+                tsf_channel_note_off(sf, ch, d1);
+                break;
+            case 0x90:
+                if(d2 == 0) tsf_channel_note_off(sf, ch, d1);
+                else tsf_channel_note_on(sf, ch, d1, (float)d2 / 127.0f);
+                break;
+            case 0xB0:
+                tsf_channel_midi_control(sf, ch, d1, d2);
+                break;
+            case 0xC0:
+                tsf_channel_set_presetnumber(sf, ch, d1, ch == 9);
+                break;
+            case 0xE0:
+                tsf_channel_set_pitchwheel(sf, ch, (d2 << 7) | d1);
+                break;
+            default:
+                break;
+        }
+    }
+    pthread_mutex_unlock(&silent->mutex);
     return noErr;
 }
 
@@ -4696,15 +5250,37 @@ OSStatus MusicDeviceStartNote(MusicDeviceComponent inUnit,
                               UInt32 inOffsetSampleFrame,
                               const MusicDeviceNoteParams *inParams) {
     (void)inInstrument;
-    (void)inGroupID;
     (void)inOffsetSampleFrame;
-    (void)inParams;
-    if(!LC32SilentAudioUnitForHandle((AudioUnit)inUnit)) {
+    LC32SilentAudioUnit *silent = LC32SilentAudioUnitForHandle((AudioUnit)inUnit);
+    if(!silent) {
         return kAudio_ParamError;
     }
+    const NoteInstanceID noteID =
+        __atomic_fetch_add(&LC32NextNoteInstanceID, 1, __ATOMIC_RELAXED);
     if(outNoteInstanceID) {
-        *outNoteInstanceID =
-            __atomic_fetch_add(&LC32NextNoteInstanceID, 1, __ATOMIC_RELAXED);
+        *outNoteInstanceID = noteID;
+    }
+    if(inParams) {
+        const int ch = (int)(inGroupID & 0x0Fu);
+        const int key = (int)(inParams->mPitch + 0.5f);
+        const float vel = inParams->mVelocity / 127.0f;
+        pthread_mutex_lock(&silent->mutex);
+        if(silent->soundFont && key >= 0 && key <= 127) {
+            tsf_channel_note_on(silent->soundFont, ch, key,
+                vel > 1.0f ? 1.0f : (vel < 0.0f ? 0.0f : vel));
+            for(size_t i = 0; i < LC32SilentAudioMaxActiveNotes; ++i) {
+                if(!silent->activeNotes[i].active) {
+                    silent->activeNotes[i] = (LC32ActiveNoteEntry){
+                        .noteID = noteID,
+                        .channel = ch,
+                        .key = key,
+                        .active = YES,
+                    };
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&silent->mutex);
     }
     return noErr;
 }
@@ -4714,10 +5290,23 @@ OSStatus MusicDeviceStopNote(MusicDeviceComponent inUnit,
                              NoteInstanceID inNoteInstanceID,
                              UInt32 inOffsetSampleFrame) {
     (void)inGroupID;
-    (void)inNoteInstanceID;
     (void)inOffsetSampleFrame;
-    if(!LC32SilentAudioUnitForHandle((AudioUnit)inUnit)) {
+    LC32SilentAudioUnit *silent = LC32SilentAudioUnitForHandle((AudioUnit)inUnit);
+    if(!silent) {
         return kAudio_ParamError;
     }
+    pthread_mutex_lock(&silent->mutex);
+    if(silent->soundFont) {
+        for(size_t i = 0; i < LC32SilentAudioMaxActiveNotes; ++i) {
+            LC32ActiveNoteEntry *entry = &silent->activeNotes[i];
+            if(entry->active && entry->noteID == inNoteInstanceID) {
+                tsf_channel_note_off(silent->soundFont,
+                    entry->channel, entry->key);
+                entry->active = NO;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&silent->mutex);
     return noErr;
 }

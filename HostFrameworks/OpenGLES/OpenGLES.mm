@@ -302,21 +302,11 @@ size_t StateElementCount(GLenum pname) {
                 ? static_cast<size_t>(count)
                 : std::numeric_limits<size_t>::max();
         }
-        case GL_SHADER_BINARY_FORMATS: {
-            GLint count = 0;
-            glGetIntegerv(GL_NUM_SHADER_BINARY_FORMATS, &count);
-            return count >= 0 && count < 4096
-                ? static_cast<size_t>(count)
-                : std::numeric_limits<size_t>::max();
-        }
+        case GL_SHADER_BINARY_FORMATS:
+            return 0;
 #ifdef GL_PROGRAM_BINARY_FORMATS
-        case GL_PROGRAM_BINARY_FORMATS: {
-            GLint count = 0;
-            glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &count);
-            return count >= 0 && count < 4096
-                ? static_cast<size_t>(count)
-                : std::numeric_limits<size_t>::max();
-        }
+        case GL_PROGRAM_BINARY_FORMATS:
+            return 0;
 #endif
         case GL_ACTIVE_TEXTURE:
         case GL_ALPHA_TEST:
@@ -861,6 +851,14 @@ bool PixelBytesPerPixel(GLenum format, GLenum type, size_t &bytesPerPixel,
         case GL_UNSIGNED_SHORT_4_4_4_4:
         case GL_UNSIGNED_SHORT_5_5_5_1:
             if(format != GL_RGBA) break;
+            bytesPerPixel = 2;
+            return true;
+        case 0x8365u: /* GL_UNSIGNED_SHORT_4_4_4_4_REV_IMG */
+#ifdef GL_BGRA_EXT
+            if(format != GL_RGBA && format != GL_BGRA_EXT) break;
+#else
+            if(format != GL_RGBA && format != 0x80E1u) break;
+#endif
             bytesPerPixel = 2;
             return true;
 #ifdef GL_UNSIGNED_INT_2_10_10_10_REV
@@ -3562,13 +3560,27 @@ void PreservePendingGLErrors() {
     }
 }
 
-// Clean-room PVRTC1 (GL_IMG_texture_compression_pvrtc) 2bpp/4bpp decoder.
+// Clean-room PVRTC1 (GL_IMG_texture_compression_pvrtc / GL_EXT_pvrtc_sRGB) 2bpp/4bpp decoder.
 constexpr GLenum kCompressedRgbPvrtc4bppV1Img = 0x8C00u;
 constexpr GLenum kCompressedRgbPvrtc2bppV1Img = 0x8C01u;
 constexpr GLenum kCompressedRgbaPvrtc4bppV1Img = 0x8C02u;
 constexpr GLenum kCompressedRgbaPvrtc2bppV1Img = 0x8C03u;
+constexpr GLenum kCompressedSrgbPvrtc2bppV1Ext = 0x8A54u;
+constexpr GLenum kCompressedSrgbPvrtc4bppV1Ext = 0x8A55u;
+constexpr GLenum kCompressedSrgbAlphaPvrtc2bppV1Ext = 0x8A56u;
+constexpr GLenum kCompressedSrgbAlphaPvrtc4bppV1Ext = 0x8A57u;
+constexpr GLenum kEtc1Rgb8Oes = 0x8D64u;
+constexpr GLenum kCompressedRgb8Etc2 = 0x9274u;
+constexpr GLenum kUnsignedShort4444RevImg = 0x8365u;
+#ifdef GL_BGRA_EXT
+constexpr GLenum kGlBgraExtValue = GL_BGRA_EXT;
+#else
+constexpr GLenum kGlBgraExtValue = 0x80E1u;
+#endif
 
-bool IsPvrtc1Format(GLenum format, bool &is2bpp, bool &hasAlpha) {
+bool IsPvrtc1Format(GLenum format, bool &is2bpp, bool &hasAlpha,
+                    bool *isSrgb = nullptr) {
+    if(isSrgb) *isSrgb = false;
     switch(format) {
         case kCompressedRgbPvrtc4bppV1Img:
             is2bpp = false;
@@ -3585,6 +3597,26 @@ bool IsPvrtc1Format(GLenum format, bool &is2bpp, bool &hasAlpha) {
         case kCompressedRgbaPvrtc2bppV1Img:
             is2bpp = true;
             hasAlpha = true;
+            return true;
+        case kCompressedSrgbPvrtc2bppV1Ext:
+            is2bpp = true;
+            hasAlpha = false;
+            if(isSrgb) *isSrgb = true;
+            return true;
+        case kCompressedSrgbPvrtc4bppV1Ext:
+            is2bpp = false;
+            hasAlpha = false;
+            if(isSrgb) *isSrgb = true;
+            return true;
+        case kCompressedSrgbAlphaPvrtc2bppV1Ext:
+            is2bpp = true;
+            hasAlpha = true;
+            if(isSrgb) *isSrgb = true;
+            return true;
+        case kCompressedSrgbAlphaPvrtc4bppV1Ext:
+            is2bpp = false;
+            hasAlpha = true;
+            if(isSrgb) *isSrgb = true;
             return true;
         default:
             return false;
@@ -3894,12 +3926,22 @@ bool ContextSupportsExtension(const char *extensionName) {
 }
 
 constexpr const char *kPvrtcExtension = "GL_IMG_texture_compression_pvrtc";
+constexpr const char *kPvrtcSrgbExtension = "GL_EXT_pvrtc_sRGB";
+constexpr const char *kEtc1Extension = "GL_OES_compressed_ETC1_RGB8_texture";
 constexpr const char *kPalettedExtension = "GL_OES_compressed_paletted_texture";
 constexpr const char *kLimitedNpotExtension =
     "GL_APPLE_texture_2D_limited_npot";
 
 bool ContextSupportsPVRTC() {
     return ContextSupportsExtension(kPvrtcExtension);
+}
+
+bool ContextSupportsPVRTCSrgb() {
+    return ContextSupportsExtension(kPvrtcSrgbExtension);
+}
+
+bool ContextSupportsETC1() {
+    return ContextSupportsExtension(kEtc1Extension);
 }
 
 bool ContextSupportsPaletted() {
@@ -3916,6 +3958,8 @@ std::vector<const char *> MissingAdvertisedExtensions() {
     std::vector<const char *> missing;
     if(!EAGLContext.currentContext) return missing;
     if(!ContextSupportsPVRTC()) missing.push_back(kPvrtcExtension);
+    if(!ContextSupportsPVRTCSrgb()) missing.push_back(kPvrtcSrgbExtension);
+    if(!ContextSupportsETC1()) missing.push_back(kEtc1Extension);
     if(!ContextSupportsPaletted()) missing.push_back(kPalettedExtension);
     if(!ContextSupportsExtension(kLimitedNpotExtension)) {
         missing.push_back(kLimitedNpotExtension);
@@ -3931,7 +3975,8 @@ bool BuildAugmentedExtensionsString(std::string &out) {
     if(!raw) return false;
     out = reinterpret_cast<const char *>(raw);
     const char *const advertised[] = {
-        kPvrtcExtension, kPalettedExtension, kLimitedNpotExtension
+        kPvrtcExtension, kPvrtcSrgbExtension, kEtc1Extension,
+        kPalettedExtension, kLimitedNpotExtension
     };
     for(const char *ext : advertised) {
         if(!ExtensionListContains(out.c_str(), ext)) {
@@ -4176,6 +4221,11 @@ std::vector<GLint> BuildAugmentedCompressedTextureFormats() {
         kCompressedRgbPvrtc2bppV1Img,
         kCompressedRgbaPvrtc4bppV1Img,
         kCompressedRgbaPvrtc2bppV1Img,
+        kCompressedSrgbPvrtc2bppV1Ext,
+        kCompressedSrgbPvrtc4bppV1Ext,
+        kCompressedSrgbAlphaPvrtc2bppV1Ext,
+        kCompressedSrgbAlphaPvrtc4bppV1Ext,
+        kEtc1Rgb8Oes,
         kPalette4Rgb8Oes,
         kPalette4Rgba8Oes,
         kPalette4R5G6B5Oes,
@@ -4210,6 +4260,26 @@ template<typename T>
 bool TryDispatchAugmentedStateGetter(const LC32OpenGLESCall &call) {
     if(call.slotCount != 2 || !EAGLContext.currentContext) return false;
     const GLenum pname = SlotU32(call, 0);
+    if(pname == GL_NUM_SHADER_BINARY_FORMATS
+#ifdef GL_NUM_PROGRAM_BINARY_FORMATS
+       || pname == GL_NUM_PROGRAM_BINARY_FORMATS
+#else
+       || pname == 0x87FEu
+#endif
+       ) {
+        const T value = ConvertStateInt<T>(0);
+        WriteGuestArray(SlotU32(call, 1), &value, 1);
+        return true;
+    }
+    if(pname == GL_SHADER_BINARY_FORMATS
+#ifdef GL_PROGRAM_BINARY_FORMATS
+       || pname == GL_PROGRAM_BINARY_FORMATS
+#else
+       || pname == 0x87FFu
+#endif
+       ) {
+        return true;
+    }
     if(pname == GL_NUM_COMPRESSED_TEXTURE_FORMATS) {
         const std::vector<GLint> formats =
             BuildAugmentedCompressedTextureFormats();
@@ -4359,7 +4429,9 @@ bool QueryReadColorAttachmentRenderbufferSize(GLuint &rbNameOut,
 void UploadRgba8WithTightUnpack(bool image, GLenum target, GLint level,
                                 GLint xoffset, GLint yoffset,
                                 GLsizei width, GLsizei height, GLint border,
-                                const uint8_t *rgbaData) {
+                                const uint8_t *rgbaData,
+                                GLint internalFormat = GL_RGBA,
+                                GLenum uploadFormat = GL_RGBA) {
     GLint prevAlignment = 4;
     GLint prevRowLength = 0;
     GLint prevSkipPixels = 0;
@@ -4378,11 +4450,11 @@ void UploadRgba8WithTightUnpack(bool image, GLenum target, GLint level,
         if(prevSkipRows != 0) glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
     }
     if(image) {
-        glTexImage2D(target, level, GL_RGBA, width, height, border,
-            GL_RGBA, GL_UNSIGNED_BYTE, rgbaData);
+        glTexImage2D(target, level, internalFormat, width, height, border,
+            uploadFormat, GL_UNSIGNED_BYTE, rgbaData);
     } else {
         glTexSubImage2D(target, level, xoffset, yoffset, width, height,
-            GL_RGBA, GL_UNSIGNED_BYTE, rgbaData);
+            uploadFormat, GL_UNSIGNED_BYTE, rgbaData);
     }
     if(prevAlignment != 1) glPixelStorei(GL_UNPACK_ALIGNMENT, prevAlignment);
     if(es3) {
@@ -4395,10 +4467,49 @@ void UploadRgba8WithTightUnpack(bool image, GLenum target, GLint level,
     }
 }
 
+void UploadRgba8SrgbAware(bool image, GLenum target, GLint level,
+                          GLint xoffset, GLint yoffset,
+                          GLsizei width, GLsizei height, GLint border,
+                          const uint8_t *rgbaData, bool isSrgb) {
+    if(!isSrgb) {
+        UploadRgba8WithTightUnpack(image, target, level, xoffset, yoffset,
+            width, height, border, rgbaData);
+        return;
+    }
+    const bool es3 = CurrentContextIsES3();
+    const bool es2Srgb = !es3 && !CurrentContextIsES1() &&
+                         ContextSupportsExtension("GL_EXT_sRGB");
+    if(es3) {
+        PreservePendingGLErrors();
+        UploadRgba8WithTightUnpack(image, target, level, xoffset, yoffset,
+            width, height, border, rgbaData,
+            static_cast<GLint>(kGlSrgb8Alpha8), GL_RGBA);
+        const GLenum err = glGetError();
+        if(err == GL_NO_ERROR) return;
+        if(err != GL_INVALID_ENUM && err != GL_INVALID_OPERATION) {
+            SetBridgeError(err);
+            return;
+        }
+    } else if(es2Srgb) {
+        PreservePendingGLErrors();
+        UploadRgba8WithTightUnpack(image, target, level, xoffset, yoffset,
+            width, height, border, rgbaData,
+            static_cast<GLint>(kGlSrgbAlphaExt), kGlSrgbAlphaExt);
+        const GLenum err = glGetError();
+        if(err == GL_NO_ERROR) return;
+        if(err != GL_INVALID_ENUM && err != GL_INVALID_OPERATION) {
+            SetBridgeError(err);
+            return;
+        }
+    }
+    UploadRgba8WithTightUnpack(image, target, level, xoffset, yoffset,
+        width, height, border, rgbaData);
+}
+
 void UploadPvrtcFallback(bool image, GLenum target, GLint level,
                          GLint xoffset, GLint yoffset,
                          GLsizei width, GLsizei height, GLint border,
-                         bool is2bpp, bool hasAlpha,
+                         bool is2bpp, bool hasAlpha, bool isSrgb,
                          size_t imageSize, const void *data) {
     if(width < 0 || height < 0 || (!image && (xoffset < 0 || yoffset < 0))) {
         SetBridgeError(GL_INVALID_VALUE);
@@ -4406,8 +4517,8 @@ void UploadPvrtcFallback(bool image, GLenum target, GLint level,
     }
     if(width == 0 || height == 0) {
         if(image) {
-            UploadRgba8WithTightUnpack(true, target, level, 0, 0,
-                width, height, border, nullptr);
+            UploadRgba8SrgbAware(true, target, level, 0, 0,
+                width, height, border, nullptr, isSrgb);
         }
         return;
     }
@@ -4428,17 +4539,154 @@ void UploadPvrtcFallback(bool image, GLenum target, GLint level,
                 (level < 31) ? std::max<GLsizei>(1, meta.height >> level) : 1;
             if(xoffset == 0 && yoffset == 0 &&
                width == mipW && height == mipH) {
-                UploadRgba8WithTightUnpack(true, target, level, 0, 0,
-                    width, height, 0, rgba.data());
+                UploadRgba8SrgbAware(true, target, level, 0, 0,
+                    width, height, 0, rgba.data(), isSrgb);
             } else {
-                UploadRgba8WithTightUnpack(true, target, level, 0, 0,
-                    mipW, mipH, 0, nullptr);
-                UploadRgba8WithTightUnpack(false, target, level, xoffset,
-                    yoffset, width, height, 0, rgba.data());
+                UploadRgba8SrgbAware(true, target, level, 0, 0,
+                    mipW, mipH, 0, nullptr, isSrgb);
+                UploadRgba8SrgbAware(false, target, level, xoffset,
+                    yoffset, width, height, 0, rgba.data(), isSrgb);
             }
             MarkPvrtcTexStorageLevelMaterialized(texId, face, level);
             return;
         }
+    }
+    UploadRgba8SrgbAware(image, target, level, xoffset, yoffset,
+        width, height, border, rgba.data(), isSrgb);
+}
+
+// Clean-room ETC1 (GL_OES_compressed_ETC1_RGB8_texture) 4x4 block -> RGBA8 decoder.
+uint8_t ClampEtc1Byte(int value) {
+    if(value < 0) return 0u;
+    if(value > 255) return 255u;
+    return static_cast<uint8_t>(value);
+}
+
+bool DecodeEtc1ToRGBA8(const uint8_t *data, size_t dataSize,
+                       GLsizei width, GLsizei height,
+                       std::vector<uint8_t> &rgba) {
+    if(width <= 0 || height <= 0 || !data) return false;
+    const size_t w = static_cast<size_t>(width);
+    const size_t h = static_cast<size_t>(height);
+    const size_t blocksX = (w + 3u) / 4u;
+    const size_t blocksY = (h + 3u) / 4u;
+    size_t blockCount = 0;
+    size_t requiredBytes = 0;
+    size_t pixelCount = 0;
+    size_t outBytes = 0;
+    if(!CheckedByteCount(blocksX, blocksY, blockCount) ||
+       !CheckedByteCount(blockCount, 8u, requiredBytes) ||
+       !CheckedByteCount(w, h, pixelCount) ||
+       !CheckedByteCount(pixelCount, 4u, outBytes) ||
+       dataSize < requiredBytes) {
+        return false;
+    }
+    rgba.assign(outBytes, 0u);
+    static constexpr int kModifierTables[8][4] = {
+        {   2,   8,   -2,   -8 },
+        {   5,  17,   -5,  -17 },
+        {   9,  29,   -9,  -29 },
+        {  13,  42,  -13,  -42 },
+        {  18,  60,  -18,  -60 },
+        {  24,  80,  -24,  -80 },
+        {  33, 106,  -33, -106 },
+        {  47, 183,  -47, -183 },
+    };
+    const uint8_t *src = data;
+    for(size_t by = 0; by < blocksY; ++by) {
+        for(size_t bx = 0; bx < blocksX; ++bx, src += 8) {
+            const uint8_t b0 = src[0];
+            const uint8_t b1 = src[1];
+            const uint8_t b2 = src[2];
+            const uint8_t b3 = src[3];
+            const bool diff = (b3 & 0x02u) != 0u;
+            const bool flip = (b3 & 0x01u) != 0u;
+            const int table1 = (b3 >> 5) & 0x07;
+            const int table2 = (b3 >> 2) & 0x07;
+            int r1, g1, bl1, r2, g2, bl2;
+            if(diff) {
+                const int br1 = (b0 >> 3) & 0x1F;
+                const int bg1 = (b1 >> 3) & 0x1F;
+                const int bb1 = (b2 >> 3) & 0x1F;
+                int dr = b0 & 0x07;
+                int dg = b1 & 0x07;
+                int db = b2 & 0x07;
+                if(dr >= 4) dr -= 8;
+                if(dg >= 4) dg -= 8;
+                if(db >= 4) db -= 8;
+                const int br2 = (br1 + dr) & 0x1F;
+                const int bg2 = (bg1 + dg) & 0x1F;
+                const int bb2 = (bb1 + db) & 0x1F;
+                r1 = (br1 << 3) | (br1 >> 2);
+                g1 = (bg1 << 3) | (bg1 >> 2);
+                bl1 = (bb1 << 3) | (bb1 >> 2);
+                r2 = (br2 << 3) | (br2 >> 2);
+                g2 = (bg2 << 3) | (bg2 >> 2);
+                bl2 = (bb2 << 3) | (bb2 >> 2);
+            } else {
+                const int br1 = (b0 >> 4) & 0x0F;
+                const int br2 = b0 & 0x0F;
+                const int bg1 = (b1 >> 4) & 0x0F;
+                const int bg2 = b1 & 0x0F;
+                const int bb1 = (b2 >> 4) & 0x0F;
+                const int bb2 = b2 & 0x0F;
+                r1 = (br1 << 4) | br1;
+                g1 = (bg1 << 4) | bg1;
+                bl1 = (bb1 << 4) | bb1;
+                r2 = (br2 << 4) | br2;
+                g2 = (bg2 << 4) | bg2;
+                bl2 = (bb2 << 4) | bb2;
+            }
+            const uint32_t msb = (static_cast<uint32_t>(src[4]) << 8) |
+                                  static_cast<uint32_t>(src[5]);
+            const uint32_t lsb = (static_cast<uint32_t>(src[6]) << 8) |
+                                  static_cast<uint32_t>(src[7]);
+            for(size_t py = 0; py < 4u; ++py) {
+                const size_t y = by * 4u + py;
+                if(y >= h) break;
+                for(size_t px = 0; px < 4u; ++px) {
+                    const size_t x = bx * 4u + px;
+                    if(x >= w) break;
+                    const uint32_t bitIdx = static_cast<uint32_t>(px * 4u + py);
+                    const uint32_t idx = (((msb >> bitIdx) & 1u) << 1) |
+                                          ((lsb >> bitIdx) & 1u);
+                    const bool sub2 = flip ? (py >= 2u) : (px >= 2u);
+                    const int mod = kModifierTables[sub2 ? table2 : table1][idx];
+                    const int br = sub2 ? r2 : r1;
+                    const int bg = sub2 ? g2 : g1;
+                    const int bb = sub2 ? bl2 : bl1;
+                    uint8_t *dst = rgba.data() + (y * w + x) * 4u;
+                    dst[0] = ClampEtc1Byte(br + mod);
+                    dst[1] = ClampEtc1Byte(bg + mod);
+                    dst[2] = ClampEtc1Byte(bb + mod);
+                    dst[3] = 255u;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+void UploadEtc1Fallback(bool image, GLenum target, GLint level,
+                        GLint xoffset, GLint yoffset,
+                        GLsizei width, GLsizei height, GLint border,
+                        size_t imageSize, const void *data) {
+    if(width < 0 || height < 0 || (!image && (xoffset < 0 || yoffset < 0))) {
+        SetBridgeError(GL_INVALID_VALUE);
+        return;
+    }
+    if(width == 0 || height == 0) {
+        if(image) {
+            UploadRgba8WithTightUnpack(true, target, level, 0, 0,
+                width, height, border, nullptr);
+        }
+        return;
+    }
+    std::vector<uint8_t> rgba;
+    if(!DecodeEtc1ToRGBA8(static_cast<const uint8_t *>(data), imageSize,
+                         width, height, rgba)) {
+        SetBridgeError(GL_INVALID_VALUE);
+        return;
     }
     UploadRgba8WithTightUnpack(image, target, level, xoffset, yoffset,
         width, height, border, rgba.data());
@@ -4449,6 +4697,12 @@ void UploadPalettedFallback(GLenum target, GLint level, GLenum format,
                             const PalettedFormatInfo &info,
                             size_t imageSize, const void *data) {
     if(width < 0 || height < 0) {
+        SetBridgeError(GL_INVALID_VALUE);
+        return;
+    }
+    GLint maxTexSize = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTexSize);
+    if(maxTexSize > 0 && (width > maxTexSize || height > maxTexSize)) {
         SetBridgeError(GL_INVALID_VALUE);
         return;
     }
@@ -5921,12 +6175,84 @@ std::string StripGlslComments(const std::string &src) {
 
 bool PatchFragmentShaderShadowSamplers(std::string &src, bool isFragment);
 
+bool GlslContainsIdentifier(const std::string &src, const char *ident) {
+    const size_t len = strlen(ident);
+    size_t pos = 0;
+    while((pos = src.find(ident, pos)) != std::string::npos) {
+        const bool leftOk = (pos == 0) || !IsGlslIdentChar(src[pos - 1]);
+        const bool rightOk = (pos + len >= src.size()) ||
+                             !IsGlslIdentChar(src[pos + len]);
+        if(leftOk && rightOk) return true;
+        pos += len;
+    }
+    return false;
+}
+
+bool GlslHasExtensionDirective(const std::string &src, const char *extName) {
+    const size_t extLen = strlen(extName);
+    size_t pos = 0;
+    bool atLineStart = true;
+    while(pos < src.size()) {
+        const char ch = src[pos];
+        if(atLineStart && ch == '#') {
+            size_t argStart = 0;
+            const std::string directive =
+                ReadGlslPreprocessorDirective(src, pos, argStart);
+            if(directive == "extension") {
+                size_t lineEnd = pos;
+                SkipGlslPreprocessorLine(src, lineEnd);
+                const std::string line = src.substr(argStart, lineEnd - argStart);
+                size_t found = line.find(extName);
+                while(found != std::string::npos) {
+                    const bool leftOk = (found == 0) ||
+                        !IsGlslIdentChar(line[found - 1]);
+                    const bool rightOk = (found + extLen >= line.size()) ||
+                        !IsGlslIdentChar(line[found + extLen]);
+                    if(leftOk && rightOk) return true;
+                    found = line.find(extName, found + extLen);
+                }
+                pos = lineEnd;
+                atLineStart = true;
+                continue;
+            }
+        }
+        if(ch == '\n') atLineStart = true;
+        else if(!IsGlslWhitespace(ch)) atLineStart = false;
+        ++pos;
+    }
+    return false;
+}
+
+bool EnsureGlslExtensionEnabled(std::string &src, const char *extName) {
+    if(GlslHasExtensionDirective(src, extName)) return false;
+    const size_t insertPos = FindGlslExtensionInsertPos(src);
+    std::string directive = "#extension ";
+    directive += extName;
+    directive += " : enable\n";
+    if(insertPos > 0 && src[insertPos - 1] != '\n') {
+        directive.insert(directive.begin(), '\n');
+    }
+    src.insert(insertPos, directive);
+    return true;
+}
+
 bool PatchGlslShaderSource(std::string &source, bool isFragment) {
     std::string stripped = StripGlslComments(source);
     bool modified = (stripped != source);
     if(modified) source.swap(stripped);
     modified = HoistGlslExtensions(source) || modified;
     if(isFragment) {
+        if(!IsGlslES300OrHigher(source) &&
+           (GlslContainsIdentifier(source, "dFdx") ||
+            GlslContainsIdentifier(source, "dFdy") ||
+            GlslContainsIdentifier(source, "fwidth"))) {
+            modified = EnsureGlslExtensionEnabled(source,
+                "GL_OES_standard_derivatives") || modified;
+        }
+        if(GlslContainsIdentifier(source, "gl_LastFragData")) {
+            modified = EnsureGlslExtensionEnabled(source,
+                "GL_EXT_shader_framebuffer_fetch") || modified;
+        }
         modified = PatchFragmentShaderPrecision(source) || modified;
     }
     if(!ContextSupportsShadowSamplers()) {
@@ -6869,6 +7195,26 @@ bool PatchFragmentShaderShadowSamplers(std::string &src,
             drawableLayer.drawableProperties = nil;
         }
         drawableLayer.drawableProperties = normalized;
+        // Clamp guest CAEAGLLayer.contentsScale to the guest main screen scale
+        // (capped at 2.0) to avoid oversized drawables/border artifacts in
+        // legacy games such as Real Racing 2 and BioShock.
+        CGFloat maxScale = 2.0;
+        Class screenClass = NSClassFromString(@"UIScreen");
+        if(screenClass && [screenClass respondsToSelector:@selector(mainScreen)]) {
+            id mainScreen = [screenClass performSelector:@selector(mainScreen)];
+            if(mainScreen) {
+                id scaleValue = [mainScreen valueForKey:@"scale"];
+                if([scaleValue respondsToSelector:@selector(doubleValue)]) {
+                    const double s = [scaleValue doubleValue];
+                    if(s > 0.0 && s < static_cast<double>(maxScale)) {
+                        maxScale = static_cast<CGFloat>(s);
+                    }
+                }
+            }
+        }
+        if(drawableLayer.contentsScale > maxScale) {
+            drawableLayer.contentsScale = maxScale;
+        }
     }
 
     BOOL result = [self lc32_renderbufferStorage:target
@@ -6892,6 +7238,72 @@ bool PatchFragmentShaderShadowSamplers(std::string &src,
     }
     result = ReconcileDrawableStorage(self, target, drawable, drawableLayer,
         result);
+    if(result && drawableLayer && target == GL_RENDERBUFFER &&
+       self == EAGLContext.currentContext) {
+        // Clear freshly allocated drawable renderbuffer storage to opaque black
+        // so uninitialized green/garbage borders never flash on first frame.
+        GLint rbName = 0;
+        glGetIntegerv(GL_RENDERBUFFER_BINDING, &rbName);
+        if(rbName > 0) {
+            PreservePendingGLErrors();
+            const bool es1 = CurrentContextIsES1();
+            GLint prevFbo = 0;
+            GLfloat prevClear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            GLboolean prevMask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+            const GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+            glGetIntegerv(es1 ? GL_FRAMEBUFFER_BINDING_OES
+                              : GL_FRAMEBUFFER_BINDING, &prevFbo);
+            glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClear);
+            glGetBooleanv(GL_COLOR_WRITEMASK, prevMask);
+            GLuint tempFbo = 0;
+            if(es1) {
+                glGenFramebuffersOES(1, &tempFbo);
+                glBindFramebufferOES(GL_FRAMEBUFFER_OES, tempFbo);
+                glFramebufferRenderbufferOES(GL_FRAMEBUFFER_OES,
+                    GL_COLOR_ATTACHMENT0_OES, GL_RENDERBUFFER_OES,
+                    static_cast<GLuint>(rbName));
+                if(glCheckFramebufferStatusOES(GL_FRAMEBUFFER_OES) ==
+                   GL_FRAMEBUFFER_COMPLETE_OES) {
+                    if(prevScissor) glDisable(GL_SCISSOR_TEST);
+                    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                    glColorMask(prevMask[0], prevMask[1], prevMask[2],
+                        prevMask[3]);
+                    glClearColor(prevClear[0], prevClear[1], prevClear[2],
+                        prevClear[3]);
+                    if(prevScissor) glEnable(GL_SCISSOR_TEST);
+                }
+                glBindFramebufferOES(GL_FRAMEBUFFER_OES,
+                    static_cast<GLuint>(prevFbo));
+                if(tempFbo) glDeleteFramebuffersOES(1, &tempFbo);
+            } else {
+                glGenFramebuffers(1, &tempFbo);
+                glBindFramebuffer(GL_FRAMEBUFFER, tempFbo);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER,
+                    GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER,
+                    static_cast<GLuint>(rbName));
+                if(glCheckFramebufferStatus(GL_FRAMEBUFFER) ==
+                   GL_FRAMEBUFFER_COMPLETE) {
+                    if(prevScissor) glDisable(GL_SCISSOR_TEST);
+                    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                    glColorMask(prevMask[0], prevMask[1], prevMask[2],
+                        prevMask[3]);
+                    glClearColor(prevClear[0], prevClear[1], prevClear[2],
+                        prevClear[3]);
+                    if(prevScissor) glEnable(GL_SCISSOR_TEST);
+                }
+                glBindFramebuffer(GL_FRAMEBUFFER,
+                    static_cast<GLuint>(prevFbo));
+                if(tempFbo) glDeleteFramebuffers(1, &tempFbo);
+            }
+            for(int i = 0; i < 8; ++i) {
+                if(glGetError() == GL_NO_ERROR) break;
+            }
+        }
+    }
     if(result && drawableLayer && !pthread_main_np()) {
         // Storage publishes the drawable's image queue through Core Animation.
         // Legacy render threads often have no run loop to commit that implicit
@@ -7609,13 +8021,17 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
             const GLsizei height = I(4);
             bool pvrtc2bpp = false;
             bool pvrtcAlpha = false;
-            if(!ContextSupportsPVRTC() &&
-               IsPvrtc1Format(internalformat, pvrtc2bpp, pvrtcAlpha)) {
+            bool pvrtcSrgb = false;
+            if(IsPvrtc1Format(internalformat, pvrtc2bpp, pvrtcAlpha,
+                              &pvrtcSrgb) &&
+               !(pvrtcSrgb ? ContextSupportsPVRTCSrgb()
+                           : ContextSupportsPVRTC())) {
                 if(levels <= 0 || width <= 0 || height <= 0) {
                     SetBridgeError(GL_INVALID_VALUE);
                     return 0;
                 }
-                if(RecordPvrtcTexStorageForBoundTexture(target, levels, width,
+                if(!pvrtcSrgb &&
+                   RecordPvrtcTexStorageForBoundTexture(target, levels, width,
                                                          height, pvrtc2bpp,
                                                          pvrtcAlpha)) {
                     return 0;
@@ -7894,16 +8310,9 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
         }
         case LC32OpenGLESOpProgramBinary: {
             REQUIRE(4);
-            const int32_t length = I(3);
-            if(length < 0) {
-                SetBridgeError(GL_INVALID_VALUE);
-                return 0;
-            }
-            std::vector<uint8_t> binary;
-            if(!ReadGuestBytes(U(2), static_cast<size_t>(length), binary))
-                return 0;
-            glProgramBinary(U(0), U(1), length ? binary.data() : nullptr,
-                length);
+            // Program binaries are hidden from guests so host driver formats
+            // never leak across architectures or driver versions.
+            SetBridgeError(GL_INVALID_ENUM);
             return 0;
         }
         case LC32OpenGLESOpGetActiveUniformBlockName: {
@@ -7990,24 +8399,9 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
         }
         case LC32OpenGLESOpGetProgramBinary: {
             REQUIRE(5);
-            const int32_t size = I(1);
-            if(size < 0 || static_cast<size_t>(size) > kMaximumTransfer ||
-               (size && !U(4))) {
-                SetBridgeError(GL_INVALID_VALUE);
-                return 0;
-            }
-            std::vector<uint8_t> binary(static_cast<size_t>(size));
-            GLsizei length = 0;
-            GLenum format = 0;
-            glGetProgramBinary(U(0), size, &length, &format,
-                size ? binary.data() : nullptr);
-            if(U(2)) WriteGuestArray(U(2), &length, 1);
-            if(U(3)) WriteGuestArray(U(3), &format, 1);
-            if(size && length > 0) {
-                const size_t written = std::min(static_cast<size_t>(size),
-                    static_cast<size_t>(length));
-                WriteGuestBytes(U(4), binary.data(), written);
-            }
+            const GLsizei zeroLength = 0;
+            if(U(2)) WriteGuestArray(U(2), &zeroLength, 1);
+            SetBridgeError(GL_INVALID_OPERATION);
             return 0;
         }
         case LC32OpenGLESOpGetSamplerParameterfv:
@@ -8161,8 +8555,9 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
             const GLenum format = image ? U(2) : U(6);
             bool pvrtc2bpp = false;
             bool pvrtcAlpha = false;
+            bool pvrtcSrgb = false;
             if(!unpackBuffer &&
-               IsPvrtc1Format(format, pvrtc2bpp, pvrtcAlpha)) {
+               IsPvrtc1Format(format, pvrtc2bpp, pvrtcAlpha, &pvrtcSrgb)) {
                 const GLenum target = U(0);
                 const GLint level = I(1);
                 const GLint xoffset = image ? 0 : I(2);
@@ -8171,10 +8566,13 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                 const GLsizei height = image ? I(4) : I(5);
                 const GLint border = image ? I(5) : 0;
                 const size_t dataSize = static_cast<size_t>(signedSize);
-                if(!ContextSupportsPVRTC()) {
+                const bool nativeSupported = pvrtcSrgb
+                    ? ContextSupportsPVRTCSrgb()
+                    : ContextSupportsPVRTC();
+                if(!nativeSupported) {
                     UploadPvrtcFallback(image, target, level, xoffset, yoffset,
                         width, height, border, pvrtc2bpp, pvrtcAlpha,
-                        dataSize, data);
+                        pvrtcSrgb, dataSize, data);
                     return 0;
                 }
                 PreservePendingGLErrors();
@@ -8189,7 +8587,59 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                 if(error == GL_INVALID_ENUM) {
                     UploadPvrtcFallback(image, target, level, xoffset, yoffset,
                         width, height, border, pvrtc2bpp, pvrtcAlpha,
-                        dataSize, data);
+                        pvrtcSrgb, dataSize, data);
+                } else if(error != GL_NO_ERROR) {
+                    SetBridgeError(error);
+                }
+                return 0;
+            }
+            if(!unpackBuffer && format == kEtc1Rgb8Oes) {
+                const GLenum target = U(0);
+                const GLint level = I(1);
+                const GLint xoffset = image ? 0 : I(2);
+                const GLint yoffset = image ? 0 : I(3);
+                const GLsizei width = image ? I(3) : I(4);
+                const GLsizei height = image ? I(4) : I(5);
+                const GLint border = image ? I(5) : 0;
+                const size_t dataSize = static_cast<size_t>(signedSize);
+                if(CurrentContextIsES3()) {
+                    // ETC2 is strictly backwards-compatible with ETC1.
+                    PreservePendingGLErrors();
+                    if(image) {
+                        glCompressedTexImage2D(target, level,
+                            kCompressedRgb8Etc2, width, height, border,
+                            signedSize, data);
+                    } else {
+                        glCompressedTexSubImage2D(target, level, xoffset,
+                            yoffset, width, height, kCompressedRgb8Etc2,
+                            signedSize, data);
+                    }
+                    const GLenum error = glGetError();
+                    if(error == GL_INVALID_ENUM) {
+                        UploadEtc1Fallback(image, target, level, xoffset,
+                            yoffset, width, height, border, dataSize, data);
+                    } else if(error != GL_NO_ERROR) {
+                        SetBridgeError(error);
+                    }
+                    return 0;
+                }
+                if(!ContextSupportsETC1()) {
+                    UploadEtc1Fallback(image, target, level, xoffset, yoffset,
+                        width, height, border, dataSize, data);
+                    return 0;
+                }
+                PreservePendingGLErrors();
+                if(image) {
+                    glCompressedTexImage2D(target, level, format, width,
+                        height, border, signedSize, data);
+                } else {
+                    glCompressedTexSubImage2D(target, level, xoffset, yoffset,
+                        width, height, format, signedSize, data);
+                }
+                const GLenum error = glGetError();
+                if(error == GL_INVALID_ENUM) {
+                    UploadEtc1Fallback(image, target, level, xoffset, yoffset,
+                        width, height, border, dataSize, data);
                 } else if(error != GL_NO_ERROR) {
                     SetBridgeError(error);
                 }
@@ -8369,16 +8819,37 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
         }
         case LC32OpenGLESOpGetInteger64vAPPLE: {
             REQUIRE(2);
-            const size_t count = StateElementCount(U(0));
+            const GLenum pname = U(0);
+            if(pname == GL_NUM_SHADER_BINARY_FORMATS
+#ifdef GL_NUM_PROGRAM_BINARY_FORMATS
+               || pname == GL_NUM_PROGRAM_BINARY_FORMATS
+#else
+               || pname == 0x87FEu
+#endif
+               ) {
+                const GLint64 zero = 0;
+                WriteGuestArray(U(1), &zero, 1);
+                return 0;
+            }
+            if(pname == GL_SHADER_BINARY_FORMATS
+#ifdef GL_PROGRAM_BINARY_FORMATS
+               || pname == GL_PROGRAM_BINARY_FORMATS
+#else
+               || pname == 0x87FFu
+#endif
+               ) {
+                return 0;
+            }
+            const size_t count = StateElementCount(pname);
             if(count == std::numeric_limits<size_t>::max()) {
                 SetBridgeError(GL_INVALID_ENUM);
                 return 0;
             }
             std::vector<GLint64> values(std::max<size_t>(count, 1));
             if(CurrentContextIsES3())
-                glGetInteger64v(U(0), values.data());
+                glGetInteger64v(pname, values.data());
             else
-                glGetInteger64vAPPLE(U(0), values.data());
+                glGetInteger64vAPPLE(pname, values.data());
             WriteGuestArray(U(1), values.data(), count);
             return 0;
         }
@@ -8904,8 +9375,68 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                 return 0;
             }
             std::vector<uint8_t> pixels(byteCount);
-            glReadPixels(I(0), I(1), I(2), I(3), U(4), U(5),
-                byteCount ? pixels.data() : nullptr);
+            const GLenum readFormat = U(4);
+            const GLenum readType = U(5);
+            const bool isImgFallbackFormat =
+                (readFormat == kGlBgraExtValue ||
+                 readType == kUnsignedShort4444RevImg);
+            if(isImgFallbackFormat && I(2) > 0 && I(3) > 0) {
+                PreservePendingGLErrors();
+                glReadPixels(I(0), I(1), I(2), I(3), readFormat, readType,
+                    byteCount ? pixels.data() : nullptr);
+                const GLenum readErr = glGetError();
+                if(readErr == GL_INVALID_ENUM ||
+                   readErr == GL_INVALID_OPERATION) {
+                    const size_t w = static_cast<size_t>(I(2));
+                    const size_t h = static_cast<size_t>(I(3));
+                    std::vector<uint8_t> rgba(w * h * 4u);
+                    GLint prevPackAlign = 4;
+                    glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlign);
+                    if(prevPackAlign != 1) glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                    glReadPixels(I(0), I(1), I(2), I(3), GL_RGBA,
+                        GL_UNSIGNED_BYTE, rgba.data());
+                    if(prevPackAlign != 1)
+                        glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlign);
+                    for(size_t row = 0; row < h; ++row) {
+                        uint8_t *dstRow = pixels.data() + dataOffset +
+                                          row * rowStride;
+                        const uint8_t *srcRow = rgba.data() + row * w * 4u;
+                        for(size_t col = 0; col < w; ++col) {
+                            const uint8_t r = srcRow[col * 4u + 0u];
+                            const uint8_t g = srcRow[col * 4u + 1u];
+                            const uint8_t b = srcRow[col * 4u + 2u];
+                            const uint8_t a = srcRow[col * 4u + 3u];
+                            if(readType == kUnsignedShort4444RevImg) {
+                                // GL_IMG_read_format: 4_4_4_4_REV places A in
+                                // [15:12] and reverses RGB order for BGRA vs RGBA.
+                                const uint16_t packed =
+                                    (readFormat == kGlBgraExtValue)
+                                    ? static_cast<uint16_t>(
+                                          ((a >> 4) << 12) | ((r >> 4) << 8) |
+                                          ((g >> 4) << 4) | (b >> 4))
+                                    : static_cast<uint16_t>(
+                                          ((a >> 4) << 12) | ((b >> 4) << 8) |
+                                          ((g >> 4) << 4) | (r >> 4));
+                                dstRow[col * 2u + 0u] =
+                                    static_cast<uint8_t>(packed & 0xFFu);
+                                dstRow[col * 2u + 1u] =
+                                    static_cast<uint8_t>(packed >> 8);
+                            } else if(readType == GL_UNSIGNED_BYTE &&
+                                      readFormat == kGlBgraExtValue) {
+                                dstRow[col * 4u + 0u] = b;
+                                dstRow[col * 4u + 1u] = g;
+                                dstRow[col * 4u + 2u] = r;
+                                dstRow[col * 4u + 3u] = a;
+                            }
+                        }
+                    }
+                } else if(readErr != GL_NO_ERROR) {
+                    SetBridgeError(readErr);
+                }
+            } else {
+                glReadPixels(I(0), I(1), I(2), I(3), readFormat, readType,
+                    byteCount ? pixels.data() : nullptr);
+            }
             if(rowBytes) {
                 for(GLsizei row = 0; row < I(3); ++row) {
                     const size_t rowOffset = dataOffset +
