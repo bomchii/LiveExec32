@@ -44,6 +44,7 @@
 extern "C" void LC32ConfigureLegacyAppTransportSecurity(
     uint32_t guestSDKVersion);
 extern "C" void LC32MountFoundationTemporaryDirectory();
+extern "C" void LC32StartHangWatchdogIfConfigured(void);
 
 static uint32_t guestExecutableSDKVersion;
 
