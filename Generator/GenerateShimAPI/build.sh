@@ -10,9 +10,10 @@ CLANG=$(xcrun --sdk macosx --find clang)
 MODULE_CACHE=${CLANG_MODULE_CACHE_PATH:-$REPO_ROOT/.theos/module-cache}
 mkdir -p "$MODULE_CACHE"
 
+HOST_ARCH=$(uname -m)
 compile_catalyst() {
     "$CLANG" \
-        -target arm64-apple-ios13.1-macabi \
+        -target "${HOST_ARCH}-apple-ios13.1-macabi" \
         -isysroot "$MACOSX_SDK_DIR" \
         -isystem "$MACOSX_SDK_DIR/System/iOSSupport/usr/include" \
         -iframework "$MACOSX_SDK_DIR/System/iOSSupport/System/Library/Frameworks" \
