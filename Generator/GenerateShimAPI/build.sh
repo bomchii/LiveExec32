@@ -32,8 +32,10 @@ compile_catalyst opengles.m \
     -framework QuartzCore \
     -o GenerateShimOpenGLES
 
-# These are host-side Catalyst generators. The linker gives them a valid ad-hoc
-# signature; applying the iOS guest entitlements with ldid makes them unlaunchable
-# on macOS.
+# These are host-side Catalyst generators. Apple Silicon ld adds an ad-hoc
+# signature automatically, while x86_64 ld does not; sign ad-hoc explicitly
+# on macOS (never apply iOS guest entitlements with ldid).
+/usr/bin/codesign --force --sign - GenerateShimObjC
+/usr/bin/codesign --force --sign - GenerateShimOpenGLES
 /usr/bin/codesign --verify --strict GenerateShimObjC
 /usr/bin/codesign --verify --strict GenerateShimOpenGLES
