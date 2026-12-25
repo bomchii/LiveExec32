@@ -1524,3 +1524,221 @@ int os_system_version_get_current_version(struct lc32_os_system_version *ver) {
     ver->patch = 3;
     return 0;
 }
+
+/* =========================================================================
+ * Legacy liblaunch / vproc / mpm / xpc_pointer stubs imported by libSystem
+ * ========================================================================= */
+
+__attribute__((visibility("default")))
+pid_t _spawn_via_launchd(const char *label, const char *const *argv, const void *spawnd) {
+    (void)label; (void)argv; (void)spawnd;
+    errno = ENOSYS;
+    return -1;
+}
+
+__attribute__((visibility("default")))
+void _vproc_logv(int pri, int err, const char *msg, va_list ap) {
+    (void)pri; (void)err; (void)msg; (void)ap;
+}
+
+__attribute__((visibility("default")))
+void *_vproc_standby_begin(vproc_t vp) {
+    (void)vp;
+    return NULL;
+}
+
+__attribute__((visibility("default")))
+void _vproc_standby_end(vproc_t vp, void *handle) {
+    (void)vp; (void)handle;
+}
+
+__attribute__((visibility("default")))
+kern_return_t bootstrap_lookup_children(mach_port_t bp, void *children, void *names, void *types, mach_msg_type_number_t *ncnt) {
+    (void)bp; (void)children; (void)names; (void)types;
+    if (ncnt) *ncnt = 0;
+    return KERN_FAILURE;
+}
+
+__attribute__((visibility("default")))
+int create_and_switch_to_per_session_launchd(const char *login, unsigned int flags, ...) {
+    (void)login; (void)flags;
+    errno = ENOSYS;
+    return -1;
+}
+
+__attribute__((visibility("default")))
+size_t launch_data_pack(launch_data_t d, void *where, size_t len, int *fd_where, size_t *fd_cnt) {
+    (void)d; (void)where; (void)len; (void)fd_where;
+    if (fd_cnt) *fd_cnt = 0;
+    return 0;
+}
+
+__attribute__((visibility("default")))
+bool launch_data_set_bool(launch_data_t ld, bool val) {
+    (void)ld; (void)val;
+    return false;
+}
+
+__attribute__((visibility("default")))
+bool launch_data_set_errno(launch_data_t ld, int e) {
+    (void)ld; (void)e;
+    return false;
+}
+
+__attribute__((visibility("default")))
+bool launch_data_set_fd(launch_data_t ld, int fd) {
+    (void)ld; (void)fd;
+    return false;
+}
+
+__attribute__((visibility("default")))
+bool launch_data_set_integer(launch_data_t ld, long long val) {
+    (void)ld; (void)val;
+    return false;
+}
+
+__attribute__((visibility("default")))
+bool launch_data_set_machport(launch_data_t ld, mach_port_t mp) {
+    (void)ld; (void)mp;
+    return false;
+}
+
+__attribute__((visibility("default")))
+bool launch_data_set_opaque(launch_data_t ld, const void *bytes, size_t sz) {
+    (void)ld; (void)bytes; (void)sz;
+    return false;
+}
+
+__attribute__((visibility("default")))
+bool launch_data_set_real(launch_data_t ld, double val) {
+    (void)ld; (void)val;
+    return false;
+}
+
+__attribute__((visibility("default")))
+bool launch_data_set_string(launch_data_t ld, const char *val) {
+    (void)ld; (void)val;
+    return false;
+}
+
+__attribute__((visibility("default")))
+launch_data_t launch_data_unpack(void *data, size_t data_size, int *fds, size_t fd_cnt, size_t *data_offset, size_t *fd_offset) {
+    (void)data; (void)data_size; (void)fds; (void)fd_cnt; (void)data_offset; (void)fd_offset;
+    return NULL;
+}
+
+__attribute__((visibility("default")))
+pid_t launch_wait(mach_port_t port) {
+    (void)port;
+    errno = ENOSYS;
+    return -1;
+}
+
+__attribute__((visibility("default")))
+int launchd_close(void *l, void (*closefunc)(int)) {
+    (void)l; (void)closefunc;
+    return -1;
+}
+
+__attribute__((visibility("default")))
+void *launchd_fdopen(int fd, int msg_type) {
+    (void)fd; (void)msg_type;
+    return NULL;
+}
+
+__attribute__((visibility("default")))
+int launchd_getfd(void *l) {
+    (void)l;
+    return -1;
+}
+
+__attribute__((visibility("default")))
+int launchd_msg_recv(void *l, void (*c)(void *, void *), void *context) {
+    (void)l; (void)c; (void)context;
+    return -1;
+}
+
+__attribute__((visibility("default")))
+int launchd_msg_send(void *l, void *d) {
+    (void)l; (void)d;
+    return -1;
+}
+
+__attribute__((visibility("default")))
+int load_launchd_jobs_at_loginwindow_prompt(int flags, ...) {
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
+}
+
+__attribute__((visibility("default")))
+int mpm_uncork_fork(mach_port_t port) {
+    (void)port;
+    errno = ENOSYS;
+    return -1;
+}
+
+__attribute__((visibility("default")))
+int mpm_wait(mach_port_t port, int *status) {
+    (void)port;
+    if (status) *status = 0;
+    errno = ENOSYS;
+    return -1;
+}
+
+__attribute__((visibility("default")))
+int reboot2(uint64_t flags) {
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
+}
+
+__attribute__((visibility("default")))
+void vproc_release(vproc_t vp) {
+    (void)vp;
+}
+
+__attribute__((visibility("default")))
+vproc_t vproc_retain(vproc_t vp) {
+    return vp;
+}
+
+__attribute__((visibility("default")))
+vproc_t vprocmgr_lookup_vproc(const char *label) {
+    (void)label;
+    return NULL;
+}
+
+__attribute__((visibility("default")))
+void *xpc_array_get_pointer(xpc_object_t xarray, size_t index) {
+    (void)xarray; (void)index;
+    return NULL;
+}
+
+__attribute__((visibility("default")))
+void xpc_array_set_pointer(xpc_object_t xarray, size_t index, void *value) {
+    (void)xarray; (void)index; (void)value;
+}
+
+__attribute__((visibility("default")))
+int64_t xpc_date_get_value_absolute(xpc_object_t xdate) {
+    (void)xdate;
+    return 0;
+}
+
+__attribute__((visibility("default")))
+void *xpc_dictionary_get_pointer(xpc_object_t xdict, const char *key) {
+    (void)xdict; (void)key;
+    return NULL;
+}
+
+__attribute__((visibility("default")))
+void xpc_dictionary_set_pointer(xpc_object_t xdict, const char *key, void *value) {
+    (void)xdict; (void)key; (void)value;
+}
+
+__attribute__((visibility("default")))
+void *xpc_pointer_get_value(xpc_object_t xptr) {
+    (void)xptr;
+    return NULL;
+}
