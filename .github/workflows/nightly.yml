@@ -11,12 +11,12 @@ on:
         description: "macOS runner label"
         required: false
         type: choice
-        default: macos-15
+        default: macos-15-intel
         options:
+          - macos-15-intel
           - macos-15
           - macos-latest
           - macos-26
-          - macos-15-intel
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -49,10 +49,44 @@ jobs:
 
     - name: Install build dependencies
       shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
       run: |
         set -euo pipefail
 
-        brew install make boost ldid
+        tools_dir="$RUNNER_TEMP/lc32-tools"
+        mkdir -p "$tools_dir"
+
+        # On Intel macOS Sequoia, Homebrew stopped providing bottles for boost/ldid
+        # (building boost+icu4c+cmake from source takes 30+ min). Install only make
+        # via brew, fetch prebuilt Procursus ldid, and extract header-only Boost.
+        if ! command -v gmake >/dev/null 2>&1; then
+          brew install make
+        fi
+
+        arch="$(uname -m)"
+        case "$arch" in
+          arm64|x86_64) ;;
+          *) echo "Unsupported macOS arch: $arch" >&2; exit 1 ;;
+        esac
+        curl --fail --location --retry 3 --output "$tools_dir/ldid" \
+          "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_${arch}"
+        chmod 0755 "$tools_dir/ldid"
+        "$tools_dir/ldid" -h >/dev/null 2>&1 || true
+
+        boost_root="$RUNNER_TEMP/boost-headers"
+        boost_archive="$RUNNER_TEMP/boost-1.86.0-b2-nodocs.tar.xz"
+        curl --fail --location --retry 3 --output "$boost_archive" \
+          https://github.com/boostorg/boost/releases/download/boost-1.86.0/boost-1.86.0-b2-nodocs.tar.xz
+        mkdir -p "$boost_root/include"
+        tar -xJf "$boost_archive" -C "$boost_root/include" --strip-components=1 boost-1.86.0/boost
+        rm -f "$boost_archive"
+        test -f "$boost_root/include/boost/version.hpp"
+        echo "BOOST_ROOT=$boost_root" >> "$GITHUB_ENV"
+        echo "Boost_INCLUDE_DIR=$boost_root/include" >> "$GITHUB_ENV"
+        echo "CMAKE_PREFIX_PATH=$boost_root" >> "$GITHUB_ENV"
 
         theos="$RUNNER_TEMP/theos"
         theos_commit=5280bd038207e14f8bd76f5417aa2fe641c03228
@@ -74,12 +108,11 @@ jobs:
 
         pzb_archive="$RUNNER_TEMP/pzb.zip"
         pzb_root="$RUNNER_TEMP/pzb"
-        tools_dir="$RUNNER_TEMP/lc32-tools"
         curl --fail --location --retry 3 --output "$pzb_archive" \
           https://github.com/tihmstar/partialZipBrowser/releases/download/44/buildroot_macos-latest.zip
         echo "f72452e5c9c1248b8c4b4967a357b03addbe98d61ba8bad286ef0146dfdccdd2  $pzb_archive" \
           | shasum -a 256 -c -
-        mkdir -p "$pzb_root" "$tools_dir"
+        mkdir -p "$pzb_root"
         unzip -q "$pzb_archive" -d "$pzb_root"
         install -m 0755 \
           "$pzb_root/buildroot_macos-latest/usr/local/bin/pzb" \
