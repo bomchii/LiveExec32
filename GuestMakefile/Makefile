@@ -466,7 +466,7 @@ include guest-build-config.mk
 # targets bypass before-all. Gate both paths so no compiler observes a partial
 # or missing SDK, including when parallel building is explicitly enabled.
 GUEST_FRAMEWORK_BUILD_TARGETS := $(FRAMEWORK_NAME:=.all.framework.variables)
-before-all:: $(LC32_LIBICONV_PRODUCTS) $(LC32_MBEDTLS_PRODUCTS) $(LC32_LIBXPC_PRODUCTS)
+before-all:: $(LC32_LIBICONV_PRODUCTS) $(LC32_MBEDTLS_PRODUCTS)
 $(FRAMEWORK_NAME) $(GUEST_FRAMEWORK_BUILD_TARGETS): | $(_THEOS_BUILD_SESSION_FILE)
 ifneq ($(strip $(LC32_GUEST_SDK_DEPENDENCY)),)
 before-all:: $(LC32_GUEST_SDK_DEPENDENCY)

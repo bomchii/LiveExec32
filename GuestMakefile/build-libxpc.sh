@@ -9,6 +9,7 @@ ARCHIVE=${LC32_LIBXPC_ARCHIVE:-"$REPO_ROOT/tmp/nextbsd-userland-$COMMIT.tar.gz"}
 SOURCE_URL=${LC32_LIBXPC_URL:-"https://github.com/NextBSD/nextbsd-userland/archive/$COMMIT.tar.gz"}
 EXPECTED_SHA256=${LC32_LIBXPC_SHA256:-}
 SDK_ROOT=${LC32_GUEST_SDK:-"$REPO_ROOT/tmp/iPhoneOS10.3.sdk"}
+SYS_LIB_DIR=${LC32_SYS_LIB_DIR:-"$SDK_ROOT/usr/lib/system"}
 OUTPUT=${LC32_LIBXPC_OUTPUT:-"$SCRIPT_DIR/.theos/obj/armv7s/libxpc.dylib"}
 WORK_ROOT=${LC32_LIBXPC_WORK_ROOT:-"$REPO_ROOT/tmp/libxpc-$COMMIT"}
 SOURCE_ROOT="$WORK_ROOT/nextbsd-userland-$COMMIT"
@@ -80,10 +81,39 @@ if [ "${LC32_LIBXPC_LOCKED:-0}" != 1 ] && command -v lockf >/dev/null 2>&1; then
     LC32_LIBXPC_LOCKED=1 exec lockf -k "$LOCK_FILE" "$0"
 fi
 
-if [ ! -f "$SDK_ROOT/usr/lib/system/libsystem_kernel.tbd" ]; then
+if [ ! -f "$SDK_ROOT/usr/lib/libSystem.tbd" ]; then
     echo "iOS 10.3 guest SDK is unavailable: $SDK_ROOT" >&2
     exit 1
 fi
+
+resolve_sys_lib() {
+    name=$1
+    if [ -f "$SYS_LIB_DIR/$name.dylib" ]; then
+        printf '%s\n' "$SYS_LIB_DIR/$name.dylib"
+    elif [ -f "$SYS_LIB_DIR/$name.tbd" ]; then
+        printf '%s\n' "$SYS_LIB_DIR/$name.tbd"
+    else
+        echo "Missing system library $name (.dylib or .tbd) in $SYS_LIB_DIR" >&2
+        return 1
+    fi
+}
+
+nm_exported_syms() {
+    case "$1" in
+        *.tbd) xcrun nm -arch armv7s -gjU "$1" 2>/dev/null || true ;;
+        *) xcrun nm -gjU "$1" 2>/dev/null || true ;;
+    esac
+}
+
+KERNEL_LIB=$(resolve_sys_lib libsystem_kernel)
+C_LIB=$(resolve_sys_lib libsystem_c)
+MALLOC_LIB=$(resolve_sys_lib libsystem_malloc)
+PTHREAD_LIB=$(resolve_sys_lib libsystem_pthread)
+PLATFORM_LIB=$(resolve_sys_lib libsystem_platform)
+BLOCKS_LIB=$(resolve_sys_lib libsystem_blocks)
+DISPATCH_LIB=$(resolve_sys_lib libdispatch)
+DYLD_LIB=$(resolve_sys_lib libdyld)
+COMPILER_RT_LIB=$(resolve_sys_lib libcompiler_rt)
 
 download_tmp=
 stage=
@@ -136,15 +166,15 @@ if ! validate_source "$SOURCE_ROOT"; then
     stage=
 fi
 
-# Detect whether the target SDK's libsystem_kernel.tbd already exports
+# Detect whether the target libsystem_kernel already exports
 # fileport_* and bootstrap_port so we neither collide nor leave undefined refs.
-KERNEL_TBD="$SDK_ROOT/usr/lib/system/libsystem_kernel.tbd"
+KERNEL_EXPORTS=$(nm_exported_syms "$KERNEL_LIB")
 STRIP_FILEPORT=0
-if grep -q '_fileport_makeport' "$KERNEL_TBD"; then
+if printf '%s\n' "$KERNEL_EXPORTS" | grep -qx '_fileport_makeport'; then
     STRIP_FILEPORT=1
 fi
 DEFINE_BOOTSTRAP_PORT=1
-if grep -q '_bootstrap_port' "$KERNEL_TBD"; then
+if printf '%s\n' "$KERNEL_EXPORTS" | grep -qx '_bootstrap_port'; then
     DEFINE_BOOTSTRAP_PORT=0
 fi
 
@@ -566,16 +596,22 @@ output_tmp=$(mktemp "$(dirname "$OUTPUT")/.libxpc.dylib.XXXXXX")
     "$BUILD_ROOT/xpc_type.o" \
     "$BUILD_ROOT/stubs.o" \
     "$BUILD_ROOT/xpc_ios10_compat.o" \
-    "$SDK_ROOT/usr/lib/system/libsystem_kernel.tbd" \
-    "$SDK_ROOT/usr/lib/system/libsystem_c.tbd" \
-    "$SDK_ROOT/usr/lib/system/libsystem_malloc.tbd" \
-    "$SDK_ROOT/usr/lib/system/libsystem_pthread.tbd" \
-    "$SDK_ROOT/usr/lib/system/libsystem_platform.tbd" \
-    "$SDK_ROOT/usr/lib/system/libsystem_blocks.tbd" \
-    "$SDK_ROOT/usr/lib/system/libdispatch.tbd" \
-    "$SDK_ROOT/usr/lib/system/libdyld.tbd" \
-    "$SDK_ROOT/usr/lib/system/libcompiler_rt.tbd" \
+    "$KERNEL_LIB" \
+    "$C_LIB" \
+    "$MALLOC_LIB" \
+    "$PTHREAD_LIB" \
+    "$PLATFORM_LIB" \
+    "$BLOCKS_LIB" \
+    "$DISPATCH_LIB" \
+    "$DYLD_LIB" \
+    "$COMPILER_RT_LIB" \
     -o "$output_tmp"
+linked_deps=$(otool -L "$output_tmp" | awk 'NR > 2 { print $1 }')
+if printf '%s\n' "$linked_deps" | grep -Eq '(/libSystem\.B\.dylib|/libxpc\.dylib)$'; then
+    echo "libxpc.dylib unexpectedly links against libSystem.B.dylib or libxpc.dylib:" >&2
+    printf '%s\n' "$linked_deps" >&2
+    exit 1
+fi
 chmod 0755 "$output_tmp"
 mv -f "$output_tmp" "$OUTPUT"
 output_tmp=

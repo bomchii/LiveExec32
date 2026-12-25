@@ -175,6 +175,51 @@ if [ -n "$IOS_SYSTEM_ROOT" ] && [ ! -d "$IOS_SYSTEM_ROOT/System/Library" ]; then
     exit 1
 fi
 
+# Build, audit, and install NextBSD libxpc.dylib against the real ramdisk
+# /usr/lib/system/*.dylib siblings before overwriting stock libxpc.dylib.
+LC32_USE_NEXTBSD_LIBXPC=${LC32_USE_NEXTBSD_LIBXPC:-1}
+libxpc_source="$BUILD_ROOT/libxpc.dylib"
+libxpc_license_source="$BUILD_ROOT/libxpc.LICENSE"
+libxpc_destination="$RAMDISK_ROOT/usr/lib/system/libxpc.dylib"
+if [ "$LC32_USE_NEXTBSD_LIBXPC" = 1 ]; then
+    stock_libxpc="$RAMDISK_SETUP_DIR/stock-libxpc.dylib"
+    if [ ! -f "$stock_libxpc" ]; then
+        if [ ! -f "$libxpc_destination" ]; then
+            echo "Missing stock ramdisk libxpc.dylib: $libxpc_destination" >&2
+            exit 1
+        fi
+        mkdir -p "$RAMDISK_SETUP_DIR"
+        cp -p "$libxpc_destination" "$stock_libxpc"
+    fi
+    LC32_GUEST_SDK="$REPO_ROOT/tmp/iPhoneOS10.3.sdk" \
+    LC32_SYS_LIB_DIR="$RAMDISK_ROOT/usr/lib/system" \
+    LC32_LIBXPC_OUTPUT="$libxpc_source" \
+    /bin/sh "$SCRIPT_DIR/build-libxpc.sh"
+    if [ ! -f "$libxpc_source" ]; then
+        echo "Missing built guest library: $libxpc_source" >&2
+        exit 1
+    fi
+    if ! file "$libxpc_source" | grep -q 'arm_v7s'; then
+        echo "Guest libxpc is not armv7s: $libxpc_source" >&2
+        exit 1
+    fi
+    libxpc_id=$(otool -D "$libxpc_source" | tail -n 1)
+    if [ "$libxpc_id" != /usr/lib/system/libxpc.dylib ]; then
+        echo "Unexpected guest libxpc install name: $libxpc_id" >&2
+        exit 1
+    fi
+    if [ -f "$REPO_ROOT/test/xpc_symbols.sh" ]; then
+        LC32_ROOTFS="$RAMDISK_ROOT" sh "$REPO_ROOT/test/xpc_symbols.sh" "$libxpc_source" "$stock_libxpc"
+    fi
+    install -d -m 0755 "$(dirname "$libxpc_destination")"
+    install -m 0755 "$libxpc_source" "$libxpc_destination"
+    if [ -f "$libxpc_license_source" ]; then
+        install -d -m 0755 "$RAMDISK_ROOT/usr/local/OpenSourceLicenses"
+        install -m 0644 "$libxpc_license_source" \
+            "$RAMDISK_ROOT/usr/local/OpenSourceLicenses/libxpc.txt"
+    fi
+fi
+
 framework_count=0
 framework_names=
 for source_dir in \
@@ -385,36 +430,6 @@ mbedtls_license_source="$BUILD_ROOT/mbedtls.LICENSE"
 if [ -f "$mbedtls_license_source" ]; then
     install -m 0644 "$mbedtls_license_source" \
         "$RAMDISK_ROOT/usr/local/OpenSourceLicenses/mbedtls.txt"
-fi
-
-# Verify and install NextBSD libxpc.dylib when enabled (default: 1).
-LC32_USE_NEXTBSD_LIBXPC=${LC32_USE_NEXTBSD_LIBXPC:-1}
-libxpc_source="$BUILD_ROOT/libxpc.dylib"
-libxpc_license_source="$BUILD_ROOT/libxpc.LICENSE"
-libxpc_destination="$RAMDISK_ROOT/usr/lib/system/libxpc.dylib"
-if [ "$LC32_USE_NEXTBSD_LIBXPC" = 1 ]; then
-    if [ ! -f "$libxpc_source" ]; then
-        echo "Missing built guest library: $libxpc_source" >&2
-        exit 1
-    fi
-    if ! file "$libxpc_source" | grep -q 'arm_v7s'; then
-        echo "Guest libxpc is not armv7s: $libxpc_source" >&2
-        exit 1
-    fi
-    libxpc_id=$(otool -D "$libxpc_source" | tail -n 1)
-    if [ "$libxpc_id" != /usr/lib/system/libxpc.dylib ]; then
-        echo "Unexpected guest libxpc install name: $libxpc_id" >&2
-        exit 1
-    fi
-    if [ -f "$REPO_ROOT/test/xpc_symbols.sh" ]; then
-        LC32_ROOTFS="$RAMDISK_ROOT" sh "$REPO_ROOT/test/xpc_symbols.sh" "$libxpc_source"
-    fi
-    install -d -m 0755 "$(dirname "$libxpc_destination")"
-    install -m 0755 "$libxpc_source" "$libxpc_destination"
-    if [ -f "$libxpc_license_source" ]; then
-        install -m 0644 "$libxpc_license_source" \
-            "$RAMDISK_ROOT/usr/local/OpenSourceLicenses/libxpc.txt"
-    fi
 fi
 
 echo "Installed and verified $framework_count guest frameworks, libiconv, libstdc++.6.dylib, mbedtls & libxpc in $RAMDISK_ROOT"
