@@ -1009,9 +1009,16 @@ UIImage *LC32GenerateMovieThumbnail(id moviePlayer,
     @try {
         [generator setValue:@YES forKey:@"appliesPreferredTrackTransform"];
         if (timeOption == 1) { // MPMovieTimeOptionExact
-            NSValue *zero = [NSValue valueWithCMTime:kCMTimeZero];
-            [generator setValue:zero forKey:@"requestedTimeToleranceBefore"];
-            [generator setValue:zero forKey:@"requestedTimeToleranceAfter"];
+            SEL valueSel = @selector(valueWithCMTime:);
+            if ([NSValue respondsToSelector:valueSel]) {
+                using ValueWithCMTimeIMP = NSValue *(*)(Class, SEL, CMTime);
+                NSValue *zero = ((ValueWithCMTimeIMP)objc_msgSend)(
+                    NSValue.class, valueSel, kCMTimeZero);
+                if (zero) {
+                    [generator setValue:zero forKey:@"requestedTimeToleranceBefore"];
+                    [generator setValue:zero forKey:@"requestedTimeToleranceAfter"];
+                }
+            }
         }
     } @catch (NSException *) {
     }
