@@ -466,8 +466,8 @@ extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *service_name,
     "xpc_connection.c:servers/bootstrap.h",
 )
 conn_c = re.sub(
-    r'\s*\{\s*FILE\s+\*_d\s*=\s*fopen\("/tmp/xpc_seh\.log".*?\}\s*',
-    "\n",
+    r'\n[ \t]*\{\s*FILE\s+\*_d\s*=\s*fopen\("/tmp/xpc_seh\.log".*?fclose\(_d\);\s*\}\s*\}',
+    "",
     conn_c,
     flags=re.S,
 )
