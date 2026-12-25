@@ -76,9 +76,9 @@ _xpc_atfork_parent
 _xpc_atfork_prepare
 _xpc_bool_create
 _xpc_dictionary_create
-_xpc_error_connection_interrupted
-_xpc_error_connection_invalid
-_xpc_error_termination_imminent
+__xpc_error_connection_interrupted
+__xpc_error_connection_invalid
+__xpc_error_termination_imminent
 EOF
 LC_ALL=C sort -u "$TEMP_ROOT/core_required" -o "$TEMP_ROOT/core_required"
 comm -23 "$TEMP_ROOT/core_required" "$TEMP_ROOT/actual" > "$TEMP_ROOT/core_missing"
