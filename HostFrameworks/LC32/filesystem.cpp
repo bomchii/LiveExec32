@@ -2,6 +2,8 @@
 #include <cstring>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <strings.h>
 #include <sys/stat.h>
@@ -277,6 +279,194 @@ std::string TryGameloftSoundArchiveFallback(
     return hostPath;
 }
 
+std::string ResolveFlattenedRootFSSymlink(
+        const std::string &hostPath, const std::string &rootfsRoot) {
+    if(hostPath.empty() || rootfsRoot.empty()) {
+        return hostPath;
+    }
+
+    std::string root = rootfsRoot;
+    while(root.size() > 1 && root.back() == '/') {
+        root.pop_back();
+    }
+    if(root.empty() || root == "/") {
+        return hostPath;
+    }
+
+    const std::string usrLibPrefix = root + "/usr/lib/";
+    const std::string frameworksPrefix = root + "/System/Library/Frameworks/";
+    const bool inUsrLib = hostPath.size() > usrLibPrefix.size() &&
+        hostPath.compare(0, usrLibPrefix.size(), usrLibPrefix) == 0;
+    const bool inFrameworks = hostPath.size() > frameworksPrefix.size() &&
+        hostPath.compare(0, frameworksPrefix.size(), frameworksPrefix) == 0;
+    if(!inUsrLib && !inFrameworks) {
+        return hostPath;
+    }
+
+    const int savedErrno = errno;
+    std::string current = hostPath;
+    bool changed = false;
+
+    for(int hop = 0; hop < 4; ++hop) {
+        struct stat st = {};
+        if(lstat(current.c_str(), &st) != 0 ||
+                !S_ISREG(st.st_mode) ||
+                st.st_size <= 0 ||
+                st.st_size >= 256) {
+            break;
+        }
+
+        const int fd = open(current.c_str(), O_RDONLY | O_NOFOLLOW);
+        if(fd < 0) {
+            break;
+        }
+
+        char buffer[256];
+        size_t totalRead = 0;
+        const size_t expectedSize = static_cast<size_t>(st.st_size);
+        bool readFailed = false;
+        while(totalRead < expectedSize) {
+            const ssize_t n = read(
+                fd, buffer + totalRead, expectedSize - totalRead);
+            if(n < 0) {
+                if(errno == EINTR) {
+                    continue;
+                }
+                readFailed = true;
+                break;
+            }
+            if(n == 0) {
+                readFailed = true;
+                break;
+            }
+            totalRead += static_cast<size_t>(n);
+        }
+        close(fd);
+        if(readFailed || totalRead != expectedSize) {
+            break;
+        }
+
+        if(totalRead >= 4) {
+            uint32_t magic = 0;
+            memcpy(&magic, buffer, sizeof(magic));
+            if(magic == 0xfeedfaceu || magic == 0xcefaedfeu ||
+                    magic == 0xfeedfacfu || magic == 0xcffaedfeu ||
+                    magic == 0xcafebabeu || magic == 0xbebafecau) {
+                break;
+            }
+        }
+
+        bool hasInvalidByte = false;
+        for(size_t i = 0; i < totalRead; ++i) {
+            const char ch = buffer[i];
+            if(ch == '\0' || ch == '\r' || ch == '\n') {
+                hasInvalidByte = true;
+                break;
+            }
+        }
+        if(hasInvalidByte) {
+            break;
+        }
+
+        const std::string target(buffer, totalRead);
+        std::string guestRelative;
+        if(target[0] == '/') {
+            guestRelative = target;
+        } else {
+            const size_t slash = current.rfind('/');
+            if(slash == std::string::npos || slash < root.size()) {
+                break;
+            }
+            const std::string currentRelDir =
+                current.substr(root.size(), slash - root.size());
+            guestRelative = currentRelDir.empty()
+                ? ("/" + target)
+                : (currentRelDir + "/" + target);
+        }
+
+        // Reject any `..` traversal that would escape rootfsRoot.
+        size_t depth = 0;
+        bool escapesRoot = false;
+        size_t cursor = 0;
+        while(cursor < guestRelative.size()) {
+            while(cursor < guestRelative.size() &&
+                    guestRelative[cursor] == '/') {
+                ++cursor;
+            }
+            const size_t start = cursor;
+            while(cursor < guestRelative.size() &&
+                    guestRelative[cursor] != '/') {
+                ++cursor;
+            }
+            const size_t len = cursor - start;
+            if(len == 0 || (len == 1 && guestRelative[start] == '.')) {
+                continue;
+            }
+            if(len == 2 && guestRelative[start] == '.' &&
+                    guestRelative[start + 1] == '.') {
+                if(depth == 0) {
+                    escapesRoot = true;
+                    break;
+                }
+                --depth;
+            } else {
+                ++depth;
+            }
+        }
+        if(escapesRoot) {
+            break;
+        }
+
+        char normalizedRel[PATH_MAX];
+        if(!NormalizeGuestAbsolutePath(guestRelative.c_str(), normalizedRel)) {
+            break;
+        }
+        if(normalizedRel[0] != '/' || normalizedRel[1] == '\0') {
+            break;
+        }
+
+        const std::string candidate = root + normalizedRel;
+        if(candidate.size() >= PATH_MAX ||
+                candidate.size() <= root.size() ||
+                candidate.compare(0, root.size(), root) != 0 ||
+                candidate[root.size()] != '/') {
+            break;
+        }
+        if(candidate == current) {
+            break;
+        }
+
+        struct stat cst = {};
+        if(lstat(candidate.c_str(), &cst) != 0) {
+            break;
+        }
+
+        current = candidate;
+        changed = true;
+
+        if(S_ISLNK(cst.st_mode) ||
+                !S_ISREG(cst.st_mode) ||
+                cst.st_size <= 0 ||
+                cst.st_size >= 256) {
+            break;
+        }
+    }
+
+    if(!changed || current.size() >= PATH_MAX) {
+        errno = savedErrno;
+        return hostPath;
+    }
+
+    struct stat finalStat = {};
+    if(stat(current.c_str(), &finalStat) != 0) {
+        errno = savedErrno;
+        return hostPath;
+    }
+
+    errno = savedErrno;
+    return current;
+}
+
 } // anonymous namespace
 
 // Returns true if a target path starts with base
@@ -419,6 +609,22 @@ bool LC32Filesystem::pathGuestToHost(const char *input, char *output) {
             }
         }
     }
+
+    std::string rootfsRoot;
+    for(size_t i = 0; i < guestmpVec.size() && i < hostmpVec.size(); ++i) {
+        if(guestmpVec[i] == "/") {
+            rootfsRoot = hostmpVec[i];
+        }
+    }
+    if(!rootfsRoot.empty() && rootfsRoot != "/") {
+        const std::string currentPath(output);
+        const std::string resolved =
+            ResolveFlattenedRootFSSymlink(currentPath, rootfsRoot);
+        if(resolved != currentPath && resolved.size() < PATH_MAX) {
+            memcpy(output, resolved.c_str(), resolved.size() + 1);
+        }
+    }
+
     errno = savedErrno;
     return true;
 }
