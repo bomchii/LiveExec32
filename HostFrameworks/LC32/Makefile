@@ -107,7 +107,7 @@ LiveExec32Shared_INSTALL = 0
 # mini-gdbstub is a static dependency of this framework rather than of the
 # launcher, which also keeps direct framework builds complete.
 before-LiveExec32Shared-all:: lc32-build-info lc32-dynarmic-static
-	$(MAKE) -C ../../External/mini-gdbstub ARCH=rv32 CC="cc -isysroot $(ISYSROOT) -miphoneos-version-min=15.0"
+	$(MAKE) -C ../../External/mini-gdbstub ARCH=rv32 CC="cc -arch arm64 -isysroot $(ISYSROOT) -miphoneos-version-min=15.0"
 
 .PHONY: lc32-build-info
 lc32-build-info:
