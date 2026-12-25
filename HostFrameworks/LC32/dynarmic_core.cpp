@@ -1292,6 +1292,10 @@ int Dynarmic_mprotect(u64 address, u64 size, int perms) {
     return 0;
 }
 
+#ifdef __cplusplus
+} // extern "C"
+#endif
+
 namespace {
 
 struct GuestMemoryEntry {
@@ -1816,6 +1820,11 @@ kern_return_t GuestVmSetMaxProtection(
     }
     return KERN_SUCCESS;
 }
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 int Dynarmic_mem_1write(u64 address, u64 size, char* src) {
     if (size == 0) {
         return 0;
