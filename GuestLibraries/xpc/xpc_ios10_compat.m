@@ -34,23 +34,23 @@
 extern void _LC32XpcPatchGlobals(void);
 
 /* Direct Mach-O class symbol references avoid objc_msgSend during early init. */
-extern struct objc_class lc32_cls_OS_xpc_object __asm__("_OBJC_CLASS_$_OS_xpc_object");
-extern struct objc_class lc32_cls_OS_xpc_dictionary __asm__("_OBJC_CLASS_$_OS_xpc_dictionary");
-extern struct objc_class lc32_cls_OS_xpc_array __asm__("_OBJC_CLASS_$_OS_xpc_array");
-extern struct objc_class lc32_cls_OS_xpc_bool __asm__("_OBJC_CLASS_$_OS_xpc_bool");
-extern struct objc_class lc32_cls_OS_xpc_connection __asm__("_OBJC_CLASS_$_OS_xpc_connection");
-extern struct objc_class lc32_cls_OS_xpc_endpoint __asm__("_OBJC_CLASS_$_OS_xpc_endpoint");
-extern struct objc_class lc32_cls_OS_xpc_null __asm__("_OBJC_CLASS_$_OS_xpc_null");
-extern struct objc_class lc32_cls_OS_xpc_int64 __asm__("_OBJC_CLASS_$_OS_xpc_int64");
-extern struct objc_class lc32_cls_OS_xpc_uint64 __asm__("_OBJC_CLASS_$_OS_xpc_uint64");
-extern struct objc_class lc32_cls_OS_xpc_date __asm__("_OBJC_CLASS_$_OS_xpc_date");
-extern struct objc_class lc32_cls_OS_xpc_data __asm__("_OBJC_CLASS_$_OS_xpc_data");
-extern struct objc_class lc32_cls_OS_xpc_string __asm__("_OBJC_CLASS_$_OS_xpc_string");
-extern struct objc_class lc32_cls_OS_xpc_uuid __asm__("_OBJC_CLASS_$_OS_xpc_uuid");
-extern struct objc_class lc32_cls_OS_xpc_fd __asm__("_OBJC_CLASS_$_OS_xpc_fd");
-extern struct objc_class lc32_cls_OS_xpc_shmem __asm__("_OBJC_CLASS_$_OS_xpc_shmem");
-extern struct objc_class lc32_cls_OS_xpc_error __asm__("_OBJC_CLASS_$_OS_xpc_error");
-extern struct objc_class lc32_cls_OS_xpc_double __asm__("_OBJC_CLASS_$_OS_xpc_double");
+extern char lc32_cls_OS_xpc_object __asm__("_OBJC_CLASS_$_OS_xpc_object");
+extern char lc32_cls_OS_xpc_dictionary __asm__("_OBJC_CLASS_$_OS_xpc_dictionary");
+extern char lc32_cls_OS_xpc_array __asm__("_OBJC_CLASS_$_OS_xpc_array");
+extern char lc32_cls_OS_xpc_bool __asm__("_OBJC_CLASS_$_OS_xpc_bool");
+extern char lc32_cls_OS_xpc_connection __asm__("_OBJC_CLASS_$_OS_xpc_connection");
+extern char lc32_cls_OS_xpc_endpoint __asm__("_OBJC_CLASS_$_OS_xpc_endpoint");
+extern char lc32_cls_OS_xpc_null __asm__("_OBJC_CLASS_$_OS_xpc_null");
+extern char lc32_cls_OS_xpc_int64 __asm__("_OBJC_CLASS_$_OS_xpc_int64");
+extern char lc32_cls_OS_xpc_uint64 __asm__("_OBJC_CLASS_$_OS_xpc_uint64");
+extern char lc32_cls_OS_xpc_date __asm__("_OBJC_CLASS_$_OS_xpc_date");
+extern char lc32_cls_OS_xpc_data __asm__("_OBJC_CLASS_$_OS_xpc_data");
+extern char lc32_cls_OS_xpc_string __asm__("_OBJC_CLASS_$_OS_xpc_string");
+extern char lc32_cls_OS_xpc_uuid __asm__("_OBJC_CLASS_$_OS_xpc_uuid");
+extern char lc32_cls_OS_xpc_fd __asm__("_OBJC_CLASS_$_OS_xpc_fd");
+extern char lc32_cls_OS_xpc_shmem __asm__("_OBJC_CLASS_$_OS_xpc_shmem");
+extern char lc32_cls_OS_xpc_error __asm__("_OBJC_CLASS_$_OS_xpc_error");
+extern char lc32_cls_OS_xpc_double __asm__("_OBJC_CLASS_$_OS_xpc_double");
 
 __attribute__((visibility("default")))
 void *_LC32XpcClassForType(uint8_t type) {
@@ -242,13 +242,14 @@ void xpc_atfork_child(void) {}
  * Missing _xpc_type_* tokens and XPC_ACTIVITY_* constants for iOS 10.3
  * ========================================================================= */
 
-struct _lc32_xpc_type_token {
-    const char identity;
+struct _xpc_type_s {
+    /* Type tokens are compared by address; empty C structs can alias. */
+    char identity;
 };
 
 #define LC32_XPC_TYPE_TOKEN(name) \
     __attribute__((visibility("default"))) \
-    const struct _lc32_xpc_type_token name = { 0 }
+    const struct _xpc_type_s name = { 0 }
 
 LC32_XPC_TYPE_TOKEN(_xpc_type_activity);
 LC32_XPC_TYPE_TOKEN(_xpc_type_bundle);
@@ -692,7 +693,6 @@ xpc_object_t xpc_create_with_format_and_arguments(const char *format, va_list ap
     return NULL;
 }
 
-__attribute__((visibility("default")))
 const char *xpc_debugger_api_misuse_info(void) {
     return NULL;
 }
