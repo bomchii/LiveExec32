@@ -660,6 +660,18 @@ void *LC32GetAssociatedGuestBuffer(id object, uint32_t requiredCapacity) {
     }
 }
 
+static BOOL LC32IsGuestOnlyRuntimeClass(Class cls) {
+    for(; cls; cls = class_getSuperclass(cls)) {
+        const char *name = class_getName(cls);
+        if(!name) continue;
+        if(strcmp(name, "OS_xpc_object") == 0 ||
+           strcmp(name, "OS_os_transaction") == 0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 @implementation NSObject(LC32)
 
 - (instancetype)autorelease {
@@ -692,6 +704,7 @@ void *LC32GetAssociatedGuestBuffer(id object, uint32_t requiredCapacity) {
 // Called from guest's initializer shim methods (eg initWithFrame:) -> LC32HostToGuestObject -> host's guest_self -> initWithHostSelf if the object has not been known by guest before
 // Only call this if host's guest_self has already been set
 - (void)setHost_self:(uint64_t)ptr {
+    if(LC32IsGuestOnlyRuntimeClass(object_getClass(self))) return;
     @synchronized(self) {
         const uint32_t guestObject = (uint32_t)(uintptr_t)self;
         const uint64_t existing = LC32LookupHostMapping(guestObject);
@@ -731,6 +744,7 @@ void *LC32GetAssociatedGuestBuffer(id object, uint32_t requiredCapacity) {
 }
 
 - (uint64_t)LC32_rawHostSelf {
+    if(LC32IsGuestOnlyRuntimeClass(object_getClass(self))) return 0;
     if(LC32ObjCTraceEnabled()) {
         printf("Calling from %s:0x%08x:0x%08x, isClass? = %d\n",
             class_getName(self.class), (uint32_t)self.class,
@@ -995,6 +1009,10 @@ void *LC32GetAssociatedGuestBuffer(id object, uint32_t requiredCapacity) {
 }
 
 - (void)LC32_dealloc {
+    if(LC32IsGuestOnlyRuntimeClass(object_getClass(self))) {
+        [self LC32_dealloc];
+        return;
+    }
     /* The original root implementation still destroys guest C++ ivars and
      * associations before disposing the ARM32 allocation. Detach a retiring
      * lifetime pin's guest key before that allocation becomes reusable; the
@@ -1336,16 +1354,27 @@ __attribute__((constructor)) void LC32FrameworkInit() {
 
     Class clsNSObject = objc_getClass("NSObject");
 
-    // Associated guest buffers are native guest-only objects as well. Keep
-    // their ownership traffic out of the host proxy retain/release bridge.
-    Class clsLC32GuestBuffer = objc_getClass("LC32GuestBuffer");
-    addMethodToClass(clsLC32GuestBuffer, class_getInstanceMethod(clsNSObject, @selector(autorelease)));
-    addMethodToClass(clsLC32GuestBuffer, class_getInstanceMethod(clsNSObject, @selector(release)));
-    addMethodToClass(clsLC32GuestBuffer, class_getInstanceMethod(clsNSObject, @selector(retain)));
-    addMethodToClass(clsLC32GuestBuffer, class_getInstanceMethod(clsNSObject, @selector(retainCount)));
-    addMethodToClass(clsLC32GuestBuffer,
-        class_getInstanceMethod(clsNSObject,
-            sel_registerName("retainWeakReference")));
+    // Associated guest buffers, XPC objects, and os_transaction tokens are
+    // guest-only runtime objects. Keep their ownership traffic out of the
+    // host proxy retain/release bridge (class_addMethod preserves any custom
+    // overrides already implemented by OS_xpc_object / OS_os_transaction).
+    static const char *const guestOnlyClasses[] = {
+        "LC32GuestBuffer",
+        "OS_xpc_object",
+        "OS_os_transaction",
+    };
+    for(size_t i = 0; i < sizeof(guestOnlyClasses) / sizeof(guestOnlyClasses[0]); i++) {
+        Class cls = objc_getClass(guestOnlyClasses[i]);
+        if(!cls) continue;
+        addMethodToClass(cls, class_getInstanceMethod(clsNSObject, @selector(autorelease)));
+        addMethodToClass(cls, class_getInstanceMethod(clsNSObject, @selector(release)));
+        addMethodToClass(cls, class_getInstanceMethod(clsNSObject, @selector(retain)));
+        addMethodToClass(cls, class_getInstanceMethod(clsNSObject, @selector(retainCount)));
+        addMethodToClass(cls,
+            class_getInstanceMethod(clsNSObject,
+                sel_registerName("retainWeakReference")));
+        addMethodToClass(cls, class_getInstanceMethod(clsNSObject, @selector(dealloc)));
+    }
 
     // Swizzle ARC methods
     swizzle(clsNSObject, @selector(autorelease), @selector(LC32_autorelease));
