@@ -257,18 +257,20 @@ void ReleaseIncomingClientBox(u32 guestBoxRelease, u32 guestBox,
     }
 }
 
-void *RetainClientContext(void *rawContext) {
+const void *RetainClientContext(const void *rawContext) {
     LC32CFNetworkClientContext *context =
-        static_cast<LC32CFNetworkClientContext *>(rawContext);
+        const_cast<LC32CFNetworkClientContext *>(
+            static_cast<const LC32CFNetworkClientContext *>(rawContext));
     if(context) {
         context->referenceCount.fetch_add(1, std::memory_order_relaxed);
     }
     return context;
 }
 
-void ReleaseClientContext(void *rawContext) {
+void ReleaseClientContext(const void *rawContext) {
     LC32CFNetworkClientContext *context =
-        static_cast<LC32CFNetworkClientContext *>(rawContext);
+        const_cast<LC32CFNetworkClientContext *>(
+            static_cast<const LC32CFNetworkClientContext *>(rawContext));
     if(!context || context->referenceCount.fetch_sub(
             1, std::memory_order_acq_rel) != 1) {
         return;
@@ -285,7 +287,7 @@ void ReleaseClientContext(void *rawContext) {
     delete context;
 }
 
-CFStringRef CopyClientContextDescription(void *rawContext) {
+CFStringRef CopyClientContextDescription(const void *rawContext) {
     const LC32CFNetworkClientContext *context =
         static_cast<const LC32CFNetworkClientContext *>(rawContext);
     if(!context) {
