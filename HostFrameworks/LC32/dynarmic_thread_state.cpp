@@ -1187,6 +1187,127 @@ u32 GuestSigaltstack(u32 guestStack, u32 guestOldStack) {
     return return_with_carry_direct(0, false);
 }
 
+bool GuestGetAltstack(u32 *outSp, u32 *outSize, int32_t *outFlags) {
+    EnsureGuestThreadRegistry();
+    std::lock_guard<std::recursive_mutex> lock(guestThreadMutex);
+    GuestThreadContext *thread =
+        FindGuestThread(CurrentGuestThreadId(), true);
+    if (!thread) {
+        return false;
+    }
+    if (outSp) *outSp = thread->alternateSignalStackPointer;
+    if (outSize) *outSize = thread->alternateSignalStackSize;
+    if (outFlags) *outFlags = thread->alternateSignalStackFlags;
+    return true;
+}
+
+void GuestSetAltstack(u32 sp, u32 size, int32_t flags) {
+    EnsureGuestThreadRegistry();
+    std::lock_guard<std::recursive_mutex> lock(guestThreadMutex);
+    GuestThreadContext *thread =
+        FindGuestThread(CurrentGuestThreadId(), true);
+    if (!thread) {
+        return;
+    }
+    thread->alternateSignalStackPointer = sp;
+    thread->alternateSignalStackSize = size;
+    thread->alternateSignalStackFlags = flags;
+}
+
+u32 GuestGetSignalMask() {
+    EnsureGuestThreadRegistry();
+    if (GuestWorkqueueActiveForCurrentThread() &&
+            !NativeGuestWorkqueueIsCurrent()) {
+        std::lock_guard<std::recursive_mutex> lock(guestWorkqueueMutex);
+        return guestWorkqueueSignalMask;
+    }
+    std::lock_guard<std::recursive_mutex> lock(guestThreadMutex);
+    GuestThreadContext *thread =
+        FindGuestThread(CurrentGuestThreadId(), true);
+    return thread ? thread->signalMask : 0u;
+}
+
+void GuestSetSignalMask(u32 mask) {
+    const u32 sanitized =
+        mask & ~((u32{1} << (SIGKILL - 1)) | (u32{1} << (SIGSTOP - 1)));
+    EnsureGuestThreadRegistry();
+    if (GuestWorkqueueActiveForCurrentThread() &&
+            !NativeGuestWorkqueueIsCurrent()) {
+        std::lock_guard<std::recursive_mutex> lock(guestWorkqueueMutex);
+        guestWorkqueueSignalMask = sanitized;
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(guestThreadMutex);
+    GuestThreadContext *thread =
+        FindGuestThread(CurrentGuestThreadId(), true);
+    if (thread) {
+        thread->signalMask = sanitized;
+    }
+}
+
+bool IsGuestThreadPortAlive(mach_port_t port) {
+    if (!MACH_PORT_VALID(port)) {
+        return false;
+    }
+    EnsureGuestThreadRegistry();
+    {
+        std::lock_guard<std::recursive_mutex> lock(guestWorkqueueMutex);
+        if (guestWorkqueueUpcallActive &&
+                MACH_PORT_VALID(guestWorkqueueThreadPort) &&
+                port == guestWorkqueueThreadPort) {
+            return true;
+        }
+    }
+    std::lock_guard<std::recursive_mutex> lock(guestThreadMutex);
+    for (const GuestThreadContext &thread : guestThreads) {
+        if (!thread.alive) {
+            continue;
+        }
+        if (thread.threadPort == port) {
+            return true;
+        }
+        if (!MACH_PORT_VALID(thread.threadPort) &&
+                thread.debuggerId == 1 &&
+                port == mach_thread_self()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+gdb_thread_id_t FindGuestThreadIdByPort(mach_port_t port) {
+    if (!MACH_PORT_VALID(port)) {
+        return 0;
+    }
+    EnsureGuestThreadRegistry();
+    std::lock_guard<std::recursive_mutex> lock(guestThreadMutex);
+    for (const GuestThreadContext &thread : guestThreads) {
+        if (!thread.alive) {
+            continue;
+        }
+        if (thread.threadPort == port) {
+            return thread.debuggerId;
+        }
+        if (!MACH_PORT_VALID(thread.threadPort) &&
+                thread.debuggerId == 1 &&
+                port == mach_thread_self()) {
+            return thread.debuggerId;
+        }
+    }
+    return 0;
+}
+
+bool IsCurrentGuestThreadPort(mach_port_t port) {
+    if (!MACH_PORT_VALID(port)) {
+        return false;
+    }
+    const mach_port_t currentSynthetic = GuestCurrentSyntheticThreadPort();
+    if (MACH_PORT_VALID(currentSynthetic)) {
+        return port == currentSynthetic;
+    }
+    return port == mach_thread_self();
+}
+
 size_t LiveGuestThreadCount() {
     EnsureGuestThreadRegistry();
     std::lock_guard<std::recursive_mutex> lock(guestThreadMutex);

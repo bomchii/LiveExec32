@@ -1,5 +1,72 @@
 #include "dynarmic_internal.h"
 
+namespace {
+
+std::unordered_map<u64, int> guestPageMaxProt;
+std::unordered_set<u64> guestEverExecutablePages;
+std::mutex guestImmutableTextMutex;
+std::unordered_set<u64> guestImmutableTextPages;
+std::atomic<bool> guestHasImmutableTextPages{false};
+
+} // namespace
+
+void SetGuestPageMaxProtLocked(u64 guestPageAddress, int maxProt) {
+    const u64 page = guestPageAddress & ~u64(DYN_PAGE_MASK);
+    if (maxProt == VM_PROT_ALL) {
+        guestPageMaxProt.erase(page);
+    } else {
+        guestPageMaxProt[page] = maxProt & VM_PROT_ALL;
+    }
+}
+
+int GetGuestPageMaxProtLocked(u64 guestPageAddress) {
+    const u64 page = guestPageAddress & ~u64(DYN_PAGE_MASK);
+    const auto it = guestPageMaxProt.find(page);
+    return it != guestPageMaxProt.end() ? it->second : VM_PROT_ALL;
+}
+
+void ClearGuestPageMaxProtLocked(u64 guestPageAddress) {
+    const u64 page = guestPageAddress & ~u64(DYN_PAGE_MASK);
+    guestPageMaxProt.erase(page);
+}
+
+void MarkGuestPageEverExecutableLocked(u64 guestPageAddress) {
+    const u64 page = guestPageAddress & ~u64(DYN_PAGE_MASK);
+    guestEverExecutablePages.insert(page);
+}
+
+bool TakeGuestPageRangeEverExecutableLocked(u64 start, u64 end) {
+    bool anyExecutable = false;
+    const u64 alignedStart = start & ~u64(DYN_PAGE_MASK);
+    for (u64 vaddr = alignedStart; vaddr < end; vaddr += DYN_PAGE_SIZE) {
+        if (guestEverExecutablePages.erase(vaddr) != 0) {
+            anyExecutable = true;
+        }
+    }
+    return anyExecutable;
+}
+
+void SetGuestPageImmutableTextLocked(u64 guestPageAddress, bool immutable) {
+    const u64 page = guestPageAddress & ~u64(DYN_PAGE_MASK);
+    std::lock_guard<std::mutex> lock(guestImmutableTextMutex);
+    if (immutable) {
+        guestImmutableTextPages.insert(page);
+        guestHasImmutableTextPages.store(true, std::memory_order_release);
+    } else if (guestImmutableTextPages.erase(page) != 0 &&
+            guestImmutableTextPages.empty()) {
+        guestHasImmutableTextPages.store(false, std::memory_order_release);
+    }
+}
+
+bool IsGuestImmutableTextPage(u32 guestAddress) {
+    if (!guestHasImmutableTextPages.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const u64 page = static_cast<u64>(guestAddress) & ~u64(DYN_PAGE_MASK);
+    std::lock_guard<std::mutex> lock(guestImmutableTextMutex);
+    return guestImmutableTextPages.count(page) != 0;
+}
+
 ////////
 int guestMappingLen = 0;
 guest_file_mapping guestMappings[4096];

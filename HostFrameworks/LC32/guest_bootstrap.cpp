@@ -425,3 +425,80 @@ bool BuildInitialStackImage(
 }
 
 } // namespace LC32GuestBootstrap
+
+std::string LC32MaybeCreateShortHomeAlias(const std::string &configuredHome) {
+    const char *env = std::getenv("LC32_SHORT_HOME");
+    if (env == nullptr || env[0] == '\0' || std::strcmp(env, "0") == 0) {
+        return configuredHome;
+    }
+    if (configuredHome.empty() || configuredHome.front() != '/' ||
+            configuredHome == "/" || configuredHome.size() <= 64) {
+        return configuredHome;
+    }
+
+    // FNV-1a 32-bit hash for a deterministic, collision-resistant short name.
+    std::uint32_t hash = 2166136261u;
+    for (unsigned char ch : configuredHome) {
+        hash ^= ch;
+        hash *= 16777619u;
+    }
+    char aliasName[32];
+    std::snprintf(aliasName, sizeof(aliasName), "lc32h-%08x", hash);
+
+    auto tryInstallAlias = [&](const std::string &dir) -> std::string {
+        if (dir.empty() || dir.front() != '/') {
+            return {};
+        }
+        std::string candidate = dir;
+        if (candidate.back() != '/') {
+            candidate.push_back('/');
+        }
+        candidate += aliasName;
+        if (candidate.size() >= configuredHome.size()) {
+            return {};
+        }
+        struct stat st = {};
+        if (lstat(candidate.c_str(), &st) == 0) {
+            if (!S_ISLNK(st.st_mode)) {
+                return {};
+            }
+            char target[PATH_MAX];
+            const ssize_t len =
+                readlink(candidate.c_str(), target, sizeof(target) - 1);
+            if (len > 0) {
+                target[len] = '\0';
+                if (configuredHome == target) {
+                    return candidate;
+                }
+            }
+            return {};
+        }
+        if (symlink(configuredHome.c_str(), candidate.c_str()) == 0) {
+            return candidate;
+        }
+        if (errno == EEXIST) {
+            char target[PATH_MAX];
+            const ssize_t len =
+                readlink(candidate.c_str(), target, sizeof(target) - 1);
+            if (len > 0) {
+                target[len] = '\0';
+                if (configuredHome == target) {
+                    return candidate;
+                }
+            }
+        }
+        return {};
+    };
+
+    std::string alias = tryInstallAlias("/tmp");
+    if (!alias.empty()) {
+        return alias;
+    }
+    if (const char *tmpDir = std::getenv("TMPDIR")) {
+        alias = tryInstallAlias(tmpDir);
+        if (!alias.empty()) {
+            return alias;
+        }
+    }
+    return configuredHome;
+}

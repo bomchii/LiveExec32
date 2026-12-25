@@ -372,9 +372,18 @@ static NativeGuestJit *CreateNativeGuestJit(
     config.wall_clock_cntpct = true;
     config.check_halt_on_memory_access = true;
     config.define_unpredictable_behaviour = true;
-    // A separate cache is required for every JIT. Keep the experiment's
-    // per-pthread footprint well below Dynarmic's 128 MiB default.
-    config.code_cache_size = 16 * 1024 * 1024;
+    // Default to 64 MiB per JIT; allow tuning via LC32_JIT_CODE_CACHE_MB
+    // clamped to [16, 128].
+    size_t codeCacheMB = 64;
+    if (const char *env = getenv("LC32_JIT_CODE_CACHE_MB")) {
+        char *end = nullptr;
+        const unsigned long parsed = strtoul(env, &end, 10);
+        if (end != env && *end == '\0') {
+            codeCacheMB = std::max<size_t>(
+                16, std::min<size_t>(128, static_cast<size_t>(parsed)));
+        }
+    }
+    config.code_cache_size = codeCacheMB * 1024 * 1024;
 
     DynarmicCallbacks32SetPageTable(
         runtime->callbacks,
@@ -1227,10 +1236,22 @@ u32 GuestBsdthreadCreate(
             .debuggerId = debuggerId,
             .runtime = runtime,
         };
+        pthread_attr_t attr;
+        const bool attrInitialized = pthread_attr_init(&attr) == 0;
+        const bool highPriority =
+            (flags & PTHREAD_START_SETSCHED) != 0 &&
+            (flags & 0xFFu) > 31u;
+        if (attrInitialized && highPriority) {
+            (void)pthread_attr_set_qos_class_np(
+                &attr, QOS_CLASS_USER_INTERACTIVE, 0);
+        }
         pthread_t hostThread;
         const int createResult = pthread_create(
-            &hostThread, nullptr,
+            &hostThread, attrInitialized ? &attr : nullptr,
             RunNativeGuestThread, start);
+        if (attrInitialized) {
+            (void)pthread_attr_destroy(&attr);
+        }
         if (createResult != 0) {
             delete start;
             {
@@ -1595,7 +1616,62 @@ int GuestThreadSigmask(
         default:
             return EINVAL;
     }
+    *mask &= ~((u32{1} << (SIGKILL - 1)) | (u32{1} << (SIGSTOP - 1)));
     return 0;
+}
+
+bool LC32IsJitAvailable() {
+    // 1. Check P_TRACED (debugger-attached JIT).
+    struct kinfo_proc info = {};
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+    size_t infoSize = sizeof(info);
+#ifndef P_TRACED
+    constexpr int kPTraced = 0x00000800;
+#else
+    constexpr int kPTraced = P_TRACED;
+#endif
+    if (sysctl(mib, 4, &info, &infoSize, nullptr, 0) == 0 &&
+            (info.kp_proc.p_flag & kPTraced) != 0) {
+        return true;
+    }
+
+    // 2. Check csops(CS_OPS_STATUS) for CS_DEBUGGED or CS_DYNAMIC_VALID
+    //    (TrollStore Permanent JIT / dynamic-codesigning).
+    uint32_t csFlags = 0;
+    if (csops(getpid(), CS_OPS_STATUS,
+            &csFlags, sizeof(csFlags)) == 0) {
+#ifdef CS_DEBUGGED
+        if ((csFlags & CS_DEBUGGED) != 0) {
+            return true;
+        }
+#else
+        if ((csFlags & 0x10000000u) != 0) {
+            return true;
+        }
+#endif
+#ifdef CS_DYNAMIC_VALID
+        if ((csFlags & CS_DYNAMIC_VALID) != 0) {
+            return true;
+        }
+#endif
+    }
+
+    // 3. Check entitlements blob for "dynamic-codesigning" (TrollStore).
+    constexpr unsigned int kCsOpsEntitlementsBlob = 7;
+    std::vector<char> blob(16 * 1024, 0);
+    if (csops(getpid(), kCsOpsEntitlementsBlob,
+            blob.data(), blob.size()) == 0) {
+        const char *needle = "dynamic-codesigning";
+        const char *data = blob.data();
+        const size_t limit = blob.size();
+        const size_t needleLen = strlen(needle);
+        for (size_t i = 0; i + needleLen <= limit; ++i) {
+            if (memcmp(data + i, needle, needleLen) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 bool NativeGuestThreadIsCurrent() {

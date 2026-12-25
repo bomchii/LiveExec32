@@ -2,7 +2,12 @@
 #include "dynarmic_syscalls.h"
 #include "darwin_file_syscalls.h"
 #include "crash_exception.h"
+#include <cmath>
 #include <sys/resource.h>
+
+#ifndef SYS_sigreturn
+#define SYS_sigreturn 184
+#endif
 
 #ifndef SYS_recvmsg_nocancel
 #define SYS_recvmsg_nocancel 401
@@ -376,15 +381,11 @@ public:
     DynarmicCallbacks32(khash_t(memory) *memory)
         : memory{memory}, cp15(std::make_shared<DynarmicCP15>()) {}
 
-    bool IsReadOnlyMemory(
-            u32 vaddr __attribute__((unused)))
-            override {
-        /*
-         * Debugger writes and later mprotect calls can still change a
-         * read-only page. Keep this conservative so Dynarmic never embeds a
-         * value as permanently immutable.
-         */
-        return false;
+    bool IsReadOnlyMemory(u32 vaddr) override {
+        if (guestDebuggerEnabled.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        return IsGuestImmutableTextPage(vaddr);
     }
 
     std::optional<uint32_t> MemoryReadCode(u32 vaddr) override {
@@ -425,6 +426,163 @@ public:
     }
 
 // FIXME: sometimes it will try to access 0x4, 0x8 and 0xc, I disassembled and found nothing, is there something to do with cpsr? For now let it do stuff in an empty page...
+    struct GuestSiginfo32 {
+        int32_t si_signo;
+        int32_t si_errno;
+        int32_t si_code;
+        int32_t si_pid;
+        uint32_t si_uid;
+        int32_t si_status;
+        uint32_t si_addr;
+        uint32_t si_value;
+        int32_t si_band;
+        uint32_t __pad[7];
+    };
+    static_assert(sizeof(GuestSiginfo32) == 64, "unexpected ARM32 siginfo_t size");
+
+    struct GuestSigaltstack32 {
+        uint32_t ss_sp;
+        uint32_t ss_size;
+        int32_t ss_flags;
+    };
+    static_assert(sizeof(GuestSigaltstack32) == 12, "unexpected stack_t size");
+
+    struct GuestMcontext32 {
+        struct {
+            uint32_t __exception;
+            uint32_t __fsr;
+            uint32_t __far;
+        } es;
+        struct {
+            uint32_t __r[13];
+            uint32_t __sp;
+            uint32_t __lr;
+            uint32_t __pc;
+            uint32_t __cpsr;
+        } ss;
+        struct {
+            uint32_t __r[64];
+            uint32_t __fpscr;
+            uint32_t __pad;
+        } fs;
+    };
+    static_assert(sizeof(GuestMcontext32) == 344, "unexpected mcontext32 size");
+
+    struct GuestUcontext32 {
+        int32_t uc_onstack;
+        uint32_t uc_sigmask;
+        GuestSigaltstack32 uc_stack;
+        uint32_t uc_link;
+        uint32_t uc_mcsize;
+        uint32_t uc_mcontext;
+    };
+    static_assert(sizeof(GuestUcontext32) == 32, "unexpected ucontext32 size");
+
+    bool TryDeliverGuestSignal(int sig, u32 faultAddress, int siCode = 0) {
+        if (cpu == nullptr || sig <= 0 || sig >= NSIG) {
+            return false;
+        }
+        struct __sigaction_32 act = {};
+        if (!GuestGetSigaction(sig, &act) || act._sa_handler <= 1u) {
+            return false;
+        }
+        const u32 oldMask = GuestGetSignalMask();
+        if (sig < 32 && (oldMask & (u32{1} << (sig - 1))) != 0) {
+            return false;
+        }
+        static thread_local int guestFaultDeliveryDepth = 0;
+        if (guestFaultDeliveryDepth >= 4) {
+            return false;
+        }
+
+        u32 altSp = 0;
+        u32 altSize = 0;
+        int32_t altFlags = SS_DISABLE;
+        (void)GuestGetAltstack(&altSp, &altSize, &altFlags);
+        const bool useAltStack =
+            (act.sa_flags & SA_ONSTACK) != 0 &&
+            (altFlags & SS_DISABLE) == 0 &&
+            (altFlags & SS_ONSTACK) == 0 &&
+            altSp != 0 && altSize >= 1024u;
+
+        u32 spTop = useAltStack ? (altSp + altSize) : cpu->Regs()[Reg::SP];
+        constexpr u32 kFrameBytes =
+            static_cast<u32>((sizeof(GuestSiginfo32) +
+                              sizeof(GuestMcontext32) +
+                              sizeof(GuestUcontext32) + 31u) & ~15u);
+        if (spTop < kFrameBytes) {
+            return false;
+        }
+        const u32 frameBase = (spTop - kFrameBytes) & ~15u;
+        const u32 siginfoAddr = frameBase;
+        const u32 mcontextAddr = siginfoAddr + static_cast<u32>(sizeof(GuestSiginfo32));
+        const u32 ucontextAddr = mcontextAddr + static_cast<u32>(sizeof(GuestMcontext32));
+
+        GuestSiginfo32 sinfo = {};
+        sinfo.si_signo = sig;
+        sinfo.si_code = siCode;
+        sinfo.si_pid = getpid();
+        sinfo.si_uid = getuid();
+        sinfo.si_addr = faultAddress;
+
+        GuestMcontext32 mc = {};
+        mc.es.__far = faultAddress;
+        for (int i = 0; i < 13; ++i) {
+            mc.ss.__r[i] = cpu->Regs()[i];
+        }
+        mc.ss.__sp = cpu->Regs()[Reg::SP];
+        mc.ss.__lr = cpu->Regs()[Reg::LR];
+        mc.ss.__pc = cpu->Regs()[Reg::PC];
+        mc.ss.__cpsr = static_cast<uint32_t>(cpu->Cpsr());
+        const auto &ext = cpu->ExtRegs();
+        for (int i = 0; i < 64; ++i) {
+            mc.fs.__r[i] = ext[i];
+        }
+        mc.fs.__fpscr = static_cast<uint32_t>(cpu->Fpscr());
+
+        GuestUcontext32 uc = {};
+        uc.uc_onstack = useAltStack ? 1 : 0;
+        uc.uc_sigmask = oldMask;
+        uc.uc_stack = {altSp, altSize, altFlags};
+        uc.uc_link = 0;
+        uc.uc_mcsize = static_cast<uint32_t>(sizeof(GuestMcontext32));
+        uc.uc_mcontext = mcontextAddr;
+
+        ++guestFaultDeliveryDepth;
+        const bool written =
+            write_guest_memory_with_permissions(
+                siginfoAddr, &sinfo, sizeof(sinfo), PROT_WRITE) &&
+            write_guest_memory_with_permissions(
+                mcontextAddr, &mc, sizeof(mc), PROT_WRITE) &&
+            write_guest_memory_with_permissions(
+                ucontextAddr, &uc, sizeof(uc), PROT_WRITE);
+        --guestFaultDeliveryDepth;
+        if (!written) {
+            return false;
+        }
+
+        u32 newMask = oldMask | static_cast<u32>(act.sa_mask);
+        if ((act.sa_flags & SA_NODEFER) == 0 && sig < 32) {
+            newMask |= (u32{1} << (sig - 1));
+        }
+        GuestSetSignalMask(newMask);
+        if (useAltStack) {
+            GuestSetAltstack(altSp, altSize, altFlags | SS_ONSTACK);
+        }
+
+        cpu->Regs()[0] = static_cast<u32>(sig);
+        cpu->Regs()[1] = siginfoAddr;
+        cpu->Regs()[2] = ucontextAddr;
+        cpu->Regs()[Reg::SP] = frameBase;
+        cpu->Regs()[Reg::LR] = act.sa_tramp;
+        cpu->Regs()[Reg::PC] = act._sa_handler & ~1u;
+        const u32 targetThumb = (act._sa_handler & 1u) ? 0x20u : 0u;
+        const u32 newCpsr =
+            (static_cast<u32>(cpu->Cpsr()) & ~0x0600FC20u) | targetThumb;
+        cpu->SetCpsr(newCpsr);
+        return true;
+    }
+
     void HandleBadMemoryAccess(
             const char *operation, u32 address) {
 #if !IGNORE_BAD_MEM_ACCESS
@@ -435,6 +593,8 @@ public:
         if (!dumpingBacktrace) {
             if (guestDebuggerEnabled.load(std::memory_order_relaxed)) {
                 StopForDebugger(SIGSEGV, true);
+            } else if (TryDeliverGuestSignal(SIGSEGV, address, SEGV_MAPERR)) {
+                return;
             } else {
                 DumpCrashReport(SIGSEGV);
             }
@@ -472,7 +632,7 @@ public:
             // trace = tolerance bad mem access, else crash
             if(trace) {
                 HandleBadMemoryAccess("MemoryRead16", vaddr);
-            } else {
+            } else if (!TryDeliverGuestSignal(SIGSEGV, vaddr, SEGV_MAPERR)) {
                 SetPendingGuestCrashMessage(
                     "MemoryRead16 at guest address 0x%08x", vaddr);
                 DumpCrashReport(SIGSEGV);
@@ -499,7 +659,7 @@ public:
             // trace = tolerance bad mem access, else crash
             if(trace) {
                 HandleBadMemoryAccess("MemoryRead32", vaddr);
-            } else {
+            } else if (!TryDeliverGuestSignal(SIGSEGV, vaddr, SEGV_MAPERR)) {
                 SetPendingGuestCrashMessage(
                     "MemoryRead32 at guest address 0x%08x", vaddr);
                 DumpCrashReport(SIGSEGV);
@@ -620,7 +780,181 @@ public:
             ExclusiveGuestWriteResult::Committed;
     }
 
+    static bool ArmCondPassed(u32 cond, u32 cpsrVal) {
+        const bool n = (cpsrVal & (1u << 31)) != 0;
+        const bool z = (cpsrVal & (1u << 30)) != 0;
+        const bool c = (cpsrVal & (1u << 29)) != 0;
+        const bool v = (cpsrVal & (1u << 28)) != 0;
+        bool pass = false;
+        switch (cond >> 1) {
+        case 0: pass = z; break;
+        case 1: pass = c; break;
+        case 2: pass = n; break;
+        case 3: pass = v; break;
+        case 4: pass = c && !z; break;
+        case 5: pass = (n == v); break;
+        case 6: pass = !z && (n == v); break;
+        case 7: pass = true; break;
+        }
+        return ((cond & 1u) != 0 && cond != 0xFu) ? !pass : pass;
+    }
+
+    bool TryEmulatePrivilegedOrLegacy(u32 pc, bool isThumb,
+                                      Dynarmic::A32::Jit *targetCpu) {
+        if (targetCpu == nullptr) {
+            return false;
+        }
+        if (isThumb) {
+            u16 hw1 = 0;
+            if (!read_guest_memory_with_permissions(
+                    pc, &hw1, sizeof(hw1), PROT_EXEC)) {
+                return false;
+            }
+            // Thumb-16 CPS (A8.8.39): 1011 0110 011 im 0 A I F
+            if ((hw1 & 0xFFE8u) == 0xB660u) {
+                targetCpu->Regs()[Reg::PC] = pc + 2u;
+                return true;
+            }
+            // Thumb-32 CPS (A8.8.39): 1111 0011 1010 1111 1000 0 imod M A I F mode
+            if (hw1 == 0xF3AFu) {
+                u16 hw2 = 0;
+                if (read_guest_memory_with_permissions(
+                        pc + 2u, &hw2, sizeof(hw2), PROT_EXEC) &&
+                        (hw2 & 0xF800u) == 0x8000u &&
+                        (hw2 & 0x0700u) != 0) {
+                    targetCpu->Regs()[Reg::PC] = pc + 4u;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        const std::optional<u32> word = MemoryReadCode(pc);
+        if (!word.has_value()) {
+            return false;
+        }
+        const u32 insn = *word;
+        // ARM32 CPS (A8.8.39): 1111 0001 0000 imod M 0 0000000 A I F mode
+        if ((insn & 0xFFF1FE20u) == 0xF1000000u) {
+            targetCpu->Regs()[Reg::PC] = pc + 4u;
+            return true;
+        }
+        const u32 cond = insn >> 28;
+        const u32 curCpsr = static_cast<u32>(targetCpu->Cpsr());
+        // Conditional ARM32 LDM^ / STM^: cond!=F, 100 P U 1 W L Rn reglist
+        if (cond != 0xFu && (insn & 0x0E400000u) == 0x08400000u) {
+            if (!ArmCondPassed(cond, curCpsr)) {
+                targetCpu->Regs()[Reg::PC] = pc + 4u;
+                return true;
+            }
+            const u32 regList = insn & 0xFFFFu;
+            const u32 regCount = static_cast<u32>(__builtin_popcount(regList));
+            if (regCount == 0) {
+                return false;
+            }
+            const bool pre = (insn & (1u << 24)) != 0;
+            const bool up = (insn & (1u << 23)) != 0;
+            const bool wb = (insn & (1u << 21)) != 0;
+            const bool load = (insn & (1u << 20)) != 0;
+            const u32 rn = (insn >> 16) & 0xFu;
+            const u32 base = (rn == 15u) ? (pc + 8u) : targetCpu->Regs()[rn];
+            u32 addr = up
+                ? (pre ? base + 4u : base)
+                : (pre ? base - 4u * regCount : base - 4u * regCount + 4u);
+            u32 newPc = pc + 4u;
+            bool loadedPc = false;
+            for (u32 i = 0; i < 16u; ++i) {
+                if ((regList & (1u << i)) == 0) {
+                    continue;
+                }
+                if (load) {
+                    u32 val = 0;
+                    if (!read_guest_memory_with_permissions(
+                            addr, &val, sizeof(val), PROT_READ)) {
+                        HandleBadMemoryAccess("LDM^", addr);
+                        return true;
+                    }
+                    if (i == 15u) {
+                        newPc = val & ~1u;
+                        loadedPc = true;
+                        // Preserve user-mode CPSR privilege bits (USR mode 0x10).
+                        const u32 updatedCpsr = (curCpsr & ~0x1Fu) | 0x10u;
+                        targetCpu->SetCpsr(updatedCpsr);
+                    } else {
+                        targetCpu->Regs()[i] = val;
+                    }
+                } else {
+                    const u32 val = (i == 15u) ? (pc + 8u) : targetCpu->Regs()[i];
+                    if (!write_guest_memory_with_permissions(
+                            addr, &val, sizeof(val), PROT_WRITE)) {
+                        HandleBadMemoryAccess("STM^", addr);
+                        return true;
+                    }
+                }
+                addr += 4u;
+            }
+            if (wb && !(load && ((regList & (1u << rn)) != 0))) {
+                targetCpu->Regs()[rn] = up
+                    ? (base + 4u * regCount)
+                    : (base - 4u * regCount);
+            }
+            targetCpu->Regs()[Reg::PC] = loadedPc ? newPc : (pc + 4u);
+            return true;
+        }
+        // Legacy ARMv6 SWP / SWPB: cond!=F, 0001 0 B 00 Rn Rt 0000 1001 Rt2
+        if (cond != 0xFu && (insn & 0x0FB00FF0u) == 0x01000090u) {
+            if (!ArmCondPassed(cond, curCpsr)) {
+                targetCpu->Regs()[Reg::PC] = pc + 4u;
+                return true;
+            }
+            const bool isByte = (insn & (1u << 22)) != 0;
+            const u32 rn = (insn >> 16) & 0xFu;
+            const u32 rt = (insn >> 12) & 0xFu;
+            const u32 rt2 = insn & 0xFu;
+            const u32 addr = targetCpu->Regs()[rn];
+            if (rt == 15u || rt2 == 15u || rn == 15u) {
+                return false;
+            }
+            std::lock_guard<std::recursive_mutex> vmLock(guestVmMutex);
+            if (isByte) {
+                u8 oldVal = 0;
+                const u8 newVal = static_cast<u8>(targetCpu->Regs()[rt2]);
+                if (!read_guest_memory_with_permissions(
+                        addr, &oldVal, sizeof(oldVal), PROT_READ) ||
+                    !write_guest_memory_with_permissions(
+                        addr, &newVal, sizeof(newVal), PROT_WRITE)) {
+                    HandleBadMemoryAccess("SWPB", addr);
+                    return true;
+                }
+                targetCpu->Regs()[rt] = oldVal;
+            } else {
+                u32 oldVal = 0;
+                const u32 newVal = targetCpu->Regs()[rt2];
+                if (!read_guest_memory_with_permissions(
+                        addr, &oldVal, sizeof(oldVal), PROT_READ) ||
+                    !write_guest_memory_with_permissions(
+                        addr, &newVal, sizeof(newVal), PROT_WRITE)) {
+                    HandleBadMemoryAccess("SWP", addr);
+                    return true;
+                }
+                targetCpu->Regs()[rt] = oldVal;
+            }
+            targetCpu->Regs()[Reg::PC] = pc + 4u;
+            return true;
+        }
+        return false;
+    }
+
     void InterpreterFallback(u32 pc, std::size_t num_instructions) override {
+        if (TryEmulatePrivilegedOrLegacy(pc, cpsr->isThumb(), cpu) ||
+                TryEmulateUnimplementedNeon(pc, cpsr->isThumb(), cpu)) {
+            return;
+        }
+        cpu->Regs()[Reg::PC] = pc;
+        if (!guestDebuggerEnabled.load(std::memory_order_relaxed) &&
+                TryDeliverGuestSignal(SIGILL, pc, ILL_ILLOPC)) {
+            return;
+        }
         cpu->HaltExecution();
         std::optional<std::uint32_t> code = MemoryReadCode(pc);
         SetPendingGuestCrashMessage(
@@ -630,7 +964,6 @@ public:
         if(code) {
             fprintf(stderr, "Unicorn fallback @ 0x%x for %lu instructions (instr = 0x%08X)", pc, num_instructions, *(cpsr->isThumb() ? MemoryReadThumbCode(pc) : MemoryReadCode(pc)));
         }
-        cpu->Regs()[Reg::PC] = pc;
         DumpCrashReport(SIGILL);
     }
 
@@ -684,6 +1017,17 @@ public:
             kNeonVqrshrun = 1u << 13,
             kNeonVqdmulh  = 1u << 14,
             kNeonVqrdmulh = 1u << 15,
+            kNeonVtbl     = 1u << 16,
+            kNeonVtbx     = 1u << 17,
+            kNeonVqmovn   = 1u << 18,
+            kNeonVqmovun  = 1u << 19,
+            kNeonVrecpe   = 1u << 20,
+            kNeonVrsqrte  = 1u << 21,
+            kNeonVrecps   = 1u << 22,
+            kNeonVrsqrts  = 1u << 23,
+            kNeonVsli     = 1u << 24,
+            kNeonVsri     = 1u << 25,
+            kNeonVpadal   = 1u << 26,
         };
         auto logOnce = [&](uint32_t bit, const char *name) {
             static std::atomic<uint32_t> loggedMask{0};
@@ -1268,6 +1612,299 @@ public:
             return true;
         }
 
+        // Group: VTBL / VTBX (A8.8.407)
+        // 1111 0011 1 D 11 Vn Vd 10 len(2) N op(1) M 0 Vm
+        if ((insn & 0xFFB00C10u) == 0xF3B00800u) {
+            const u32 len = (insn >> 8) & 3u;
+            const bool isVtbx = (insn & (1u << 6)) != 0;
+            const u32 m = (M << 4) | Vm;
+            if (n + len >= 32u) {
+                return false;
+            }
+            u8 table[32] = {};
+            for (u32 r = 0; r <= len; ++r) {
+                const u64 regVal = readD(n + r);
+                for (u32 b = 0; b < 8u; ++b) {
+                    table[r * 8u + b] = static_cast<u8>((regVal >> (b * 8u)) & 0xFFu);
+                }
+            }
+            const u32 tableLen = (len + 1u) * 8u;
+            const u64 idxReg = readD(m);
+            const u64 destOld = isVtbx ? readD(d) : 0u;
+            u64 outVal = 0;
+            for (u32 i = 0; i < 8u; ++i) {
+                const u8 idx = static_cast<u8>((idxReg >> (i * 8u)) & 0xFFu);
+                const u8 byteVal = (idx < tableLen)
+                    ? table[idx]
+                    : (isVtbx ? static_cast<u8>((destOld >> (i * 8u)) & 0xFFu) : 0u);
+                outVal |= static_cast<u64>(byteVal) << (i * 8u);
+            }
+            writeD(d, outVal);
+            logOnce(isVtbx ? kNeonVtbx : kNeonVtbl, isVtbx ? "VTBX" : "VTBL");
+            cpu->Regs()[Reg::PC] = pc + 4u;
+            return true;
+        }
+
+        // Group: VQMOVN / VQMOVUN (A8.8.366)
+        // 1111 0011 1 D 11 size(2) 10 Vd 0010 op(2) M 0 Vm
+        if ((insn & 0xFFB30F10u) == 0xF3B20200u) {
+            const u32 esz = (insn >> 18) & 3u;
+            const u32 op = (insn >> 6) & 3u;
+            const u32 m = (M << 4) | Vm;
+            if (esz >= 3u || op == 0u || (m & 1u) != 0) {
+                return false;
+            }
+            const u32 outBits = 8u << esz;
+            const u32 inBits = outBits * 2u;
+            const u32 lanes = 64u / outBits;
+            const u64 vmPair[2] = { readD(m), readD(m + 1u) };
+            u64 outVal = 0;
+            bool qc = false;
+            for (u32 i = 0; i < lanes; ++i) {
+                const u32 half = (i * inBits) / 64u;
+                const u32 shift = (i * inBits) % 64u;
+                u64 res = 0;
+                if (op == 1u) { // VQMOVUN (signed -> unsigned)
+                    int64_t val = 0;
+                    if (inBits == 16u) val = static_cast<int16_t>((vmPair[half] >> shift) & 0xFFFFu);
+                    else if (inBits == 32u) val = static_cast<int32_t>((vmPair[half] >> shift) & 0xFFFFFFFFu);
+                    else val = static_cast<int64_t>(vmPair[half]);
+                    const uint64_t maxU = (uint64_t{1} << outBits) - 1u;
+                    if (val < 0) { res = 0; qc = true; }
+                    else if (static_cast<uint64_t>(val) > maxU) { res = maxU; qc = true; }
+                    else { res = static_cast<uint64_t>(val); }
+                } else if (op == 2u) { // VQMOVN.S (signed -> signed)
+                    int64_t val = 0;
+                    if (inBits == 16u) val = static_cast<int16_t>((vmPair[half] >> shift) & 0xFFFFu);
+                    else if (inBits == 32u) val = static_cast<int32_t>((vmPair[half] >> shift) & 0xFFFFFFFFu);
+                    else val = static_cast<int64_t>(vmPair[half]);
+                    const int64_t maxS = (int64_t{1} << (outBits - 1u)) - 1;
+                    const int64_t minS = -(int64_t{1} << (outBits - 1u));
+                    if (val > maxS) { res = static_cast<u64>(maxS); qc = true; }
+                    else if (val < minS) { res = static_cast<u64>(minS); qc = true; }
+                    else { res = static_cast<u64>(val); }
+                } else { // VQMOVN.U (unsigned -> unsigned)
+                    const uint64_t inMask = (inBits == 64u) ? ~uint64_t{0} : ((uint64_t{1} << inBits) - 1u);
+                    const uint64_t val = (vmPair[half] >> shift) & inMask;
+                    const uint64_t maxU = (uint64_t{1} << outBits) - 1u;
+                    if (val > maxU) { res = maxU; qc = true; }
+                    else { res = val; }
+                }
+                const u64 outMask = (u64{1} << outBits) - 1u;
+                outVal |= (res & outMask) << (i * outBits);
+            }
+            writeD(d, outVal);
+            setQCIfNeeded(qc);
+            logOnce(op == 1u ? kNeonVqmovun : kNeonVqmovn,
+                    op == 1u ? "VQMOVUN" : "VQMOVN");
+            cpu->Regs()[Reg::PC] = pc + 4u;
+            return true;
+        }
+
+        // Group: VRECPE / VRSQRTE (.U32 / .F32) (A8.8.374 / A8.8.382)
+        // 1111 0011 1 D 11 10 11 Vd 010 op(1) F(1) Q M 0 Vm
+        if ((insn & 0xFFBF0E10u) == 0xF3BB0400u) {
+            const bool isRsqrte = (insn & (1u << 8)) != 0;
+            const bool isFloat = (insn & (1u << 7)) != 0;
+            const u32 m = (M << 4) | Vm;
+            if (Q && ((d & 1u) != 0 || (m & 1u) != 0)) {
+                return false;
+            }
+            const u32 regCount = Q ? 2u : 1u;
+            for (u32 r = 0; r < regCount; ++r) {
+                const u64 src = readD(m + r);
+                u64 out = 0;
+                for (u32 i = 0; i < 2u; ++i) {
+                    const u32 bits = static_cast<u32>((src >> (i * 32u)) & 0xFFFFFFFFu);
+                    u32 resBits = 0;
+                    if (isFloat) {
+                        float x = 0.0f;
+                        memcpy(&x, &bits, sizeof(x));
+                        float y = 0.0f;
+                        if (isRsqrte) {
+                            if (x == 0.0f) y = INFINITY;
+                            else if (x < 0.0f) y = NAN;
+                            else if (std::isinf(x)) y = 0.0f;
+                            else y = 1.0f / std::sqrt(x);
+                        } else {
+                            y = 1.0f / x;
+                        }
+                        memcpy(&resBits, &y, sizeof(resBits));
+                    } else {
+                        if (isRsqrte) {
+                            if ((bits & 0xC0000000u) == 0) {
+                                resBits = 0xFFFFFFFFu;
+                            } else {
+                                const double fx = static_cast<double>(bits) / 4294967296.0;
+                                const double est = (1.0 / std::sqrt(fx)) * 2147483648.0;
+                                resBits = est >= 4294967295.0
+                                    ? 0xFFFFFFFFu
+                                    : static_cast<u32>(est);
+                            }
+                        } else {
+                            if ((bits & 0x80000000u) == 0) {
+                                resBits = 0xFFFFFFFFu;
+                            } else {
+                                const double fx = static_cast<double>(bits) / 4294967296.0;
+                                const double est = (1.0 / fx) * 2147483648.0;
+                                resBits = est >= 4294967295.0
+                                    ? 0xFFFFFFFFu
+                                    : static_cast<u32>(est);
+                            }
+                        }
+                    }
+                    out |= static_cast<u64>(resBits) << (i * 32u);
+                }
+                writeD(d + r, out);
+            }
+            logOnce(isRsqrte ? kNeonVrsqrte : kNeonVrecpe,
+                    isRsqrte ? "VRSQRTE" : "VRECPE");
+            cpu->Regs()[Reg::PC] = pc + 4u;
+            return true;
+        }
+
+        // Group: VRECPS / VRSQRTS (.F32) (A8.8.375 / A8.8.383)
+        // 1111 0010 0 D 0 op(1) Vn Vd 1111 N Q M 1 Vm
+        if ((insn & 0xFF900F10u) == 0xF2000F10u) {
+            const bool isRsqrts = (insn & (1u << 21)) != 0;
+            const u32 m = (M << 4) | Vm;
+            if (Q && ((d & 1u) != 0 || (n & 1u) != 0 || (m & 1u) != 0)) {
+                return false;
+            }
+            const u32 regCount = Q ? 2u : 1u;
+            for (u32 r = 0; r < regCount; ++r) {
+                const u64 vnVal = readD(n + r);
+                const u64 vmVal = readD(m + r);
+                u64 out = 0;
+                for (u32 i = 0; i < 2u; ++i) {
+                    const u32 aBits = static_cast<u32>((vnVal >> (i * 32u)) & 0xFFFFFFFFu);
+                    const u32 bBits = static_cast<u32>((vmVal >> (i * 32u)) & 0xFFFFFFFFu);
+                    float a = 0.0f, b = 0.0f;
+                    memcpy(&a, &aBits, sizeof(a));
+                    memcpy(&b, &bBits, sizeof(b));
+                    const float y = isRsqrts
+                        ? (std::fma(-a, b, 3.0f) * 0.5f)
+                        : std::fma(-a, b, 2.0f);
+                    u32 resBits = 0;
+                    memcpy(&resBits, &y, sizeof(resBits));
+                    out |= static_cast<u64>(resBits) << (i * 32u);
+                }
+                writeD(d + r, out);
+            }
+            logOnce(isRsqrts ? kNeonVrsqrts : kNeonVrecps,
+                    isRsqrts ? "VRSQRTS" : "VRECPS");
+            cpu->Regs()[Reg::PC] = pc + 4u;
+            return true;
+        }
+
+        // Group: VSRI / VSLI (A8.8.393 / A8.8.391)
+        // 1111 0011 1 D imm6(6) Vd 010 op(1) L Q M 1 Vm
+        if ((insn & 0xFF800E10u) == 0xF3800410u) {
+            const u32 imm6 = (insn >> 16) & 0x3Fu;
+            const bool isLeft = (insn & (1u << 8)) != 0;
+            const u32 L = (insn >> 7) & 1u;
+            const u32 m = (M << 4) | Vm;
+            if (L == 0u && (imm6 & 0x38u) == 0u) {
+                return false;
+            }
+            if (Q && ((d & 1u) != 0 || (m & 1u) != 0)) {
+                return false;
+            }
+            u32 esize = 0;
+            u32 shift = 0;
+            if (L == 1u) {
+                esize = 64u;
+                shift = isLeft ? imm6 : (64u - imm6);
+            } else if ((imm6 & 0x20u) != 0u) {
+                esize = 32u;
+                shift = isLeft ? (imm6 - 32u) : (64u - imm6);
+            } else if ((imm6 & 0x10u) != 0u) {
+                esize = 16u;
+                shift = isLeft ? (imm6 - 16u) : (32u - imm6);
+            } else {
+                esize = 8u;
+                shift = isLeft ? (imm6 - 8u) : (16u - imm6);
+            }
+            const u64 elemMask = (esize == 64u) ? ~u64{0} : ((u64{1} << esize) - 1u);
+            const u32 lanes = 64u / esize;
+            const u32 regCount = Q ? 2u : 1u;
+            for (u32 r = 0; r < regCount; ++r) {
+                const u64 dVal = readD(d + r);
+                const u64 mVal = readD(m + r);
+                u64 out = 0;
+                for (u32 i = 0; i < lanes; ++i) {
+                    const u64 dLane = (dVal >> (i * esize)) & elemMask;
+                    const u64 mLane = (mVal >> (i * esize)) & elemMask;
+                    u64 res = 0;
+                    if (isLeft) {
+                        const u64 keptMask = (shift == 0u)
+                            ? u64{0}
+                            : ((shift >= esize) ? elemMask : (((u64{1} << shift) - 1u) & elemMask));
+                        const u64 shifted = (shift >= esize) ? u64{0} : ((mLane << shift) & elemMask);
+                        res = (dLane & keptMask) | (shifted & ~keptMask & elemMask);
+                    } else {
+                        const u64 shiftedMask = (shift >= esize) ? u64{0} : (elemMask >> shift);
+                        const u64 shifted = (shift >= esize) ? u64{0} : ((mLane >> shift) & shiftedMask);
+                        res = (dLane & ~shiftedMask & elemMask) | shifted;
+                    }
+                    out |= (res & elemMask) << (i * esize);
+                }
+                writeD(d + r, out);
+            }
+            logOnce(isLeft ? kNeonVsli : kNeonVsri, isLeft ? "VSLI" : "VSRI");
+            cpu->Regs()[Reg::PC] = pc + 4u;
+            return true;
+        }
+
+        // Group: VPADAL (A8.8.352)
+        // 1111 0011 1 D 11 size(2) 00 Vd 0110 op(1) Q M 0 Vm
+        if ((insn & 0xFFB30F10u) == 0xF3B00600u) {
+            const u32 esz = (insn >> 18) & 3u;
+            const bool isUnsigned = (insn & (1u << 7)) != 0;
+            const u32 m = (M << 4) | Vm;
+            if (esz >= 3u) {
+                return false;
+            }
+            if (Q && ((d & 1u) != 0 || (m & 1u) != 0)) {
+                return false;
+            }
+            const u32 inBits = 8u << esz;
+            const u32 outBits = inBits * 2u;
+            const u32 outLanes = 64u / outBits;
+            const u64 inMask = (u64{1} << inBits) - 1u;
+            const u64 outMask = (outBits == 64u) ? ~u64{0} : ((u64{1} << outBits) - 1u);
+            const u32 regCount = Q ? 2u : 1u;
+            for (u32 r = 0; r < regCount; ++r) {
+                const u64 dVal = readD(d + r);
+                const u64 mVal = readD(m + r);
+                u64 out = 0;
+                for (u32 i = 0; i < outLanes; ++i) {
+                    const u64 rawA = (mVal >> (2u * i * inBits)) & inMask;
+                    const u64 rawB = (mVal >> ((2u * i + 1u) * inBits)) & inMask;
+                    u64 a = rawA, b = rawB;
+                    if (!isUnsigned) {
+                        if (inBits == 8u) {
+                            a = static_cast<u64>(static_cast<int64_t>(static_cast<int8_t>(rawA)));
+                            b = static_cast<u64>(static_cast<int64_t>(static_cast<int8_t>(rawB)));
+                        } else if (inBits == 16u) {
+                            a = static_cast<u64>(static_cast<int64_t>(static_cast<int16_t>(rawA)));
+                            b = static_cast<u64>(static_cast<int64_t>(static_cast<int16_t>(rawB)));
+                        } else {
+                            a = static_cast<u64>(static_cast<int64_t>(static_cast<int32_t>(rawA)));
+                            b = static_cast<u64>(static_cast<int64_t>(static_cast<int32_t>(rawB)));
+                        }
+                    }
+                    const u64 acc = (dVal >> (i * outBits)) & outMask;
+                    const u64 sum = (acc + a + b) & outMask;
+                    out |= sum << (i * outBits);
+                }
+                writeD(d + r, out);
+            }
+            logOnce(kNeonVpadal, "VPADAL");
+            cpu->Regs()[Reg::PC] = pc + 4u;
+            return true;
+        }
+
         return false;
     }
 
@@ -1293,7 +1930,8 @@ public:
         if ((exception == Dynarmic::A32::Exception::UndefinedInstruction ||
              exception == Dynarmic::A32::Exception::UnpredictableInstruction ||
              exception == Dynarmic::A32::Exception::DecodeError) &&
-            TryEmulateUnimplementedNeon(pc, cpsr->isThumb(), cpu)) {
+            (TryEmulatePrivilegedOrLegacy(pc, cpsr->isThumb(), cpu) ||
+             TryEmulateUnimplementedNeon(pc, cpsr->isThumb(), cpu))) {
             return;
         }
         const bool isDebuggerBreakpoint =
@@ -1361,6 +1999,15 @@ public:
                 DumpCrashReport(SIGTRAP, false);
             }
             return;
+        }
+
+        if (!guestDebuggerEnabled.load(std::memory_order_relaxed) &&
+                (signal == SIGSEGV || signal == SIGBUS || signal == SIGILL)) {
+            const int siCode = (signal == SIGILL) ? ILL_ILLOPC
+                : (signal == SIGSEGV ? SEGV_ACCERR : 0);
+            if (TryDeliverGuestSignal(signal, pc, siCode)) {
+                return;
+            }
         }
 
         if ((code & 0xFFFF) == 0xDEFE) {
@@ -1834,7 +2481,18 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
             case -28: // task_self_trap
             case -26: // mach_reply_port
             case -21: // _kernelrpc_mach_port_insert_right_trap
-            case -19: // _kernelrpc_mach_port_mod_refs_trap
+            case -19: { // _kernelrpc_mach_port_mod_refs_trap
+                const u32 result = syscallRetCarry(
+                    NR, cpu->Regs()[0], cpu->Regs()[1],
+                    cpu->Regs()[2], cpu->Regs()[3]);
+                cpu->Regs()[0] = result;
+                cpsr->setCarry(false);
+                if (result == KERN_SUCCESS &&
+                        static_cast<int32_t>(cpu->Regs()[3]) < 0) {
+                    OnGuestMachPortDeallocated(cpu->Regs()[1]);
+                }
+                break;
+            }
             case SYS_getpid: // 20
             case SYS_getuid: // 24
             case SYS_geteuid: // 25
@@ -1846,10 +2504,14 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 cpsr->setCarry(false); // FIXME: mach_reply_port sets carry to true, idk why
                 break;
             case -18: { // _kernelrpc_mach_port_deallocate_trap
+                const mach_port_name_t targetPort = cpu->Regs()[1];
                 const u64 result = syscallRetCarry(
-                    (long)NR, cpu->Regs()[0], cpu->Regs()[1]);
+                    (long)NR, cpu->Regs()[0], targetPort);
                 cpu->Regs()[0] = (u32)result;
                 cpu->Regs()[1] = (u32)(result >> 32);
+                if (static_cast<u32>(result) == KERN_SUCCESS) {
+                    OnGuestMachPortDeallocated(targetPort);
+                }
             } break;
             // direct call returning a 64-bit value
             case -3: { // mach_absolute_time
@@ -1990,10 +2652,16 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 break;
             }
             // the rest are indirect calls
-            case -17:
-                cpu->Regs()[0] = mach_port_destroy(
-                    cpu->Regs()[0], cpu->Regs()[1]);
+            case -17: {
+                const mach_port_name_t targetPort = cpu->Regs()[1];
+                const kern_return_t kr = mach_port_destroy(
+                    cpu->Regs()[0], targetPort);
+                cpu->Regs()[0] = kr;
+                if (kr == KERN_SUCCESS) {
+                    OnGuestMachPortDestroyed(targetPort);
+                }
                 break;
+            }
             case -20:
                 cpu->Regs()[0] =
                     _kernelrpc_mach_port_move_member_trap(
@@ -2448,6 +3116,48 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
             case SYS_sigaction:
                 cpu->Regs()[0] = guest_sigaction(cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2]);
                 break;
+            case SYS_sigreturn: {
+                const u32 ucontextAddr = cpu->Regs()[0];
+                GuestUcontext32 uc = {};
+                if (ucontextAddr == 0 || !read_guest_memory_with_permissions(
+                        ucontextAddr, &uc, sizeof(uc), PROT_READ) ||
+                        uc.uc_mcontext == 0 ||
+                        uc.uc_mcsize < offsetof(GuestMcontext32, fs)) {
+                    cpu->Regs()[0] = return_with_carry_direct(EINVAL, true);
+                    break;
+                }
+                GuestMcontext32 mc = {};
+                const size_t readSize = std::min<size_t>(
+                    uc.uc_mcsize, sizeof(GuestMcontext32));
+                if (!read_guest_memory_with_permissions(
+                        uc.uc_mcontext, &mc, readSize, PROT_READ)) {
+                    cpu->Regs()[0] = return_with_carry_direct(EFAULT, true);
+                    break;
+                }
+                for (int i = 0; i < 13; ++i) {
+                    cpu->Regs()[i] = mc.ss.__r[i];
+                }
+                cpu->Regs()[Reg::SP] = mc.ss.__sp;
+                cpu->Regs()[Reg::LR] = mc.ss.__lr;
+                cpu->Regs()[Reg::PC] = mc.ss.__pc;
+                // Keep user-mode privilege bits (USR mode 0x10).
+                cpu->SetCpsr((mc.ss.__cpsr & ~0x1Fu) | 0x10u);
+                if (readSize >= sizeof(GuestMcontext32)) {
+                    auto &ext = cpu->ExtRegs();
+                    for (int i = 0; i < 64; ++i) {
+                        ext[i] = mc.fs.__r[i];
+                    }
+                    cpu->SetFpscr(mc.fs.__fpscr);
+                }
+                GuestSetSignalMask(uc.uc_sigmask);
+                if (uc.uc_onstack != 0) {
+                    GuestSetAltstack(
+                        uc.uc_stack.ss_sp,
+                        uc.uc_stack.ss_size,
+                        uc.uc_stack.ss_flags & ~SS_ONSTACK);
+                }
+                return;
+            }
             case SYS_sigprocmask:
                 cpu->Regs()[0] = guest_sigprocmask(cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2]);
                 break;
@@ -2959,26 +3669,69 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                     return_with_carry_direct(0, false);
                 break;
             case SYS___pthread_kill: {
+                const mach_port_t targetPort = cpu->Regs()[0];
                 const u32 sig = cpu->Regs()[1];
-                if (sig == 0) {
+                if (!IsGuestThreadPortAlive(targetPort)) {
+                    cpu->Regs()[0] =
+                        return_with_carry_direct(ESRCH, true);
+                } else if (sig == 0) {
                     // Signal zero only probes whether the target thread exists.
                     cpu->Regs()[0] = 0;
                 } else if (sig >= NSIG) {
                     printf("pthread_kill called with signal %u\n", sig);
                     cpu->Regs()[0] =
                         return_with_carry_direct(EINVAL, true);
-                } else if (IsBenignGuestThreadSignal(sig)) {
-                    LogBenignGuestSignalOnce("pthread_kill", sig);
-                    cpu->Regs()[0] =
-                        return_with_carry_direct(0, false);
                 } else {
-                    printf("pthread_kill called with signal %u\n", sig);
-                    cpu->Regs()[0] = 0;
-                    SetPendingGuestCrashMessage(
-                        "Guest pthread_kill requested signal %u",
-                        sig);
-                    DumpCrashReport(static_cast<int>(sig));
-                    return;
+                    struct __sigaction_32 act = {};
+                    const bool hasAct =
+                        GuestGetSigaction(static_cast<int>(sig), &act);
+                    const bool isIgnored = hasAct && act._sa_handler == 1u;
+                    const bool hasHandler = hasAct && act._sa_handler > 1u;
+                    const bool isDefaultIgnore =
+                        sig == SIGCHLD || sig == SIGURG || sig == SIGCONT ||
+                        sig == SIGWINCH || sig == SIGINFO || sig == SIGIO;
+                    if (isIgnored || (!hasHandler &&
+                            (isDefaultIgnore || IsBenignGuestThreadSignal(sig)))) {
+                        LogBenignGuestSignalOnce("pthread_kill", sig);
+                        cpu->Regs()[0] =
+                            return_with_carry_direct(0, false);
+                    } else if (hasHandler && IsCurrentGuestThreadPort(targetPort)) {
+                        cpu->Regs()[0] =
+                            return_with_carry_direct(0, false);
+                        if (TryDeliverGuestSignal(static_cast<int>(sig), 0, 0)) {
+                            return;
+                        }
+                        if (!IsBenignGuestThreadSignal(sig)) {
+                            DumpCrashReport(static_cast<int>(sig));
+                            return;
+                        }
+                    } else if (hasHandler && sig != SIGKILL && sig != SIGSTOP &&
+                            sig != SIGSEGV && sig != SIGBUS && sig != SIGILL &&
+                            sig != SIGABRT && sig != SIGFPE && sig != SIGTRAP) {
+                        // Wake blocked host waits (e.g., Mono Thread.Abort via SIGUSR1).
+                        const gdb_thread_id_t targetTid =
+                            FindGuestThreadIdByPort(targetPort);
+                        if (targetTid != 0) {
+                            InterruptNativeThreadStateHostCalls(
+                                targetTid, /*threadStatePause=*/false);
+                        } else {
+                            InterruptDebuggerMachCalls();
+                        }
+                        cpu->Regs()[0] =
+                            return_with_carry_direct(0, false);
+                    } else if (IsBenignGuestThreadSignal(sig)) {
+                        LogBenignGuestSignalOnce("pthread_kill", sig);
+                        cpu->Regs()[0] =
+                            return_with_carry_direct(0, false);
+                    } else {
+                        printf("pthread_kill called with signal %u\n", sig);
+                        cpu->Regs()[0] = 0;
+                        SetPendingGuestCrashMessage(
+                            "Guest pthread_kill requested signal %u",
+                            sig);
+                        DumpCrashReport(static_cast<int>(sig));
+                        return;
+                    }
                 }
                 break;
             }

@@ -280,7 +280,36 @@ void GuestCallbackExecutorThreadExited(gdb_thread_id_t threadId);
 u32 ServiceGuestCallbackExecutorWait(u32 guestDescriptor);
 u32 ServiceGuestCallbackExecutorComplete(u32 identifier);
 u32 GuestSigaltstack(u32 guestStack, u32 guestOldStack);
+bool GuestGetAltstack(u32 *outSp, u32 *outSize, int32_t *outFlags);
+void GuestSetAltstack(u32 sp, u32 size, int32_t flags);
+u32 GuestGetSignalMask();
+void GuestSetSignalMask(u32 mask);
+bool IsGuestThreadPortAlive(mach_port_t port);
+gdb_thread_id_t FindGuestThreadIdByPort(mach_port_t port);
+bool IsCurrentGuestThreadPort(mach_port_t port);
+bool LC32IsJitAvailable();
+void SetGuestPageMaxProtLocked(u64 guestPageAddress, int maxProt);
+int GetGuestPageMaxProtLocked(u64 guestPageAddress);
+void ClearGuestPageMaxProtLocked(u64 guestPageAddress);
+void MarkGuestPageEverExecutableLocked(u64 guestPageAddress);
+bool TakeGuestPageRangeEverExecutableLocked(u64 start, u64 end);
+void SetGuestPageImmutableTextLocked(u64 guestPageAddress, bool immutable);
+bool IsGuestImmutableTextPage(u32 guestAddress);
+void OnGuestMachPortDestroyed(mach_port_name_t port);
+void OnGuestMachPortDeallocated(mach_port_name_t port);
+kern_return_t GuestMakeMemoryEntry64(
+    mach_port_t targetTask, u64 *inOutSize, u64 offset,
+    vm_prot_t permission, mach_port_name_t parentEntry,
+    mach_port_name_t *outPort);
+kern_return_t GuestVmMapEntry(
+    mach_port_t targetTask, u64 *inOutAddress, u64 size,
+    u64 mask, int flags, mach_port_name_t entryPort,
+    u64 offset, boolean_t copy, vm_prot_t curProt,
+    vm_prot_t maxProt, vm_inherit_t inheritance);
+kern_return_t GuestVmSetMaxProtection(
+    u64 start, u64 end, vm_prot_t newMaxProt);
 void CloseAllGuestAesFileDescriptors();
+extern "C" void LC32StartHangWatchdogIfConfigured(void);
 
 extern "C" __attribute__((visibility("default"))) int return_with_carry(
     int result, bool carry);

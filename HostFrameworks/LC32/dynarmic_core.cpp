@@ -557,14 +557,20 @@ int Dynarmic_munmap(u64 address, u64 size) {
          * gone away. Per-slice munmap would also remove adjacent live guest
          * pages (notably the pthread structure beside a retired stack).
          */
+        ClearGuestPageMaxProtLocked(vaddr);
+        SetGuestPageImmutableTextLocked(vaddr, false);
         ReleaseMemoryPageBacking(page);
         free(page);
         kh_del(memory, memory, k);
     }
+    const bool anyEverExecutable =
+        TakeGuestPageRangeEverExecutableLocked(address, end);
     lock.unlock();
-    InvalidateAllGuestJits(
-        static_cast<u32>(address),
-        static_cast<size_t>(size));
+    if (anyEverExecutable) {
+        InvalidateAllGuestJits(
+            static_cast<u32>(address),
+            static_cast<size_t>(size));
+    }
     return 0;
 }
 
@@ -815,6 +821,14 @@ u32 Dynarmic_direct_mmap(
         page->enforceDataPermissions =
             (protection & PROT_READ) == 0;
         page->backing = nullptr;
+        SetGuestPageMaxProtLocked(vaddr, VM_PROT_ALL);
+        if ((protection & PROT_EXEC) != 0) {
+            MarkGuestPageEverExecutableLocked(vaddr);
+        }
+        SetGuestPageImmutableTextLocked(
+            vaddr,
+            (protection & (PROT_READ | PROT_WRITE | PROT_EXEC)) ==
+                (PROT_READ | PROT_EXEC));
         if(sharedHandle.page_table && idx < sharedHandle.num_page_table_entries) {
             __atomic_store_n(
                 &sharedHandle.page_table[idx],
@@ -987,6 +1001,14 @@ u32 Dynarmic_mmap(
         page->enforceDataPermissions =
             (guestProtection & PROT_READ) == 0;
         page->backing = backing;
+        SetGuestPageMaxProtLocked(vaddr, VM_PROT_ALL);
+        if ((guestProtection & PROT_EXEC) != 0) {
+            MarkGuestPageEverExecutableLocked(vaddr);
+        }
+        SetGuestPageImmutableTextLocked(
+            vaddr,
+            (guestProtection & (PROT_READ | PROT_WRITE | PROT_EXEC)) ==
+                (PROT_READ | PROT_EXEC));
         if(sharedHandle.page_table && idx < sharedHandle.num_page_table_entries) {
             __atomic_store_n(
                 &sharedHandle.page_table[idx],
@@ -1063,10 +1085,17 @@ kern_return_t Dynarmic_vm_remap(u32 *address, u32 size, u32 mask,
     InvalidateGuestMemoryLookupCaches();
     for(size_t index = 0; index < pages.size(); ++index) {
         const u64 guestAddress = mapped + index * DYN_PAGE_SIZE;
+        const u64 sourceAddress = u64(source) + index * DYN_PAGE_SIZE;
         t_memory_page page = kh_value(memory, kh_get(memory, memory, guestAddress));
         t_memory_backing previous = page->backing;
         *page = pages[index];
         page->enforceDataPermissions = true;
+        SetGuestPageMaxProtLocked(
+            guestAddress, GetGuestPageMaxProtLocked(sourceAddress));
+        if ((page->perms & PROT_EXEC) != 0) {
+            MarkGuestPageEverExecutableLocked(guestAddress);
+        }
+        SetGuestPageImmutableTextLocked(guestAddress, false);
         const u64 tableIndex = guestAddress >> DYN_PAGE_BITS;
         if(sharedHandle.page_table && tableIndex < sharedHandle.num_page_table_entries)
             __atomic_store_n(&sharedHandle.page_table[tableIndex],
@@ -1142,6 +1171,10 @@ int Dynarmic_mprotect(u64 address, u64 size, int perms) {
             }
             t_memory_page page =
                 kh_value(memory, k);
+            if ((perms & ~GetGuestPageMaxProtLocked(vaddr)) != 0) {
+                errno = EACCES;
+                return -1;
+            }
             pages.push_back({vaddr, page});
             if (page->backing == nullptr) {
                 continue;
@@ -1232,6 +1265,13 @@ int Dynarmic_mprotect(u64 address, u64 size, int perms) {
         protectedPage.page->perms = perms;
         protectedPage.page->enforceDataPermissions =
             true;
+        if ((perms & PROT_EXEC) != 0) {
+            MarkGuestPageEverExecutableLocked(protectedPage.address);
+        }
+        SetGuestPageImmutableTextLocked(
+            protectedPage.address,
+            (perms & (PROT_READ | PROT_WRITE | PROT_EXEC)) ==
+                (PROT_READ | PROT_EXEC));
         const u64 index =
             protectedPage.address >> DYN_PAGE_BITS;
         if (sharedHandle.page_table != nullptr &&
@@ -1252,11 +1292,530 @@ int Dynarmic_mprotect(u64 address, u64 size, int perms) {
     return 0;
 }
 
-/*
- * Class:     com_github_unidbg_arm_backend_dynarmic_Dynarmic
- * Method:    mem_write
- * Signature: (JJ[B)I
- */
+namespace {
+
+struct GuestMemoryEntry {
+    struct PageRef {
+        void *addr = nullptr;
+        t_memory_backing backing = nullptr;
+        int perms = VM_PROT_READ | VM_PROT_WRITE;
+        int maxProt = VM_PROT_ALL;
+    };
+    std::vector<PageRef> pages;
+    u64 size = 0;
+    vm_prot_t maxProt = VM_PROT_ALL;
+    mach_port_name_t port = MACH_PORT_NULL;
+};
+
+std::mutex guestMemoryEntriesMutex;
+std::unordered_map<mach_port_name_t, GuestMemoryEntry> guestMemoryEntries;
+
+void ReleaseGuestMemoryEntryResources(GuestMemoryEntry &entry) {
+    if (!entry.pages.empty()) {
+        std::lock_guard<std::recursive_mutex> vmLock(guestVmMutex);
+        for (GuestMemoryEntry::PageRef &ref : entry.pages) {
+            ReleaseMemoryBackingReference(ref.backing);
+            ref.backing = nullptr;
+        }
+        entry.pages.clear();
+    }
+}
+
+} // namespace
+
+void OnGuestMachPortDestroyed(mach_port_name_t port) {
+    if (!MACH_PORT_VALID(port)) {
+        return;
+    }
+    GuestMemoryEntry removed;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(guestMemoryEntriesMutex);
+        const auto it = guestMemoryEntries.find(port);
+        if (it != guestMemoryEntries.end()) {
+            removed = std::move(it->second);
+            guestMemoryEntries.erase(it);
+            found = true;
+        }
+    }
+    if (found) {
+        ReleaseGuestMemoryEntryResources(removed);
+    }
+}
+
+void OnGuestMachPortDeallocated(mach_port_name_t port) {
+    if (!MACH_PORT_VALID(port)) {
+        return;
+    }
+    mach_port_urefs_t sendRefs = 0;
+    bool shouldDestroy = false;
+    GuestMemoryEntry removed;
+    {
+        std::lock_guard<std::mutex> lock(guestMemoryEntriesMutex);
+        const auto it = guestMemoryEntries.find(port);
+        if (it == guestMemoryEntries.end()) {
+            return;
+        }
+        if (mach_port_get_refs(
+                mach_task_self(), port,
+                MACH_PORT_RIGHT_SEND, &sendRefs) != KERN_SUCCESS ||
+                sendRefs == 0) {
+            removed = std::move(it->second);
+            guestMemoryEntries.erase(it);
+            shouldDestroy = true;
+        }
+    }
+    if (shouldDestroy) {
+        ReleaseGuestMemoryEntryResources(removed);
+        (void)mach_port_destroy(mach_task_self(), port);
+    }
+}
+
+kern_return_t GuestMakeMemoryEntry64(
+        mach_port_t targetTask, u64 *inOutSize, u64 offset,
+        vm_prot_t permission, mach_port_name_t parentEntry,
+        mach_port_name_t *outPort) {
+    if (!inOutSize || !outPort) {
+        return KERN_INVALID_ARGUMENT;
+    }
+    if (targetTask != mach_task_self()) {
+        return KERN_INVALID_ARGUMENT;
+    }
+    constexpr vm_prot_t kNamedCreate = 0x020000;
+    constexpr vm_prot_t kVmCopy = 0x200000;
+    const vm_prot_t requestedProt = permission & VM_PROT_ALL;
+    const bool namedCreate = (permission & kNamedCreate) != 0;
+    const bool makeCopy = (permission & kVmCopy) != 0;
+
+    if (*inOutSize == 0 || *inOutSize > UINT32_MAX) {
+        return KERN_INVALID_ARGUMENT;
+    }
+    const u64 roundedSize =
+        (*inOutSize + DYN_PAGE_MASK) & ~u64(DYN_PAGE_MASK);
+    const size_t pageCount = static_cast<size_t>(roundedSize / DYN_PAGE_SIZE);
+    if (pageCount == 0) {
+        return KERN_INVALID_ARGUMENT;
+    }
+
+    GuestMemoryEntry entry;
+    entry.size = roundedSize;
+    entry.maxProt = requestedProt != 0 ? requestedProt : VM_PROT_ALL;
+    entry.pages.reserve(pageCount);
+
+    if (MACH_PORT_VALID(parentEntry)) {
+        std::lock_guard<std::mutex> lock(guestMemoryEntriesMutex);
+        const auto it = guestMemoryEntries.find(parentEntry);
+        if (it == guestMemoryEntries.end()) {
+            return KERN_INVALID_ARGUMENT;
+        }
+        const GuestMemoryEntry &parent = it->second;
+        if ((offset & DYN_PAGE_MASK) != 0 ||
+                offset >= parent.size ||
+                roundedSize > parent.size - offset) {
+            return KERN_INVALID_ARGUMENT;
+        }
+        const size_t startIndex = static_cast<size_t>(offset / DYN_PAGE_SIZE);
+        std::lock_guard<std::recursive_mutex> vmLock(guestVmMutex);
+        for (size_t i = 0; i < pageCount; ++i) {
+            const auto &src = parent.pages[startIndex + i];
+            if (!src.backing) {
+                ReleaseGuestMemoryEntryResources(entry);
+                return KERN_FAILURE;
+            }
+            ++src.backing->references;
+            entry.pages.push_back(src);
+        }
+        entry.maxProt = parent.maxProt &
+            (requestedProt != 0 ? requestedProt : VM_PROT_ALL);
+    } else if (namedCreate) {
+        const size_t hostSize =
+            (roundedSize + PAGE_SIZE - 1) & ~static_cast<size_t>(PAGE_SIZE - 1);
+        void *mapping = mmap(
+            nullptr, hostSize, PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapping == MAP_FAILED) {
+            return KERN_RESOURCE_SHORTAGE;
+        }
+        t_memory_backing backing = static_cast<t_memory_backing>(
+            calloc(1, sizeof(struct memory_backing)));
+        if (!backing) {
+            (void)munmap(mapping, hostSize);
+            return KERN_RESOURCE_SHORTAGE;
+        }
+        backing->addr = mapping;
+        backing->size = hostSize;
+        backing->references = pageCount;
+        backing->hostProtection = PROT_READ | PROT_WRITE;
+        auto *cursor = static_cast<uint8_t *>(mapping);
+        for (size_t i = 0; i < pageCount; ++i) {
+            entry.pages.push_back({
+                cursor + i * DYN_PAGE_SIZE,
+                backing,
+                entry.maxProt,
+                entry.maxProt,
+            });
+        }
+    } else {
+        if ((offset & DYN_PAGE_MASK) != 0 ||
+                !GuestAddressRangeIsValid32(offset, roundedSize)) {
+            return KERN_INVALID_ADDRESS;
+        }
+        std::lock_guard<std::recursive_mutex> vmLock(guestVmMutex);
+        khash_t(memory) *memory = sharedHandle.memory;
+        if (!memory) {
+            return KERN_INVALID_ADDRESS;
+        }
+        if (makeCopy) {
+            const size_t hostSize =
+                (roundedSize + PAGE_SIZE - 1) & ~static_cast<size_t>(PAGE_SIZE - 1);
+            void *mapping = mmap(
+                nullptr, hostSize, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mapping == MAP_FAILED) {
+                return KERN_RESOURCE_SHORTAGE;
+            }
+            t_memory_backing backing = static_cast<t_memory_backing>(
+                calloc(1, sizeof(struct memory_backing)));
+            if (!backing) {
+                (void)munmap(mapping, hostSize);
+                return KERN_RESOURCE_SHORTAGE;
+            }
+            backing->addr = mapping;
+            backing->size = hostSize;
+            backing->references = pageCount;
+            backing->hostProtection = PROT_READ | PROT_WRITE;
+            auto *cursor = static_cast<uint8_t *>(mapping);
+            for (size_t i = 0; i < pageCount; ++i) {
+                const u64 vaddr = offset + i * DYN_PAGE_SIZE;
+                const khiter_t k = kh_get(memory, memory, vaddr);
+                if (k == kh_end(memory) || !kh_value(memory, k) ||
+                        !kh_value(memory, k)->addr) {
+                    ReleaseMemoryBackingReference(backing);
+                    return KERN_INVALID_ADDRESS;
+                }
+                const t_memory_page src = kh_value(memory, k);
+                memcpy(cursor + i * DYN_PAGE_SIZE, src->addr, DYN_PAGE_SIZE);
+                entry.pages.push_back({
+                    cursor + i * DYN_PAGE_SIZE,
+                    backing,
+                    src->perms,
+                    GetGuestPageMaxProtLocked(vaddr),
+                });
+            }
+        } else {
+            for (size_t i = 0; i < pageCount; ++i) {
+                const u64 vaddr = offset + i * DYN_PAGE_SIZE;
+                const khiter_t k = kh_get(memory, memory, vaddr);
+                if (k == kh_end(memory) || !kh_value(memory, k) ||
+                        !kh_value(memory, k)->addr) {
+                    ReleaseGuestMemoryEntryResources(entry);
+                    return KERN_INVALID_ADDRESS;
+                }
+                const t_memory_page src = kh_value(memory, k);
+                if (!src->backing) {
+                    ReleaseGuestMemoryEntryResources(entry);
+                    return KERN_NOT_SUPPORTED;
+                }
+                ++src->backing->references;
+                entry.pages.push_back({
+                    src->addr,
+                    src->backing,
+                    src->perms,
+                    GetGuestPageMaxProtLocked(vaddr),
+                });
+            }
+        }
+    }
+
+    mach_port_name_t port = MACH_PORT_NULL;
+    kern_return_t kr = mach_port_allocate(
+        mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port);
+    if (kr != KERN_SUCCESS) {
+        ReleaseGuestMemoryEntryResources(entry);
+        return kr;
+    }
+    kr = mach_port_insert_right(
+        mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND);
+    if (kr != KERN_SUCCESS) {
+        (void)mach_port_destroy(mach_task_self(), port);
+        ReleaseGuestMemoryEntryResources(entry);
+        return kr;
+    }
+    entry.port = port;
+    {
+        std::lock_guard<std::mutex> lock(guestMemoryEntriesMutex);
+        guestMemoryEntries.emplace(port, std::move(entry));
+    }
+    *inOutSize = roundedSize;
+    *outPort = port;
+    return KERN_SUCCESS;
+}
+
+kern_return_t GuestVmMapEntry(
+        mach_port_t targetTask, u64 *inOutAddress, u64 size,
+        u64 mask, int flags, mach_port_name_t entryPort,
+        u64 offset, boolean_t copy, vm_prot_t curProt,
+        vm_prot_t maxProt, vm_inherit_t inheritance) {
+    if (!inOutAddress || targetTask != mach_task_self()) {
+        return KERN_INVALID_ARGUMENT;
+    }
+    if (inheritance < VM_INHERIT_SHARE || inheritance > VM_INHERIT_NONE) {
+        return KERN_INVALID_ARGUMENT;
+    }
+    if (!GuestProtectionIsValid(curProt) || !GuestProtectionIsValid(maxProt)) {
+        return KERN_INVALID_ARGUMENT;
+    }
+    if ((curProt & ~maxProt) != 0) {
+        return KERN_INVALID_ARGUMENT;
+    }
+    if (size == 0) {
+        return KERN_INVALID_ARGUMENT;
+    }
+    if (size > UINT64_MAX - DYN_PAGE_MASK) {
+        return KERN_NO_SPACE;
+    }
+    const u64 length = (size + DYN_PAGE_MASK) & ~u64(DYN_PAGE_MASK);
+    const bool anywhere = (flags & VM_FLAGS_ANYWHERE) != 0;
+    const bool overwrite = (flags & VM_FLAGS_OVERWRITE) != 0;
+    const u64 alignment = mask ? (mask | DYN_PAGE_MASK) : DYN_PAGE_MASK;
+    if (alignment & (alignment + 1)) {
+        return KERN_INVALID_ARGUMENT;
+    }
+    const u64 requestedAddr = anywhere ? 0 : (*inOutAddress & ~u64(DYN_PAGE_MASK));
+    if (!GuestAddressRangeIsValid32(requestedAddr, length)) {
+        return KERN_NO_SPACE;
+    }
+
+    if (!MACH_PORT_VALID(entryPort)) {
+        // Anonymous vm_map / mach_vm_map.
+        u32 result = UINT32_MAX;
+        if (!anywhere && !overwrite) {
+            std::lock_guard<std::recursive_mutex> vmLock(guestVmMutex);
+            khash_t(memory) *memory = sharedHandle.memory;
+            if (!memory) {
+                return KERN_INVALID_ADDRESS;
+            }
+            for (u64 p = requestedAddr; p < requestedAddr + length;
+                    p += DYN_PAGE_SIZE) {
+                if (kh_get(memory, memory, p) != kh_end(memory)) {
+                    return KERN_NO_SPACE;
+                }
+            }
+            result = Dynarmic_mmap(
+                static_cast<u32>(requestedAddr), length, curProt,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0,
+                alignment, (flags & VM_FLAGS_PURGABLE) != 0);
+            if (result != UINT32_MAX) {
+                for (u64 p = result; p < result + length; p += DYN_PAGE_SIZE) {
+                    SetGuestPageMaxProtLocked(p, maxProt);
+                }
+            }
+        } else {
+            std::lock_guard<std::recursive_mutex> vmLock(guestVmMutex);
+            result = Dynarmic_mmap(
+                static_cast<u32>(requestedAddr), length, curProt,
+                MAP_PRIVATE | MAP_ANONYMOUS | (anywhere ? 0 : MAP_FIXED),
+                -1, 0, alignment, (flags & VM_FLAGS_PURGABLE) != 0);
+            if (result != UINT32_MAX) {
+                for (u64 p = result; p < result + length; p += DYN_PAGE_SIZE) {
+                    SetGuestPageMaxProtLocked(p, maxProt);
+                }
+            }
+        }
+        if (result == UINT32_MAX) {
+            return KERN_NO_SPACE;
+        }
+        *inOutAddress = result;
+        return KERN_SUCCESS;
+    }
+
+    // Named memory entry mapping.
+    if ((offset & DYN_PAGE_MASK) != 0) {
+        return KERN_INVALID_ARGUMENT;
+    }
+    const size_t pageCount = static_cast<size_t>(length / DYN_PAGE_SIZE);
+    std::vector<GuestMemoryEntry::PageRef> entryPages;
+    vm_prot_t entryMaxProt = VM_PROT_ALL;
+    {
+        std::lock_guard<std::mutex> lock(guestMemoryEntriesMutex);
+        const auto it = guestMemoryEntries.find(entryPort);
+        if (it == guestMemoryEntries.end()) {
+            return KERN_INVALID_ARGUMENT;
+        }
+        const GuestMemoryEntry &entry = it->second;
+        if (offset >= entry.size || length > entry.size - offset) {
+            return KERN_INVALID_ARGUMENT;
+        }
+        entryMaxProt = entry.maxProt;
+        const size_t startIndex = static_cast<size_t>(offset / DYN_PAGE_SIZE);
+        entryPages.assign(
+            entry.pages.begin() + static_cast<ptrdiff_t>(startIndex),
+            entry.pages.begin() + static_cast<ptrdiff_t>(startIndex + pageCount));
+    }
+    const vm_prot_t effMax = maxProt & entryMaxProt;
+    const vm_prot_t effCur = curProt & effMax;
+
+    if (copy) {
+        std::unique_lock<std::recursive_mutex> vmLock(guestVmMutex);
+        if (!anywhere && !overwrite) {
+            khash_t(memory) *memory = sharedHandle.memory;
+            if (!memory) return KERN_INVALID_ADDRESS;
+            for (u64 p = requestedAddr; p < requestedAddr + length;
+                    p += DYN_PAGE_SIZE) {
+                if (kh_get(memory, memory, p) != kh_end(memory)) {
+                    return KERN_NO_SPACE;
+                }
+            }
+        }
+        const u32 result = Dynarmic_mmap(
+            static_cast<u32>(requestedAddr), length,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | (anywhere ? 0 : MAP_FIXED),
+            -1, 0, alignment, false);
+        if (result == UINT32_MAX) {
+            return KERN_NO_SPACE;
+        }
+        khash_t(memory) *memory = sharedHandle.memory;
+        for (size_t i = 0; i < pageCount; ++i) {
+            const u64 vaddr = u64(result) + i * DYN_PAGE_SIZE;
+            const khiter_t k = kh_get(memory, memory, vaddr);
+            if (k != kh_end(memory) && kh_value(memory, k) &&
+                    kh_value(memory, k)->addr && entryPages[i].addr) {
+                memcpy(kh_value(memory, k)->addr,
+                       entryPages[i].addr, DYN_PAGE_SIZE);
+            }
+        }
+        if (Dynarmic_mprotect(result, length, effCur) != 0) {
+            (void)Dynarmic_munmap(result, length);
+            return KERN_PROTECTION_FAILURE;
+        }
+        for (u64 p = result; p < result + length; p += DYN_PAGE_SIZE) {
+            SetGuestPageMaxProtLocked(p, effMax);
+        }
+        *inOutAddress = result;
+        return KERN_SUCCESS;
+    }
+
+    // Shared alias mapping.
+    std::unique_lock<std::recursive_mutex> vmLock(guestVmMutex);
+    khash_t(memory) *memory = sharedHandle.memory;
+    if (!memory) {
+        return KERN_INVALID_ADDRESS;
+    }
+    if (!anywhere && !overwrite) {
+        for (u64 p = requestedAddr; p < requestedAddr + length;
+                p += DYN_PAGE_SIZE) {
+            if (kh_get(memory, memory, p) != kh_end(memory)) {
+                return KERN_NO_SPACE;
+            }
+        }
+    }
+    std::vector<GuestPageReservation> reservations;
+    const u64 mapped = Dynarmic_mem_reserve(
+        requestedAddr, length, !anywhere, alignment, &reservations);
+    if (mapped == UINT64_MAX) {
+        return KERN_NO_SPACE;
+    }
+    for (const auto &ref : entryPages) {
+        if (ref.backing) {
+            ++ref.backing->references;
+        }
+    }
+    InvalidateGuestMemoryLookupCaches();
+    for (size_t i = 0; i < pageCount; ++i) {
+        const u64 guestAddress = mapped + i * DYN_PAGE_SIZE;
+        const khiter_t k = kh_get(memory, memory, guestAddress);
+        t_memory_page page = kh_value(memory, k);
+        t_memory_backing previous = page->backing;
+        page->addr = entryPages[i].addr;
+        page->perms = effCur;
+        page->backing = entryPages[i].backing;
+        page->enforceDataPermissions = true;
+        SetGuestPageMaxProtLocked(guestAddress, effMax);
+        if ((effCur & PROT_EXEC) != 0) {
+            MarkGuestPageEverExecutableLocked(guestAddress);
+        }
+        SetGuestPageImmutableTextLocked(
+            guestAddress,
+            (effCur & (PROT_READ | PROT_WRITE | PROT_EXEC)) ==
+                (PROT_READ | PROT_EXEC));
+        const u64 idx = guestAddress >> DYN_PAGE_BITS;
+        if (sharedHandle.page_table && idx < sharedHandle.num_page_table_entries) {
+            __atomic_store_n(
+                &sharedHandle.page_table[idx],
+                GuestPageTablePointer(guestAddress, page),
+                __ATOMIC_RELEASE);
+        }
+        ReleaseMemoryBackingReference(previous);
+    }
+    reservations.clear();
+    *inOutAddress = mapped;
+    vmLock.unlock();
+    if ((effCur & PROT_EXEC) != 0) {
+        InvalidateAllGuestJits(
+            static_cast<u32>(mapped), static_cast<size_t>(length));
+    }
+    return KERN_SUCCESS;
+}
+
+kern_return_t GuestVmSetMaxProtection(
+        u64 start, u64 end, vm_prot_t newMaxProt) {
+    if (!GuestProtectionIsValid(newMaxProt)) {
+        return KERN_INVALID_ARGUMENT;
+    }
+    if (start >= end) {
+        return KERN_SUCCESS;
+    }
+    std::unique_lock<std::recursive_mutex> vmLock(guestVmMutex);
+    khash_t(memory) *memory = sharedHandle.memory;
+    if (!memory) {
+        return KERN_INVALID_ADDRESS;
+    }
+    // Preflight all pages first.
+    for (u64 vaddr = start; vaddr < end; vaddr += DYN_PAGE_SIZE) {
+        const khiter_t k = kh_get(memory, memory, vaddr);
+        if (k == kh_end(memory) || !kh_value(memory, k)) {
+            return KERN_INVALID_ADDRESS;
+        }
+        if ((newMaxProt & ~GetGuestPageMaxProtLocked(vaddr)) != 0) {
+            return KERN_PROTECTION_FAILURE;
+        }
+    }
+    bool needInvalidate = false;
+    InvalidateGuestMemoryLookupCaches();
+    for (u64 vaddr = start; vaddr < end; vaddr += DYN_PAGE_SIZE) {
+        const khiter_t k = kh_get(memory, memory, vaddr);
+        t_memory_page page = kh_value(memory, k);
+        SetGuestPageMaxProtLocked(vaddr, newMaxProt);
+        const int clamped = page->perms & newMaxProt;
+        if (clamped != page->perms) {
+            if ((page->perms & PROT_EXEC) != 0 &&
+                    (clamped & PROT_EXEC) == 0) {
+                needInvalidate = true;
+            }
+            page->perms = clamped;
+            page->enforceDataPermissions = true;
+            SetGuestPageImmutableTextLocked(
+                vaddr,
+                (clamped & (PROT_READ | PROT_WRITE | PROT_EXEC)) ==
+                    (PROT_READ | PROT_EXEC));
+            const u64 idx = vaddr >> DYN_PAGE_BITS;
+            if (sharedHandle.page_table &&
+                    idx < sharedHandle.num_page_table_entries) {
+                __atomic_store_n(
+                    &sharedHandle.page_table[idx],
+                    GuestPageTablePointer(vaddr, page),
+                    __ATOMIC_RELEASE);
+            }
+        }
+    }
+    vmLock.unlock();
+    if (needInvalidate) {
+        InvalidateAllGuestJits(
+            static_cast<u32>(start), static_cast<size_t>(end - start));
+    }
+    return KERN_SUCCESS;
+}
 int Dynarmic_mem_1write(u64 address, u64 size, char* src) {
     if (size == 0) {
         return 0;

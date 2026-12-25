@@ -1425,8 +1425,20 @@ static void LC32ApplyBuiltInBundleQuirks(const std::string &bundleID) {
             {{"LC32_DISABLE_LEGACY_ADS", "1"},
              {"LC32_IGNORE_GL_ERRORS", "1"},
              {nullptr, nullptr}}},
+        {"com.gameloft.backstab", true,
+            {{"LC32_DEFER_FREE", "1"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"}}},
 
         // --- EA flagship titles (before com.ea. prefix) ---
+        {"com.ea.deadspace.bv", false,
+            {{"LC32_HW_MACHINE", "iPhone5,1"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"}}},
+        {"com.ea.deadspace.inc", false,
+            {{"LC32_HW_MACHINE", "iPhone5,1"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"}}},
         {"com.ea.deadspace", true,
             {{"LC32_DISABLE_LEGACY_ADS", "1"},
              {"LC32_IGNORE_GL_ERRORS", "1"},
@@ -1455,6 +1467,10 @@ static void LC32ApplyBuiltInBundleQuirks(const std::string &bundleID) {
             {{"LC32_DISABLE_LEGACY_ADS", "1"},
              {"LC32_IGNORE_GL_ERRORS", "1"},
              {nullptr, nullptr}}},
+        {"com.firemint.realracing2", true,
+            {{"LC32_HW_MACHINE", "iPhone5,1"},
+             {"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"}}},
         {"com.firemint.realracing", true,
             {{"LC32_DISABLE_LEGACY_ADS", "1"},
              {"LC32_IGNORE_GL_ERRORS", "1"},
@@ -1631,6 +1647,26 @@ static void LC32ApplyBuiltInBundleQuirks(const std::string &bundleID) {
             {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
         {"com.kiloo.", true,
             {{"LC32_DISABLE_LEGACY_ADS", "1"}, {nullptr, nullptr}}},
+        {"com.midasplayer.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.supercell.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.fingersoft.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.zeptolab.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
+        {"com.playgendary.", true,
+            {{"LC32_DISABLE_LEGACY_ADS", "1"},
+             {"LC32_IGNORE_GL_ERRORS", "1"},
+             {nullptr, nullptr}}},
     };
 
     for (const BundleQuirkRule &rule : kQuirkRules) {
@@ -1763,6 +1799,9 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     // before mapping the executable or reading LC32_MEMORY_LIMIT_MB.
     std::vector<std::string> envFileKeys;
     const std::string bundleID = LC32ReadBundleIdentifierFromExecPath(execPath);
+    if (!bundleID.empty()) {
+        setenv("LC32_BUNDLE_ID", bundleID.c_str(), 1);
+    }
     LC32ApplyEnvFileIfPresent(
         guestHome + "/Library/Preferences/lc32-env.txt", &envFileKeys);
     if (LC32IsSafeBundleIdentifier(bundleID)) {
@@ -1772,6 +1811,20 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     LC32ApplyEnvFileIfPresent(
         "/private/var/idroid/lc32-env/global.env", &envFileKeys);
     LC32ApplyBuiltInBundleQuirks(bundleID);
+
+    extern std::string LC32MaybeCreateShortHomeAlias(
+        const std::string &configuredHome);
+    const std::string effectiveGuestHome =
+        LC32MaybeCreateShortHomeAlias(guestHome);
+    if (effectiveGuestHome != guestHome) {
+        fprintf(stderr, "LC32: LC32_SHORT_HOME alias %s -> %s\n",
+            effectiveGuestHome.c_str(), guestHome.c_str());
+        if (getuid() != 0) {
+            sharedHandle.fs->addMountpoint(effectiveGuestHome, guestHome);
+        }
+        guestHome = effectiveGuestHome;
+        setenv("LC32_GUEST_HOME", guestHome.c_str(), 1);
+    }
 
     /* Publish the executable only after its load commands have populated the
      * SDK version. UIKit uses presence of this environment value as the
@@ -1956,7 +2009,8 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
             "LC32_LIMIT_FPS",
             "LC32_REVERSE_ATTRIB_LOCATIONS",
             "LC32_SCREEN_SCALE",
-            "LC32_SYNTHETIC_ACCELEROMETER" }) {
+            "LC32_SYNTHETIC_ACCELEROMETER",
+            "LC32_DEFER_FREE" }) {
         forwardHostVarToGuest(name);
     }
 
@@ -2024,6 +2078,8 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     
     LC32_DEBUG_PRINTF("LC32: stack ptr now 0x%x\n", dyldStackPtr);
     
+    LC32StartHangWatchdogIfConfigured();
+
     // Go!
     Dynarmic_reg_1write(13, dyldStackPtr);
 

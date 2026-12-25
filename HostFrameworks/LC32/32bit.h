@@ -71,9 +71,23 @@ struct sigaction_32 {
   } __sigaction_u;                /* signal handler */
 #endif
   uint32_t _sa_handler;
-  int     sa_flags;               /* see signal options below */
   sigset_t sa_mask;               /* signal mask to apply */
+  int     sa_flags;               /* see signal options below */
 };
+
+struct __sigaction_32 {
+  uint32_t _sa_handler;
+  uint32_t sa_tramp;
+  sigset_t sa_mask;
+  int     sa_flags;
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(struct sigaction_32) == 12,
+    "unexpected ARM32 sigaction size");
+static_assert(sizeof(struct __sigaction_32) == 16,
+    "unexpected ARM32 __sigaction size");
+#endif
 
 struct timespec_32 {
 	int tv_sec;

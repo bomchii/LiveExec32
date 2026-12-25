@@ -345,10 +345,20 @@ static bool HandleGuestSysctlByName(
 
     if (strcmp(name, "hw.machine") == 0) {
         const char *overrideMachine = getenv("LC32_HW_MACHINE");
-        const char *value = (overrideMachine != nullptr &&
-                overrideMachine[0] != '\0')
-            ? overrideMachine
-            : (LC32IsHostIPad() ? "iPad3,4" : "iPhone5,2");
+        const char *value = nullptr;
+        if (overrideMachine != nullptr && overrideMachine[0] != '\0') {
+            value = overrideMachine;
+        } else {
+            const char *bundleId = getenv("LC32_BUNDLE_ID");
+            if (bundleId != nullptr && (
+                    strcasecmp(bundleId, "com.ea.deadspace.bv") == 0 ||
+                    strcasecmp(bundleId, "com.ea.deadspace.inc") == 0 ||
+                    strncasecmp(bundleId, "com.firemint.realracing2", 24) == 0)) {
+                value = "iPhone5,1";
+            } else {
+                value = LC32IsHostIPad() ? "iPad3,4" : "iPhone5,2";
+            }
+        }
         *outResult = WriteGuestSysctlValue(
             value, strlen(value) + 1, guest_oldp, guest_oldlenp);
         return true;
@@ -372,6 +382,46 @@ static bool HandleGuestSysctlByName(
     }
     if (strcmp(name, "hw.cachelinesize") == 0) {
         const int32_t value = 64;
+        *outResult = WriteGuestSysctlValue(
+            &value, sizeof(value), guest_oldp, guest_oldlenp);
+        return true;
+    }
+    if (strcmp(name, "hw.l1icachesize") == 0 ||
+            strcmp(name, "hw.l1dcachesize") == 0) {
+        const int32_t value = 32768;
+        *outResult = WriteGuestSysctlValue(
+            &value, sizeof(value), guest_oldp, guest_oldlenp);
+        return true;
+    }
+    if (strcmp(name, "hw.l2cachesize") == 0) {
+        const int32_t value = 1048576;
+        *outResult = WriteGuestSysctlValue(
+            &value, sizeof(value), guest_oldp, guest_oldlenp);
+        return true;
+    }
+    if (strcmp(name, "hw.cpufrequency") == 0 ||
+            strcmp(name, "hw.cpufrequency_max") == 0) {
+        const int32_t value = 1300000000;
+        *outResult = WriteGuestSysctlValue(
+            &value, sizeof(value), guest_oldp, guest_oldlenp);
+        return true;
+    }
+    if (strcmp(name, "hw.cpufrequency_min") == 0) {
+        const int32_t value = 600000000;
+        *outResult = WriteGuestSysctlValue(
+            &value, sizeof(value), guest_oldp, guest_oldlenp);
+        return true;
+    }
+    if (strcmp(name, "hw.busfrequency") == 0 ||
+            strcmp(name, "hw.busfrequency_min") == 0 ||
+            strcmp(name, "hw.busfrequency_max") == 0) {
+        const int32_t value = 100000000;
+        *outResult = WriteGuestSysctlValue(
+            &value, sizeof(value), guest_oldp, guest_oldlenp);
+        return true;
+    }
+    if (strcmp(name, "hw.tbfrequency") == 0) {
+        const int32_t value = 24000000;
         *outResult = WriteGuestSysctlValue(
             &value, sizeof(value), guest_oldp, guest_oldlenp);
         return true;
@@ -408,11 +458,13 @@ static bool HandleGuestSysctlByName(
                 &value, sizeof(value), guest_oldp, guest_oldlenp);
             return true;
         }
+        *outResult = return_with_carry_direct(ENOENT, true);
+        return true;
     }
     if (strcmp(name, "kern.hostname") == 0) {
-        const char value[] = "iPhone";
+        const char *value = LC32IsHostIPad() ? "iPad" : "iPhone";
         *outResult = WriteGuestSysctlValue(
-            value, sizeof(value), guest_oldp, guest_oldlenp);
+            value, strlen(value) + 1, guest_oldp, guest_oldlenp);
         return true;
     }
     if (strcmp(name, "hw.model") == 0) {
@@ -524,6 +576,24 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
 #endif
 #ifdef HW_CACHELINE
             else if(host_name[1] == HW_CACHELINE) mappedName = "hw.cachelinesize";
+#endif
+#ifdef HW_L1ICACHESIZE
+            else if(host_name[1] == HW_L1ICACHESIZE) mappedName = "hw.l1icachesize";
+#endif
+#ifdef HW_L1DCACHESIZE
+            else if(host_name[1] == HW_L1DCACHESIZE) mappedName = "hw.l1dcachesize";
+#endif
+#ifdef HW_L2CACHESIZE
+            else if(host_name[1] == HW_L2CACHESIZE) mappedName = "hw.l2cachesize";
+#endif
+#ifdef HW_CPU_FREQ
+            else if(host_name[1] == HW_CPU_FREQ) mappedName = "hw.cpufrequency";
+#endif
+#ifdef HW_BUS_FREQ
+            else if(host_name[1] == HW_BUS_FREQ) mappedName = "hw.busfrequency";
+#endif
+#ifdef HW_TB_FREQ
+            else if(host_name[1] == HW_TB_FREQ) mappedName = "hw.tbfrequency";
 #endif
             else if(host_name[1] == HW_PHYSMEM) mappedName = "hw.physmem";
             else if(host_name[1] == HW_USERMEM) mappedName = "hw.usermem";
@@ -3247,6 +3317,156 @@ guest_mach_msg_trap(u32 guest_msg,
             }
             break;
         }
+        case 3811: { // vm_map (ARM32 vm_map.defs)
+            struct __attribute__((packed, aligned(4))) VmMapRequest32 {
+                mach_msg_header_t Head;
+                mach_msg_body_t Body;
+                mach_msg_port_descriptor_t object;
+                NDR_record_t NDR;
+                u32 address;
+                u32 size;
+                u32 mask;
+                int flags;
+                u64 offset;
+                boolean_t copy;
+                vm_prot_t cur_protection;
+                vm_prot_t max_protection;
+                vm_inherit_t inheritance;
+            };
+            struct __attribute__((packed, aligned(4))) VmMapReply32 {
+                mach_msg_header_t Head;
+                NDR_record_t NDR;
+                kern_return_t RetCode;
+                u32 address;
+            };
+            static_assert(sizeof(VmMapRequest32) == 88,
+                "unexpected ARM32 vm_map request layout");
+            static_assert(sizeof(VmMapReply32) == 40,
+                "unexpected ARM32 vm_map reply layout");
+            if (rcv_size < sizeof(mig_reply_error_t)) {
+                host_header->msgh_size = sizeof(mig_reply_error_t);
+                result = MACH_RCV_TOO_LARGE;
+                break;
+            }
+            kern_return_t kr = MIG_BAD_ARGUMENTS;
+            u64 mappedAddress = 0;
+            if (send_size == sizeof(VmMapRequest32) &&
+                    (request_bits & MACH_MSGH_BITS_COMPLEX) != 0) {
+                const auto request = *reinterpret_cast<
+                    const VmMapRequest32 *>(host_header);
+                if (request.Body.msgh_descriptor_count == 1 &&
+                        request.object.type == MACH_MSG_PORT_DESCRIPTOR &&
+                        request.object.disposition == MACH_MSG_TYPE_COPY_SEND) {
+                    if (rcv_size < sizeof(VmMapReply32)) {
+                        host_header->msgh_size = sizeof(VmMapReply32);
+                        result = MACH_RCV_TOO_LARGE;
+                        break;
+                    }
+                    mappedAddress = request.address;
+                    kr = GuestVmMapEntry(
+                        request.Head.msgh_request_port,
+                        &mappedAddress,
+                        request.size,
+                        request.mask,
+                        request.flags,
+                        request.object.name,
+                        request.offset,
+                        request.copy,
+                        request.cur_protection,
+                        request.max_protection,
+                        request.inheritance);
+                }
+            }
+            host_header->msgh_bits &= ~MACH_MSGH_BITS_COMPLEX;
+            if (kr == KERN_SUCCESS) {
+                auto *reply = reinterpret_cast<VmMapReply32 *>(host_header);
+                host_header->msgh_size = sizeof(*reply);
+                reply->NDR = NDR_record;
+                reply->RetCode = KERN_SUCCESS;
+                reply->address = static_cast<u32>(mappedAddress);
+            } else {
+                auto *reply = reinterpret_cast<mig_reply_error_t *>(host_header);
+                host_header->msgh_size = sizeof(*reply);
+                reply->NDR = NDR_record;
+                reply->RetCode = kr;
+            }
+            break;
+        }
+        case 4811: { // mach_vm_map (ARM32 mach_vm.defs)
+            struct __attribute__((packed, aligned(4))) MachVmMapRequest32 {
+                mach_msg_header_t Head;
+                mach_msg_body_t Body;
+                mach_msg_port_descriptor_t object;
+                NDR_record_t NDR;
+                u64 address;
+                u64 size;
+                u64 mask;
+                int flags;
+                u64 offset;
+                boolean_t copy;
+                vm_prot_t cur_protection;
+                vm_prot_t max_protection;
+                vm_inherit_t inheritance;
+            };
+            struct __attribute__((packed, aligned(4))) MachVmMapReply32 {
+                mach_msg_header_t Head;
+                NDR_record_t NDR;
+                kern_return_t RetCode;
+                u64 address;
+            };
+            static_assert(sizeof(MachVmMapRequest32) == 100,
+                "unexpected ARM32 mach_vm_map request layout");
+            static_assert(sizeof(MachVmMapReply32) == 44,
+                "unexpected ARM32 mach_vm_map reply layout");
+            if (rcv_size < sizeof(mig_reply_error_t)) {
+                host_header->msgh_size = sizeof(mig_reply_error_t);
+                result = MACH_RCV_TOO_LARGE;
+                break;
+            }
+            kern_return_t kr = MIG_BAD_ARGUMENTS;
+            u64 mappedAddress = 0;
+            if (send_size == sizeof(MachVmMapRequest32) &&
+                    (request_bits & MACH_MSGH_BITS_COMPLEX) != 0) {
+                const auto request = *reinterpret_cast<
+                    const MachVmMapRequest32 *>(host_header);
+                if (request.Body.msgh_descriptor_count == 1 &&
+                        request.object.type == MACH_MSG_PORT_DESCRIPTOR &&
+                        request.object.disposition == MACH_MSG_TYPE_COPY_SEND) {
+                    if (rcv_size < sizeof(MachVmMapReply32)) {
+                        host_header->msgh_size = sizeof(MachVmMapReply32);
+                        result = MACH_RCV_TOO_LARGE;
+                        break;
+                    }
+                    mappedAddress = request.address;
+                    kr = GuestVmMapEntry(
+                        request.Head.msgh_request_port,
+                        &mappedAddress,
+                        request.size,
+                        request.mask,
+                        request.flags,
+                        request.object.name,
+                        request.offset,
+                        request.copy,
+                        request.cur_protection,
+                        request.max_protection,
+                        request.inheritance);
+                }
+            }
+            host_header->msgh_bits &= ~MACH_MSGH_BITS_COMPLEX;
+            if (kr == KERN_SUCCESS) {
+                auto *reply = reinterpret_cast<MachVmMapReply32 *>(host_header);
+                host_header->msgh_size = sizeof(*reply);
+                reply->NDR = NDR_record;
+                reply->RetCode = KERN_SUCCESS;
+                reply->address = mappedAddress;
+            } else {
+                auto *reply = reinterpret_cast<mig_reply_error_t *>(host_header);
+                host_header->msgh_size = sizeof(*reply);
+                reply->NDR = NDR_record;
+                reply->RetCode = kr;
+            }
+            break;
+        }
         case 3825: { // mach_make_memory_entry_64
             struct __attribute__((packed, aligned(4)))
                     MakeMemoryEntryRequest32 {
@@ -3258,15 +3478,27 @@ guest_mach_msg_trap(u32 guest_msg,
                 u64 offset;
                 vm_prot_t permission;
             };
+            struct __attribute__((packed, aligned(4)))
+                    MakeMemoryEntryReply32 {
+                mach_msg_header_t Head;
+                mach_msg_body_t Body;
+                mach_msg_port_descriptor_t object_handle;
+                NDR_record_t NDR;
+                u64 size;
+            };
             static_assert(sizeof(MakeMemoryEntryRequest32) == 68,
                 "unexpected ARM32 mach_make_memory_entry_64 request layout");
+            static_assert(sizeof(MakeMemoryEntryReply32) == 56,
+                "unexpected ARM32 mach_make_memory_entry_64 reply layout");
 
             if (rcv_size < sizeof(mig_reply_error_t)) {
                 host_header->msgh_size = sizeof(mig_reply_error_t);
                 result = MACH_RCV_TOO_LARGE;
                 break;
             }
-            kern_return_t errorCode = MIG_BAD_ARGUMENTS;
+            kern_return_t kr = MIG_BAD_ARGUMENTS;
+            u64 entrySize = 0;
+            mach_port_name_t entryPort = MACH_PORT_NULL;
             if (send_size == sizeof(MakeMemoryEntryRequest32) &&
                     (request_bits & MACH_MSGH_BITS_COMPLEX) != 0) {
                 const auto request = *reinterpret_cast<
@@ -3276,25 +3508,41 @@ guest_mach_msg_trap(u32 guest_msg,
                             MACH_MSG_PORT_DESCRIPTOR &&
                         request.parent_entry.disposition ==
                             MACH_MSG_TYPE_COPY_SEND) {
-                    /*
-                     * A memory entry aliases the original VM object. Guest
-                     * pages can have discontiguous host backing, and a host
-                     * entry also rounds to the host's larger page size.
-                     * Neither forwarding the guest address nor snapshotting
-                     * it would preserve those shared-memory semantics. Until
-                     * guest memory entries and vm_map_64 are implemented,
-                     * return an ordinary unsupported-operation result so
-                     * callers can apply their own failure handling.
-                     */
-                    errorCode = request.Head.msgh_request_port ==
-                            mach_task_self()
-                        ? KERN_NOT_SUPPORTED : KERN_INVALID_ARGUMENT;
+                    if (rcv_size < sizeof(MakeMemoryEntryReply32)) {
+                        host_header->msgh_size = sizeof(MakeMemoryEntryReply32);
+                        result = MACH_RCV_TOO_LARGE;
+                        break;
+                    }
+                    entrySize = request.size;
+                    kr = GuestMakeMemoryEntry64(
+                        request.Head.msgh_request_port,
+                        &entrySize,
+                        request.offset,
+                        request.permission,
+                        request.parent_entry.name,
+                        &entryPort);
                 }
             }
-            auto *reply = reinterpret_cast<mig_reply_error_t *>(host_header);
-            host_header->msgh_size = sizeof(*reply);
-            reply->NDR = NDR_record;
-            reply->RetCode = errorCode;
+            if (kr == KERN_SUCCESS) {
+                auto *reply = reinterpret_cast<MakeMemoryEntryReply32 *>(
+                    host_header);
+                host_header->msgh_bits |= MACH_MSGH_BITS_COMPLEX;
+                host_header->msgh_size = sizeof(*reply);
+                reply->Body.msgh_descriptor_count = 1;
+                reply->object_handle = {};
+                reply->object_handle.name = entryPort;
+                reply->object_handle.disposition = MACH_MSG_TYPE_MOVE_SEND;
+                reply->object_handle.type = MACH_MSG_PORT_DESCRIPTOR;
+                reply->NDR = NDR_record;
+                reply->size = entrySize;
+            } else {
+                auto *reply = reinterpret_cast<mig_reply_error_t *>(
+                    host_header);
+                host_header->msgh_bits &= ~MACH_MSGH_BITS_COMPLEX;
+                host_header->msgh_size = sizeof(*reply);
+                reply->NDR = NDR_record;
+                reply->RetCode = kr;
+            }
             break;
         }
         case 3213: {
@@ -4893,8 +5141,38 @@ guest_mach_msg_trap(u32 guest_msg,
                     request_bits, &result)) break;
             if(HandleGuestExceptionPortMessage(host_header, send_size, rcv_size,
                     request_bits, &result)) break;
+            const mach_msg_id_t preMsgId = host_header->msgh_id;
+            mach_port_name_t prePortArg = MACH_PORT_NULL;
+            int32_t preDeltaArg = 0;
+            if ((preMsgId == 3205 || preMsgId == 3206 || preMsgId == 3208) &&
+                    send_size >= sizeof(mach_msg_header_t) +
+                        sizeof(NDR_record_t) + sizeof(u32)) {
+                memcpy(&prePortArg,
+                    reinterpret_cast<const char *>(host_header) +
+                        sizeof(mach_msg_header_t) + sizeof(NDR_record_t),
+                    sizeof(prePortArg));
+                if (preMsgId == 3208 &&
+                        send_size >= sizeof(mach_msg_header_t) +
+                            sizeof(NDR_record_t) + 3 * sizeof(u32)) {
+                    memcpy(&preDeltaArg,
+                        reinterpret_cast<const char *>(host_header) +
+                            sizeof(mach_msg_header_t) + sizeof(NDR_record_t) +
+                            2 * sizeof(u32),
+                        sizeof(preDeltaArg));
+                }
+            }
             if(HandleGuestSimpleMachMessage(host_header, send_size, rcv_size,
-                    request_bits, &result)) break;
+                    request_bits, &result)) {
+                if (result == MACH_MSG_SUCCESS && MACH_PORT_VALID(prePortArg)) {
+                    if (preMsgId == 3205) {
+                        OnGuestMachPortDestroyed(prePortArg);
+                    } else if (preMsgId == 3206 ||
+                            (preMsgId == 3208 && preDeltaArg < 0)) {
+                        OnGuestMachPortDeallocated(prePortArg);
+                    }
+                }
+                break;
+            }
             printf("LC32: Unhandled msgh_id %d\n",
                 host_header->msgh_id);
             SetPendingGuestCrashMessage(
@@ -4914,6 +5192,44 @@ guest_mach_msg_trap(u32 guest_msg,
     return result;
 }
 
+static bool LC32IsAppBundleDirectoryFd(int fd) {
+    char path[PATH_MAX];
+    if (fcntl(fd, F_GETPATH, path) != 0) {
+        return false;
+    }
+    const size_t len = strlen(path);
+    if (len >= 4 && strcasecmp(path + len - 4, ".app") == 0) {
+        return true;
+    }
+    return strcasestr(path, ".app/") != nullptr;
+}
+
+static size_t LC32FilterAppleDoubleDirents64(char *buffer, size_t totalBytes) {
+    size_t inOff = 0;
+    size_t outOff = 0;
+    while (inOff + offsetof(struct dirent, d_name) <= totalBytes) {
+        struct dirent entryHeader = {};
+        memcpy(&entryHeader, buffer + inOff, offsetof(struct dirent, d_name));
+        if (entryHeader.d_reclen == 0 || inOff + entryHeader.d_reclen > totalBytes) {
+            break;
+        }
+        const size_t nameStart = inOff + offsetof(struct dirent, d_name);
+        const bool isAppleDouble =
+            entryHeader.d_namlen >= 2 &&
+            nameStart + 2 <= totalBytes &&
+            buffer[nameStart] == '.' &&
+            buffer[nameStart + 1] == '_';
+        if (!isAppleDouble) {
+            if (outOff != inOff) {
+                memmove(buffer + outOff, buffer + inOff, entryHeader.d_reclen);
+            }
+            outOff += entryHeader.d_reclen;
+        }
+        inOff += entryHeader.d_reclen;
+    }
+    return outOff;
+}
+
 int guest_getdirentries64(int fd, u32 guest_buf, u32 nbytes,
         u32 guest_basep) {
     /* XNU caps one getdirentries64 transfer at 128 MiB. */
@@ -4927,17 +5243,31 @@ int guest_getdirentries64(int fd, u32 guest_buf, u32 nbytes,
         return return_with_carry_direct(ENOMEM, true);
     }
 
+    const bool filterAppleDouble = LC32IsAppBundleDirectoryFd(fd);
     /* basep is output-only and is a 64-bit off_t in the armv7 ABI. */
     off_t hostPosition = 0;
-    const int result = syscallRetCarry(
-        SYS_getdirentries64, fd,
-        hostBuffer.empty() ? nullptr : hostBuffer.data(),
-        bufferSize, &hostPosition, 0, 0, 0);
-    if(threadHandle.cpsr->hasCarry()) {
-        return result;
-    }
-    if(result < 0 || static_cast<size_t>(result) > bufferSize) {
-        return return_with_carry_direct(EIO, true);
+    int result = 0;
+    for (;;) {
+        result = syscallRetCarry(
+            SYS_getdirentries64, fd,
+            hostBuffer.empty() ? nullptr : hostBuffer.data(),
+            bufferSize, &hostPosition, 0, 0, 0);
+        if(threadHandle.cpsr->hasCarry()) {
+            return result;
+        }
+        if(result < 0 || static_cast<size_t>(result) > bufferSize) {
+            return return_with_carry_direct(EIO, true);
+        }
+        if (!filterAppleDouble || result == 0) {
+            break;
+        }
+        const size_t filtered = LC32FilterAppleDoubleDirents64(
+            hostBuffer.data(), static_cast<size_t>(result));
+        if (filtered != 0) {
+            result = static_cast<int>(filtered);
+            break;
+        }
+        // Entire chunk contained AppleDouble entries; fetch the next chunk.
     }
     if((result != 0 && !write_guest_memory_with_permissions(
             guest_buf, hostBuffer.data(), static_cast<size_t>(result),
@@ -5226,16 +5556,29 @@ int guest_getdirentries(int fd, u32 guest_buf, u32 nbytes, u32 guest_basep) {
         return return_with_carry_direct(ENOMEM, true);
     }
 
+    const bool filterAppleDouble = LC32IsAppBundleDirectoryFd(fd);
     off_t hostPosition = 0;
-    const int result = syscallRetCarry(
-        SYS_getdirentries64, fd,
-        hostBuffer.empty() ? nullptr : hostBuffer.data(),
-        bufferSize, &hostPosition, 0, 0, 0);
-    if (threadHandle.cpsr->hasCarry()) {
-        return result;
-    }
-    if (result < 0 || static_cast<size_t>(result) > bufferSize) {
-        return return_with_carry_direct(EIO, true);
+    int result = 0;
+    for (;;) {
+        result = syscallRetCarry(
+            SYS_getdirentries64, fd,
+            hostBuffer.empty() ? nullptr : hostBuffer.data(),
+            bufferSize, &hostPosition, 0, 0, 0);
+        if (threadHandle.cpsr->hasCarry()) {
+            return result;
+        }
+        if (result < 0 || static_cast<size_t>(result) > bufferSize) {
+            return return_with_carry_direct(EIO, true);
+        }
+        if (!filterAppleDouble || result == 0) {
+            break;
+        }
+        const size_t filtered = LC32FilterAppleDoubleDirents64(
+            hostBuffer.data(), static_cast<size_t>(result));
+        if (filtered != 0) {
+            result = static_cast<int>(filtered);
+            break;
+        }
     }
 
     struct __attribute__((packed, aligned(4))) LegacyDirentHeader32 {
@@ -7756,23 +8099,60 @@ int guest_setxattr(u32 guest_path, u32 guest_name, u32 guest_value,
         position, options, 0);
 }
 
+static std::mutex guestSigactionMutex;
+static struct __sigaction_32 guestSigactions[NSIG];
+
+bool GuestGetSigaction(int sig, struct __sigaction_32 *outAction) {
+    if (sig <= 0 || sig >= NSIG) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(guestSigactionMutex);
+    if (outAction != nullptr) {
+        *outAction = guestSigactions[sig];
+    }
+    return true;
+}
+
 int guest_sigaction(int sig, u32 guest_act, u32 guest_oact) {
-    static sigaction_32 host_actions[SIGUSR2 + 1];
-    if (sig < 0 || sig > SIGUSR2) {
+    if (sig <= 0 || sig >= NSIG) {
         return return_with_carry_direct(EINVAL, true);
     }
-    if (guest_oact) {
-        Dynarmic_mem_1write(guest_oact, sizeof(sigaction_32), (char *)&host_actions[sig]);
+    if (guest_act != 0 && (sig == SIGKILL || sig == SIGSTOP)) {
+        return return_with_carry_direct(EINVAL, true);
     }
-    if (guest_act) {
-        LC32_DEBUG_PRINTF("LC32: sigaction: 0x%08x -> ", host_actions[sig]._sa_handler);
-        Dynarmic_mem_1read(guest_act, sizeof(sigaction_32), (char *)&host_actions[sig]);
-        LC32_DEBUG_PRINTF("LC32: 0x%08x\n", host_actions[sig]._sa_handler);
-        if (sig == SIGPIPE && host_actions[sig]._sa_handler == 1u) {
-            signal(SIGPIPE, SIG_IGN);
+
+    struct __sigaction_32 newAction = {};
+    if (guest_act != 0) {
+        if (!read_guest_memory_with_permissions(
+                guest_act, &newAction, sizeof(newAction), PROT_READ)) {
+            return return_with_carry_direct(EFAULT, true);
         }
     }
-    return 0;
+
+    struct sigaction_32 oldAction = {};
+    {
+        std::lock_guard<std::mutex> lock(guestSigactionMutex);
+        const struct __sigaction_32 &existing = guestSigactions[sig];
+        oldAction._sa_handler = existing._sa_handler;
+        oldAction.sa_mask = existing.sa_mask;
+        oldAction.sa_flags = existing.sa_flags;
+        if (guest_act != 0) {
+            LC32_DEBUG_PRINTF("LC32: sigaction(%d): 0x%08x -> 0x%08x (tramp=0x%08x flags=0x%x)\n",
+                sig, existing._sa_handler, newAction._sa_handler,
+                newAction.sa_tramp, newAction.sa_flags);
+            guestSigactions[sig] = newAction;
+        }
+    }
+
+    if (guest_oact != 0 &&
+            !write_guest_memory_with_permissions(
+                guest_oact, &oldAction, sizeof(oldAction), PROT_WRITE)) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+    if (guest_act != 0 && sig == SIGPIPE && newAction._sa_handler == 1u) {
+        signal(SIGPIPE, SIG_IGN);
+    }
+    return return_with_carry_direct(0, false);
 }
 
 int guest_sigprocmask(int how, u32 guest_set, u32 guest_oldset) {
@@ -8182,6 +8562,37 @@ int guest_ioctl(int fildes, u32 request, u32 guest_r2) {
                 return return_with_carry_direct(EFAULT, true);
             }
             return syscallRetCarry(SYS_ioctl, fildes, FIONBIO, &val, 0, 0, 0, 0);
+        }
+        case 0x8004667du: { // FIOASYNC
+            static_assert(sizeof(int) == 4, "unexpected int size for FIOASYNC");
+            int val = 0;
+            if (guest_r2 == 0 || !read_guest_memory_with_permissions(
+                    guest_r2, &val, sizeof(val), PROT_READ)) {
+                return return_with_carry_direct(EFAULT, true);
+            }
+#ifdef FIOASYNC
+            return syscallRetCarry(SYS_ioctl, fildes, FIOASYNC, &val, 0, 0, 0, 0);
+#else
+            return syscallRetCarry(SYS_ioctl, fildes, 0x8004667du, &val, 0, 0, 0, 0);
+#endif
+        }
+        case 0x40046677u: // FIONWRITE
+        case 0x40046676u: { // FIONSPACE
+            static_assert(sizeof(int) == 4, "unexpected int size for FIONWRITE/FIONSPACE");
+            if (guest_r2 == 0) {
+                return return_with_carry_direct(EFAULT, true);
+            }
+            int val = 0;
+            const int result = syscallRetCarry(
+                SYS_ioctl, fildes, request, &val, 0, 0, 0, 0);
+            if (threadHandle.cpsr->hasCarry()) {
+                return result;
+            }
+            if (!write_guest_memory_with_permissions(
+                    guest_r2, &val, sizeof(val), PROT_WRITE)) {
+                return return_with_carry_direct(EFAULT, true);
+            }
+            return result;
         }
         case 0x4004667fu: { // FIONREAD
             static_assert(sizeof(int) == 4, "unexpected int size for FIONREAD");
@@ -8891,15 +9302,16 @@ kern_return_t guest__kernelrpc_mach_vm_protect_trap(
         boolean_t setMaximum, vm_prot_t protection) {
     if(target != mach_task_self()) return KERN_INVALID_ARGUMENT;
     if(!GuestProtectionIsValid(protection)) return KERN_INVALID_ARGUMENT;
-    // Maximum VM protections are not tracked yet. Do not claim to enforce a
-    // permanent restriction by merely changing current permissions.
-    if(setMaximum) return KERN_NOT_SUPPORTED;
     if(!GuestAddressRangeIsValid32(address, size)) return KERN_INVALID_ADDRESS;
     if(!size) return KERN_SUCCESS;
     const u64 start = address & ~u64(DYN_PAGE_MASK);
     const u64 end = (address + size + DYN_PAGE_MASK) & ~u64(DYN_PAGE_MASK);
+    if(setMaximum) {
+        return GuestVmSetMaxProtection(start, end, protection);
+    }
     if(Dynarmic_mprotect(start, end - start, protection) == 0) return KERN_SUCCESS;
-    return errno == ENOMEM ? KERN_INVALID_ADDRESS : KERN_PROTECTION_FAILURE;
+    if(errno == ENOMEM) return KERN_INVALID_ADDRESS;
+    return KERN_PROTECTION_FAILURE;
 }
 
 kern_return_t guest__kernelrpc_mach_vm_allocate_trap(u32 target, u32 guest_address, mach_vm_size_t size, int flags) {
@@ -9056,9 +9468,11 @@ kern_return_t guest__kernelrpc_mach_port_allocate_trap(mach_port_name_t target, 
 }
 
 kern_return_t guest__kernelrpc_mach_vm_map_trap(mach_port_name_t target, u32 guest_address, mach_vm_size_t size, mach_vm_offset_t mask, int flags, vm_prot_t cur_protection) {
-    // TODO: verify and round mask accordingly
     if (target != mach_task_self()) {
         return KERN_FAILURE;
+    }
+    if (!GuestProtectionIsValid(cur_protection)) {
+        return KERN_INVALID_ARGUMENT;
     }
     uint64_t suppliedAddress = 0;
     if (!read_guest_memory_with_permissions(
@@ -9067,28 +9481,55 @@ kern_return_t guest__kernelrpc_mach_vm_map_trap(mach_port_name_t target, u32 gue
         return KERN_INVALID_ADDRESS;
     }
 
-    const bool anywhere = (flags & VM_FLAGS_ANYWHERE) != 0;
-    if (!anywhere) {
-        printf("LC32: BackendException: _kernelrpc_mach_vm_map_trap fixed\n");
-        return KERN_FAILURE;
+    if (size == 0) {
+        return KERN_SUCCESS;
     }
-    /* VM_FLAGS_ANYWHERE ignores the in/out address's initial value, but the
-     * full mach_vm_offset_t still has to be copied in to validate its guest
-     * memory range. */
-    suppliedAddress = 0;
-    u32 result = Dynarmic_mmap(
-        static_cast<u32>(suppliedAddress),
-        size, cur_protection, MAP_PRIVATE | MAP_ANONYMOUS,
-        -1, 0, mask ?: DYN_PAGE_MASK,
-        (flags & VM_FLAGS_PURGABLE) != 0);
-    if (result == -1) {
+    if (size > UINT64_MAX - DYN_PAGE_MASK) {
+        return KERN_NO_SPACE;
+    }
+    const u64 allocationSize =
+        (size + DYN_PAGE_MASK) & ~u64(DYN_PAGE_MASK);
+    const u64 alignment = mask ? (mask | DYN_PAGE_MASK) : DYN_PAGE_MASK;
+    if (alignment & (alignment + 1)) {
+        return KERN_INVALID_ARGUMENT;
+    }
+
+    const bool anywhere = (flags & VM_FLAGS_ANYWHERE) != 0;
+    const bool overwrite = (flags & VM_FLAGS_OVERWRITE) != 0;
+    const u64 requestedAddress64 = anywhere
+        ? 0
+        : (suppliedAddress & ~u64(DYN_PAGE_MASK));
+    if (!GuestAddressRangeIsValid32(requestedAddress64, allocationSize)) {
+        return KERN_NO_SPACE;
+    }
+    const u32 requestedAddress = static_cast<u32>(requestedAddress64);
+
+    u32 result = UINT32_MAX;
+    if (!anywhere && !overwrite) {
+        std::lock_guard<std::recursive_mutex> lock(guestVmMutex);
+        if (GuestVmRangeHasMappingLocked(requestedAddress, allocationSize)) {
+            return KERN_NO_SPACE;
+        }
+        result = Dynarmic_mmap(
+            requestedAddress, allocationSize, cur_protection,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+            -1, 0, alignment,
+            (flags & VM_FLAGS_PURGABLE) != 0);
+    } else {
+        result = Dynarmic_mmap(
+            requestedAddress, allocationSize, cur_protection,
+            MAP_PRIVATE | MAP_ANONYMOUS | (anywhere ? 0 : MAP_FIXED),
+            -1, 0, alignment,
+            (flags & VM_FLAGS_PURGABLE) != 0);
+    }
+    if (result == UINT32_MAX) {
         return KERN_NO_SPACE;
     }
     const uint64_t resultAddress = result;
     if (!write_guest_memory_with_permissions(
             guest_address, &resultAddress,
             sizeof(resultAddress), PROT_WRITE)) {
-        (void)Dynarmic_munmap(result, size);
+        (void)Dynarmic_munmap(result, allocationSize);
         return KERN_INVALID_ADDRESS;
     }
     return KERN_SUCCESS;
