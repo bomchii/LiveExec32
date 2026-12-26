@@ -161,12 +161,17 @@ void RetireMemoryBacking(
     ReclaimRetiredMemoryBackingsLocked();
 }
 
+static thread_local GuestVmEpochParticipant *
+    activeGuestVmEpochParticipant = nullptr;
+
 GuestVmEpochGuard::GuestVmEpochGuard(
         GuestVmEpochParticipant *participant)
-    : participant(participant) {
+    : participant(participant),
+      previousActive(activeGuestVmEpochParticipant) {
     if (participant == nullptr) {
         return;
     }
+    activeGuestVmEpochParticipant = participant;
     std::lock_guard<std::mutex> lock(guestVmEpochMutex);
     assert(participant->registered);
     if (participant->activeDepth++ == 0) {
@@ -178,11 +183,236 @@ GuestVmEpochGuard::~GuestVmEpochGuard() {
     if (participant == nullptr) {
         return;
     }
+    activeGuestVmEpochParticipant = previousActive;
     std::lock_guard<std::mutex> lock(guestVmEpochMutex);
     assert(participant->activeDepth != 0);
     if (--participant->activeDepth == 0) {
         ReclaimRetiredMemoryBackingsLocked();
     }
+}
+
+GuestVmEpochParkGuard::GuestVmEpochParkGuard()
+    : participant(activeGuestVmEpochParticipant) {
+    if (participant == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(guestVmEpochMutex);
+    if (!participant->registered || participant->activeDepth == 0) {
+        participant = nullptr;
+        return;
+    }
+    savedDepth = participant->activeDepth;
+    participant->activeDepth = 0;
+    ReclaimRetiredMemoryBackingsLocked();
+}
+
+GuestVmEpochParkGuard::~GuestVmEpochParkGuard() {
+    if (participant == nullptr || savedDepth == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(guestVmEpochMutex);
+    if (participant->registered) {
+        participant->epoch = guestVmEpoch;
+        participant->activeDepth = savedDepth;
+    }
+}
+
+namespace {
+
+std::mutex guestExceptionStateMutex;
+std::unordered_map<mach_port_t, GuestThreadExceptionState>
+    guestThreadExceptionStates;
+
+struct GuestPendingSignalEntry {
+    std::atomic<uint32_t> pendingSignals{0};
+    std::mutex mutex;
+    std::condition_variable cv;
+};
+
+std::mutex guestPendingSignalsMutex;
+std::unordered_map<gdb_thread_id_t, std::shared_ptr<GuestPendingSignalEntry>>
+    guestPendingSignalsMap;
+std::atomic<bool> guestAnyPendingSignal{false};
+
+std::shared_ptr<GuestPendingSignalEntry> GetOrCreatePendingSignalEntry(
+        gdb_thread_id_t tid) {
+    std::lock_guard<std::mutex> lock(guestPendingSignalsMutex);
+    auto &entry = guestPendingSignalsMap[tid];
+    if (!entry) {
+        entry = std::make_shared<GuestPendingSignalEntry>();
+    }
+    return entry;
+}
+
+std::shared_ptr<GuestPendingSignalEntry> FindPendingSignalEntry(
+        gdb_thread_id_t tid) {
+    std::lock_guard<std::mutex> lock(guestPendingSignalsMutex);
+    const auto it = guestPendingSignalsMap.find(tid);
+    return it != guestPendingSignalsMap.end() ? it->second : nullptr;
+}
+
+} // anonymous namespace
+
+void GuestThreadSetExceptionState(
+        mach_port_t threadPort, uint32_t exception,
+        uint32_t fsr, uint32_t far) {
+    if (!MACH_PORT_VALID(threadPort)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(guestExceptionStateMutex);
+    guestThreadExceptionStates[threadPort] = {exception, fsr, far};
+}
+
+bool GuestThreadGetExceptionState(
+        mach_port_t threadPort, GuestThreadExceptionState *out) {
+    if (out == nullptr) {
+        return false;
+    }
+    *out = {};
+    if (!MACH_PORT_VALID(threadPort)) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(guestExceptionStateMutex);
+    const auto it = guestThreadExceptionStates.find(threadPort);
+    if (it != guestThreadExceptionStates.end()) {
+        *out = it->second;
+    }
+    return true;
+}
+
+void GuestThreadQueuePendingSignal(gdb_thread_id_t tid, int sig) {
+    if (tid == 0 || sig <= 0 || sig >= 32) {
+        return;
+    }
+    auto entry = GetOrCreatePendingSignalEntry(tid);
+    const uint32_t bit = uint32_t{1} << (sig - 1);
+    entry->pendingSignals.fetch_or(bit, std::memory_order_release);
+    guestAnyPendingSignal.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(entry->mutex);
+        entry->cv.notify_all();
+    }
+}
+
+bool GuestThreadHasPendingSignals(gdb_thread_id_t tid) {
+    if (!guestAnyPendingSignal.load(std::memory_order_acquire) || tid == 0) {
+        return false;
+    }
+    auto entry = FindPendingSignalEntry(tid);
+    return entry &&
+        entry->pendingSignals.load(std::memory_order_acquire) != 0;
+}
+
+int GuestThreadPopPendingSignal(gdb_thread_id_t tid, uint32_t blockedMask) {
+    if (!guestAnyPendingSignal.load(std::memory_order_acquire) || tid == 0) {
+        return 0;
+    }
+    auto entry = FindPendingSignalEntry(tid);
+    if (!entry) {
+        return 0;
+    }
+    uint32_t pending = entry->pendingSignals.load(std::memory_order_acquire);
+    while (true) {
+        const uint32_t deliverable = pending & ~blockedMask;
+        if (deliverable == 0) {
+            return 0;
+        }
+        const int bitIndex = __builtin_ctz(deliverable);
+        const uint32_t bit = uint32_t{1} << bitIndex;
+        if (entry->pendingSignals.compare_exchange_weak(
+                pending, pending & ~bit,
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return bitIndex + 1;
+        }
+    }
+}
+
+int GuestThreadWaitForPendingSignal(
+        gdb_thread_id_t tid, uint32_t waitMask,
+        const struct timespec *timeout) {
+    if (tid == 0 || waitMask == 0) {
+        return 0;
+    }
+    auto entry = GetOrCreatePendingSignalEntry(tid);
+    const auto takeMatch = [&]() -> int {
+        uint32_t pending =
+            entry->pendingSignals.load(std::memory_order_acquire);
+        while (true) {
+            const uint32_t matched = pending & waitMask;
+            if (matched == 0) {
+                return 0;
+            }
+            const int bitIndex = __builtin_ctz(matched);
+            const uint32_t bit = uint32_t{1} << bitIndex;
+            if (entry->pendingSignals.compare_exchange_weak(
+                    pending, pending & ~bit,
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return bitIndex + 1;
+            }
+        }
+    };
+    if (int sig = takeMatch()) {
+        return sig;
+    }
+    GuestVmEpochParkGuard parkGuard;
+    using Clock = std::chrono::steady_clock;
+    const bool hasTimeout = timeout != nullptr;
+    const auto deadline = hasTimeout
+        ? Clock::now() +
+            std::chrono::seconds(timeout->tv_sec) +
+            std::chrono::nanoseconds(timeout->tv_nsec)
+        : Clock::time_point{};
+    std::unique_lock<std::mutex> lock(entry->mutex);
+    for (;;) {
+        if (int sig = takeMatch()) {
+            return sig;
+        }
+        if (nativeShutdownRequested.load(std::memory_order_acquire) ||
+                guestProcessExitRequested.load(std::memory_order_acquire) ||
+                debuggerAllStopRequested.load(std::memory_order_acquire)) {
+            return -EINTR;
+        }
+        if (hasTimeout) {
+            const auto now = Clock::now();
+            if (now >= deadline) {
+                return -EAGAIN;
+            }
+            const auto step = std::min(
+                deadline - now,
+                std::chrono::duration_cast<Clock::duration>(
+                    std::chrono::milliseconds(20)));
+            entry->cv.wait_for(lock, step);
+        } else {
+            entry->cv.wait_for(lock, std::chrono::milliseconds(20));
+        }
+    }
+}
+
+void GuestThreadClearPendingSignals(gdb_thread_id_t tid) {
+    if (tid == 0) {
+        return;
+    }
+    auto entry = FindPendingSignalEntry(tid);
+    if (entry) {
+        entry->pendingSignals.store(0, std::memory_order_release);
+    }
+}
+
+bool GuestDeliverPendingSignalsForCurrentThread() {
+    if (!guestAnyPendingSignal.load(std::memory_order_acquire) ||
+            threadHandle.cb == nullptr) {
+        return false;
+    }
+    const gdb_thread_id_t tid = CurrentGuestThreadId();
+    if (tid == 0) {
+        return false;
+    }
+    const uint32_t blockedMask = GuestGetSignalMask();
+    const int sig = GuestThreadPopPendingSignal(tid, blockedMask);
+    if (sig <= 0) {
+        return false;
+    }
+    return DynarmicCallbacks32DeliverSignal(threadHandle.cb, sig, 0, 0);
 }
 
 /*
@@ -611,6 +841,7 @@ u32 LC32GuestCallbackExecutorCreationResult(
 
 thread_local bool guestSingleStepping;
 thread_local bool guestDeferredSVC;
+thread_local bool guestFaultRedirectPending;
 std::vector<DebuggerSoftwareBreakpoint> debuggerSoftwareBreakpoints;
 std::mutex guestSoftwareTracepointsMutex;
 std::vector<GuestSoftwareTracepoint> guestSoftwareTracepoints;

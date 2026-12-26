@@ -163,6 +163,34 @@ public:
 
 private:
     GuestVmEpochParticipant *participant;
+    GuestVmEpochParticipant *previousActive;
+};
+
+// Temporarily drops the calling thread's VM epoch activeDepth while parked in
+// a blocking syscall so ReclaimRetiredMemoryBackingsLocked() can reclaim
+// retired memory backings instead of triggering Jetsam kills.
+class GuestVmEpochParkGuard {
+public:
+    GuestVmEpochParkGuard();
+    ~GuestVmEpochParkGuard();
+    GuestVmEpochParkGuard(const GuestVmEpochParkGuard &) = delete;
+    GuestVmEpochParkGuard &operator=(const GuestVmEpochParkGuard &) = delete;
+
+private:
+    GuestVmEpochParticipant *participant = nullptr;
+    size_t savedDepth = 0;
+};
+
+enum class LC32GuestMemoryAccessResult : uint8_t {
+    Ok,
+    Unmapped,
+    PermDenied,
+};
+
+struct GuestThreadExceptionState {
+    uint32_t exception = 0;
+    uint32_t fsr = 0;
+    uint32_t far = 0;
 };
 
 struct GuestStopRequest {
@@ -252,6 +280,7 @@ extern std::mutex debuggerMachCallsMutex;
 extern std::vector<DebuggerMachCall *> debuggerMachCalls;
 extern thread_local bool guestSingleStepping;
 extern thread_local bool guestDeferredSVC;
+extern thread_local bool guestFaultRedirectPending;
 extern std::vector<DebuggerSoftwareBreakpoint> debuggerSoftwareBreakpoints;
 extern std::mutex guestSoftwareTracepointsMutex;
 extern std::vector<GuestSoftwareTracepoint> guestSoftwareTracepoints;
@@ -284,9 +313,23 @@ bool GuestGetAltstack(u32 *outSp, u32 *outSize, int32_t *outFlags);
 void GuestSetAltstack(u32 sp, u32 size, int32_t flags);
 u32 GuestGetSignalMask();
 void GuestSetSignalMask(u32 mask);
+void GuestThreadSetExceptionState(
+    mach_port_t threadPort, uint32_t exception,
+    uint32_t fsr, uint32_t far);
+bool GuestThreadGetExceptionState(
+    mach_port_t threadPort, GuestThreadExceptionState *out);
+void GuestThreadQueuePendingSignal(gdb_thread_id_t tid, int sig);
+bool GuestThreadHasPendingSignals(gdb_thread_id_t tid);
+int GuestThreadPopPendingSignal(gdb_thread_id_t tid, uint32_t blockedMask);
+int GuestThreadWaitForPendingSignal(
+    gdb_thread_id_t tid, uint32_t waitMask,
+    const struct timespec *timeout);
+void GuestThreadClearPendingSignals(gdb_thread_id_t tid);
+bool GuestDeliverPendingSignalsForCurrentThread();
 bool IsGuestThreadPortAlive(mach_port_t port);
 gdb_thread_id_t FindGuestThreadIdByPort(mach_port_t port);
 bool IsCurrentGuestThreadPort(mach_port_t port);
+void HaltGuestThreadJit(gdb_thread_id_t tid, Dynarmic::HaltReason reason);
 bool LC32IsJitAvailable();
 void SetGuestPageMaxProtLocked(u64 guestPageAddress, int maxProt);
 int GetGuestPageMaxProtLocked(u64 guestPageAddress);
@@ -309,6 +352,8 @@ kern_return_t GuestVmMapEntry(
 kern_return_t GuestVmSetMaxProtection(
     u64 start, u64 end, vm_prot_t newMaxProt);
 void CloseAllGuestAesFileDescriptors();
+int LC32ApplyBundleCoWAndCaseMatch(int oflag, char hostPath[PATH_MAX]);
+bool LC32ResolveExistingBundleCoWPath(char hostPath[PATH_MAX]);
 extern "C" void LC32StartHangWatchdogIfConfigured(void);
 
 extern "C" __attribute__((visibility("default"))) int return_with_carry(
@@ -331,6 +376,9 @@ void DynarmicCallbacks32SetPageTable(
 void DynarmicCallbacks32BindJit(
     DynarmicCallbacks32 *callbacks, Dynarmic::A32::Jit *jit,
     DynarmicCpsr *cpsr);
+bool DynarmicCallbacks32DeliverSignal(
+    DynarmicCallbacks32 *callbacks, int sig,
+    u32 faultAddress, int siCode);
 Dynarmic::A32::Jit *DynarmicCallbacks32Jit(
     DynarmicCallbacks32 *callbacks);
 
@@ -522,6 +570,8 @@ bool guest_memory_range_has_permissions(
 bool read_guest_memory_with_permissions(
     u64 address, void *destination, size_t size,
     int requiredPermissions);
+LC32GuestMemoryAccessResult classify_guest_memory_access(
+    u64 address, size_t size, int requiredPermissions);
 std::string CopyGuestCStringForCrash(
     u64 guestAddress, size_t maximumLength);
 bool write_guest_memory_with_permissions(

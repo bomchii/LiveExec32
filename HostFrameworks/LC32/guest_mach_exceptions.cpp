@@ -264,6 +264,34 @@ struct __attribute__((packed, aligned(4))) MachExcRaiseStateReq32 {
     uint32_t oldState[17];
 };
 
+struct __attribute__((packed, aligned(4))) ExcRaiseStateIdentityReq32 {
+    mach_msg_header_t head;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t thread;
+    mach_msg_port_descriptor_t task;
+    NDR_record_t ndr;
+    exception_type_t exception;
+    mach_msg_type_number_t codeCnt;
+    int32_t code[2];
+    int32_t flavor;
+    mach_msg_type_number_t oldStateCnt;
+    uint32_t oldState[17];
+};
+
+struct __attribute__((packed, aligned(4))) MachExcRaiseStateIdentityReq32 {
+    mach_msg_header_t head;
+    mach_msg_body_t body;
+    mach_msg_port_descriptor_t thread;
+    mach_msg_port_descriptor_t task;
+    NDR_record_t ndr;
+    exception_type_t exception;
+    mach_msg_type_number_t codeCnt;
+    int64_t code[2];
+    int32_t flavor;
+    mach_msg_type_number_t oldStateCnt;
+    uint32_t oldState[17];
+};
+
 } // namespace
 
 bool HandleGuestExceptionPortMessage(
@@ -459,8 +487,96 @@ bool DeliverGuestMachException(
             }
             handled = true;
         }
+    } else if (baseBehavior == EXCEPTION_STATE_IDENTITY) {
+        ExcRaiseStateReply32 reply = {};
+        mach_msg_return_t mr = MACH_MSG_SUCCESS;
+        const mach_port_t selfThread = pthread_mach_thread_np(pthread_self());
+        const mach_port_t selfTask = mach_task_self();
+        if (use64BitCodes) {
+            constexpr size_t kBufSize =
+                sizeof(MachExcRaiseStateIdentityReq32) > sizeof(ExcRaiseStateReply32)
+                    ? sizeof(MachExcRaiseStateIdentityReq32)
+                    : sizeof(ExcRaiseStateReply32);
+            uint8_t msgBuf[kBufSize] = {};
+            MachExcRaiseStateIdentityReq32 req = {};
+            req.head.msgh_bits = MACH_MSGH_BITS_COMPLEX |
+                MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
+            req.head.msgh_size = sizeof(req);
+            req.head.msgh_remote_port = entry.port;
+            req.head.msgh_local_port = replyPort;
+            req.head.msgh_id = 2407; // mach_exception_raise_state_identity
+            req.body.msgh_descriptor_count = 2;
+            req.thread.name = selfThread;
+            req.thread.disposition = MACH_MSG_TYPE_COPY_SEND;
+            req.thread.type = MACH_MSG_PORT_DESCRIPTOR;
+            req.task.name = selfTask;
+            req.task.disposition = MACH_MSG_TYPE_COPY_SEND;
+            req.task.type = MACH_MSG_PORT_DESCRIPTOR;
+            req.ndr = NDR_record;
+            req.exception = exceptionType;
+            req.codeCnt = 2;
+            req.code[0] = code0;
+            req.code[1] = code1;
+            req.flavor = ARM_THREAD_STATE32;
+            req.oldStateCnt = 17;
+            std::memcpy(req.oldState, armState, sizeof(armState));
+            std::memcpy(msgBuf, &req, sizeof(req));
+            mr = mach_msg(reinterpret_cast<mach_msg_header_t *>(msgBuf),
+                          MACH_SEND_MSG | MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                          sizeof(req), sizeof(msgBuf), replyPort,
+                          kExceptionReplyTimeoutMs, MACH_PORT_NULL);
+            if (mr == MACH_MSG_SUCCESS) {
+                std::memcpy(&reply, msgBuf, sizeof(reply));
+            }
+        } else {
+            constexpr size_t kBufSize =
+                sizeof(ExcRaiseStateIdentityReq32) > sizeof(ExcRaiseStateReply32)
+                    ? sizeof(ExcRaiseStateIdentityReq32)
+                    : sizeof(ExcRaiseStateReply32);
+            uint8_t msgBuf[kBufSize] = {};
+            ExcRaiseStateIdentityReq32 req = {};
+            req.head.msgh_bits = MACH_MSGH_BITS_COMPLEX |
+                MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
+            req.head.msgh_size = sizeof(req);
+            req.head.msgh_remote_port = entry.port;
+            req.head.msgh_local_port = replyPort;
+            req.head.msgh_id = 2403; // exception_raise_state_identity
+            req.body.msgh_descriptor_count = 2;
+            req.thread.name = selfThread;
+            req.thread.disposition = MACH_MSG_TYPE_COPY_SEND;
+            req.thread.type = MACH_MSG_PORT_DESCRIPTOR;
+            req.task.name = selfTask;
+            req.task.disposition = MACH_MSG_TYPE_COPY_SEND;
+            req.task.type = MACH_MSG_PORT_DESCRIPTOR;
+            req.ndr = NDR_record;
+            req.exception = exceptionType;
+            req.codeCnt = 2;
+            req.code[0] = static_cast<int32_t>(code0);
+            req.code[1] = static_cast<int32_t>(code1);
+            req.flavor = ARM_THREAD_STATE32;
+            req.oldStateCnt = 17;
+            std::memcpy(req.oldState, armState, sizeof(armState));
+            std::memcpy(msgBuf, &req, sizeof(req));
+            mr = mach_msg(reinterpret_cast<mach_msg_header_t *>(msgBuf),
+                          MACH_SEND_MSG | MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                          sizeof(req), sizeof(msgBuf), replyPort,
+                          kExceptionReplyTimeoutMs, MACH_PORT_NULL);
+            if (mr == MACH_MSG_SUCCESS) {
+                std::memcpy(&reply, msgBuf, sizeof(reply));
+            }
+        }
+        if (mr == MACH_MSG_SUCCESS && reply.retCode == KERN_SUCCESS) {
+            if (reply.newStateCnt == 17) {
+                auto &mutRegs = jit->Regs();
+                for (int i = 0; i < 16; ++i) {
+                    mutRegs[i] = reply.newState[i];
+                }
+                jit->SetCpsr(reply.newState[16]);
+            }
+            handled = true;
+        }
     } else {
-        // EXCEPTION_DEFAULT (1) and fallback for EXCEPTION_STATE_IDENTITY (3).
+        // EXCEPTION_DEFAULT (1).
         uint8_t msgBuf[256] = {};
         mach_msg_size_t sendSz = 0;
         if (use64BitCodes) {

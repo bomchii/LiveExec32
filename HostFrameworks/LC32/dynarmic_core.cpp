@@ -17,6 +17,7 @@ CurrentGuestVmEpochParticipant() {
 static Dynarmic::HaltReason RunGuestJit(
         Dynarmic::A32::Jit *jit) {
     for (;;) {
+        (void)GuestDeliverPendingSignalsForCurrentThread();
         Dynarmic::HaltReason reason;
         try {
             GuestVmEpochGuard guard(
@@ -41,6 +42,15 @@ static Dynarmic::HaltReason RunGuestJit(
             RecordGuestStopSignal(SIGILL, true);
             return LC32HaltReasonTrap;
         }
+        if (guestFaultRedirectPending) {
+            guestFaultRedirectPending = false;
+            jit->ClearHalt(LC32HaltReasonSVC);
+            reason = reason & ~LC32HaltReasonSVC;
+            if (!reason) {
+                continue;
+            }
+            return reason;
+        }
         if (!!reason ||
                 NativeThreadStatePauseRequestedForCurrent()) {
             return reason;
@@ -54,7 +64,16 @@ static Dynarmic::HaltReason StepGuestJit(
     try {
         GuestVmEpochGuard guard(
             CurrentGuestVmEpochParticipant());
-        return jit->Step();
+        Dynarmic::HaltReason reason = jit->Step();
+        if (guestFaultRedirectPending) {
+            guestFaultRedirectPending = false;
+            jit->ClearHalt(LC32HaltReasonSVC);
+            reason = reason & ~LC32HaltReasonSVC;
+            if (!reason) {
+                reason = Dynarmic::HaltReason::Step;
+            }
+        }
+        return reason;
     } catch (const std::exception &e) {
         const u32 pc = jit ? jit->Regs()[Reg::PC] : 0;
         fprintf(stderr,
@@ -641,6 +660,7 @@ static u64 Dynarmic_mem_reserve(
      * those addresses because they have no rebase records.  Preserve only
      * the actual null-page guard for MAP_FIXED mappings.
      */
+    const bool hintless = !fixed && address == 0;
     if (fixed) {
         if (address < DYN_PAGE_SIZE) {
             printf("Dynarmic_mem_reserve: refusing to reserve the null page\n");
@@ -684,32 +704,53 @@ static u64 Dynarmic_mem_reserve(
          * advancing from a 4K page by mask + 1 alone can produce a result
          * that is not aligned to mask + 1 (for example ...9000 for a 16K
          * request), which breaks clients such as libobjc autorelease pages.
+         *
+         * Bias hintless allocations below 0x7F000000 so engines that assume
+         * 31-bit/low-2 GiB user pointers (Corona LuaJIT, UE3, Marmalade)
+         * succeed before falling back above the initial dyld stack at
+         * 0x80100000.
          */
-        for (;;) {
-            bool collision = false;
-            const u64 candidateEnd =
-                address + size;
-            for(u64 vaddr = address;
-                    vaddr < candidateEnd;
-                    vaddr += DYN_PAGE_SIZE) {
-                if(kh_get(memory, memory, vaddr) == kh_end(memory)) {
-                    continue;
-                }
-                const u64 next =
-                    vaddr + DYN_PAGE_SIZE;
-                if (!AlignGuestAddress(
-                        next, mask, &address) ||
-                        !GuestAddressRangeIsValid32(
-                            address, size)) {
-                    errno = ENOMEM;
-                    return UINT64_MAX;
-                }
-                collision = true;
-                break;
+        auto scanRange = [&](u64 start, u64 limit, u64 *out) -> bool {
+            u64 candidate = 0;
+            if (!AlignGuestAddress(start, mask, &candidate) ||
+                    candidate >= limit || size > limit - candidate) {
+                return false;
             }
-            if(!collision) {
-                break;
+            for (;;) {
+                bool collision = false;
+                const u64 candidateEnd = candidate + size;
+                for (u64 vaddr = candidate; vaddr < candidateEnd;
+                        vaddr += DYN_PAGE_SIZE) {
+                    if (kh_get(memory, memory, vaddr) == kh_end(memory)) {
+                        continue;
+                    }
+                    const u64 next = vaddr + DYN_PAGE_SIZE;
+                    if (!AlignGuestAddress(next, mask, &candidate) ||
+                            candidate >= limit || size > limit - candidate) {
+                        return false;
+                    }
+                    collision = true;
+                    break;
+                }
+                if (!collision) {
+                    *out = candidate;
+                    return true;
+                }
             }
+        };
+        constexpr u64 kLow2GiBLimit = UINT64_C(0x7F000000);
+        constexpr u64 kHighFallbackStart = UINT64_C(0x80100000);
+        constexpr u64 kAddressSpaceLimit = UINT64_C(1) << 32;
+        bool found = false;
+        if (hintless) {
+            found = scanRange(address, kLow2GiBLimit, &address) ||
+                scanRange(kHighFallbackStart, kAddressSpaceLimit, &address);
+        } else {
+            found = scanRange(address, kAddressSpaceLimit, &address);
+        }
+        if (!found) {
+            errno = ENOMEM;
+            return UINT64_MAX;
         }
     }
 
@@ -1038,8 +1079,11 @@ u32 Dynarmic_mmap(
 kern_return_t Dynarmic_vm_remap(u32 *address, u32 size, u32 mask,
         int flags, u32 source, boolean_t copy, vm_prot_t *protection) {
     // A memcpy cannot implement shared aliases (notably mirrored ring buffers).
-    // COW, unaligned extraction and executable aliases need separate support.
-    if(copy || (source & DYN_PAGE_MASK)) return KERN_NOT_SUPPORTED;
+    // Truncate Thumb-tagged/unaligned source addresses to their page base
+    // without inflating the page count, and permit PROT_EXEC aliases (with
+    // guest JIT invalidation below) so libobjc imp_implementationWithBlock works.
+    if(copy) return KERN_NOT_SUPPORTED;
+    const u64 sourcePageBase = static_cast<u64>(source) & ~u64(DYN_PAGE_MASK);
     const u64 alignment = u64(mask) | DYN_PAGE_MASK;
     const bool anywhere = (flags & VM_FLAGS_ANYWHERE) != 0;
     const bool overwrite = (flags & VM_FLAGS_OVERWRITE) != 0;
@@ -1049,7 +1093,7 @@ kern_return_t Dynarmic_vm_remap(u32 *address, u32 size, u32 mask,
     const u64 length = (u64(size) + DYN_PAGE_MASK) & ~u64(DYN_PAGE_MASK);
     const u64 destination = anywhere ? 0 : (*address & ~u64(DYN_PAGE_MASK));
     if(!length) return KERN_INVALID_ARGUMENT;
-    if(!GuestAddressRangeIsValid32(source, length)) return KERN_INVALID_ADDRESS;
+    if(!GuestAddressRangeIsValid32(sourcePageBase, length)) return KERN_INVALID_ADDRESS;
     if(!GuestAddressRangeIsValid32(destination, length) ||
             (!anywhere && (destination < DYN_PAGE_SIZE || (destination & alignment))))
         return KERN_NO_SPACE;
@@ -1062,11 +1106,11 @@ kern_return_t Dynarmic_vm_remap(u32 *address, u32 size, u32 mask,
     catch(const std::exception &) { return KERN_RESOURCE_SHORTAGE; }
     vm_prot_t commonProtection = VM_PROT_ALL;
     for(size_t index = 0; index < pages.size(); ++index) {
-        const khiter_t key = kh_get(memory, memory, u64(source) + index * DYN_PAGE_SIZE);
+        const khiter_t key = kh_get(memory, memory, sourcePageBase + index * DYN_PAGE_SIZE);
         if(key == kh_end(memory) || !kh_value(memory, key) ||
                 !kh_value(memory, key)->addr) return KERN_INVALID_ADDRESS;
         pages[index] = *kh_value(memory, key);
-        if(!pages[index].backing || (pages[index].perms & PROT_EXEC))
+        if(!pages[index].backing)
             return KERN_NOT_SUPPORTED;
         commonProtection &= pages[index].perms;
     }
@@ -1085,7 +1129,7 @@ kern_return_t Dynarmic_vm_remap(u32 *address, u32 size, u32 mask,
     InvalidateGuestMemoryLookupCaches();
     for(size_t index = 0; index < pages.size(); ++index) {
         const u64 guestAddress = mapped + index * DYN_PAGE_SIZE;
-        const u64 sourceAddress = u64(source) + index * DYN_PAGE_SIZE;
+        const u64 sourceAddress = sourcePageBase + index * DYN_PAGE_SIZE;
         t_memory_page page = kh_value(memory, kh_get(memory, memory, guestAddress));
         t_memory_backing previous = page->backing;
         *page = pages[index];

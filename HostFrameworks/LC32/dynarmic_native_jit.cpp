@@ -40,6 +40,29 @@ void ScheduleMainGuestWorkqueueTransition() {
     InterruptNativeThreadStateHostCalls(1, /*threadStatePause=*/false);
 }
 
+void HaltGuestThreadJit(
+        gdb_thread_id_t tid, Dynarmic::HaltReason reason) {
+    if (tid == 1) {
+        Dynarmic::A32::Jit *mainJit =
+            sharedHandle.cb != nullptr
+            ? DynarmicCallbacks32Jit(sharedHandle.cb)
+            : nullptr;
+        if (mainJit != nullptr) {
+            mainJit->HaltExecution(reason);
+        }
+        return;
+    }
+    std::lock_guard<std::mutex> lock(nativeGuestJitMutex);
+    for (NativeGuestJit *runtime : nativeGuestJits) {
+        if (runtime != nullptr &&
+                runtime->debuggerId == tid &&
+                runtime->jit != nullptr) {
+            runtime->jit->HaltExecution(reason);
+            return;
+        }
+    }
+}
+
 void HaltAllGuestJits(
         Dynarmic::HaltReason reason) {
     Dynarmic::A32::Jit *mainJit =

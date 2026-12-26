@@ -962,6 +962,25 @@ bool guest_memory_range_has_permissions(
     return true;
 }
 
+LC32GuestMemoryAccessResult classify_guest_memory_access(
+        u64 address, size_t size, int requiredPermissions) {
+    if (!GuestAddressRangeIsValid32(address, size)) {
+        return LC32GuestMemoryAccessResult::Unmapped;
+    }
+    std::lock_guard<std::recursive_mutex> lock(guestVmMutex);
+    const GuestVmRangeStatus status = ValidateGuestVmRangeLocked(
+        address, size, requiredPermissions);
+    switch (status) {
+        case GuestVmRangeStatus::Valid:
+            return LC32GuestMemoryAccessResult::Ok;
+        case GuestVmRangeStatus::ProtectionFailure:
+            return LC32GuestMemoryAccessResult::PermDenied;
+        case GuestVmRangeStatus::InvalidAddress:
+        default:
+            return LC32GuestMemoryAccessResult::Unmapped;
+    }
+}
+
 bool read_guest_memory_with_permissions(
         u64 address, void *destination, size_t size,
         int requiredPermissions) {

@@ -29,6 +29,7 @@
 #include <sys/syscall.h>
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
@@ -175,9 +176,19 @@ bool LC32ReadSegmentCommand(
             sectionBytes, commandSize) ||
             !LC32RangeFits(segment.fileoff,
                 segment.filesize, imageSize) ||
-            (segment.vmaddr & DYN_PAGE_MASK) != 0 ||
-            (segment.vmsize & DYN_PAGE_MASK) != 0 ||
-            !LC32RangeFits(segment.vmaddr, segment.vmsize,
+            (segment.vmaddr & DYN_PAGE_MASK) != 0) {
+        return false;
+    }
+    // Round unaligned LC_SEGMENT.vmsize up to DYN_PAGE_SIZE so Xcode 4.x
+    // binaries (e.g. Dungeon Defenders) load cleanly.
+    if((segment.vmsize & DYN_PAGE_MASK) != 0) {
+        uint32_t roundedVmSize = 0;
+        if(!LC32RoundUpGuestPage(segment.vmsize, &roundedVmSize)) {
+            return false;
+        }
+        segment.vmsize = roundedVmSize;
+    }
+    if(!LC32RangeFits(segment.vmaddr, segment.vmsize,
                 UINT64_C(1) << 32)) {
         return false;
     }
@@ -1022,8 +1033,9 @@ void setupPathEnvs(char* argv0) {
     setenv("DYLD_PATH", path, 0);
 }
 
-static std::string LC32ReadBundleIdentifierFromExecPath(const char *execPath) {
-    if (execPath == nullptr || execPath[0] == '\0') {
+static std::string LC32ReadBundleInfoStringFromExecPath(
+        const char *execPath, CFStringRef key) {
+    if (execPath == nullptr || execPath[0] == '\0' || key == nullptr) {
         return {};
     }
     const char *lastSlash = strrchr(execPath, '/');
@@ -1086,29 +1098,76 @@ static std::string LC32ReadBundleIdentifierFromExecPath(const char *execPath) {
         return {};
     }
 
-    std::string bundleID;
+    std::string resultValue;
     if (CFGetTypeID(plist) == CFDictionaryGetTypeID()) {
         const void *value = CFDictionaryGetValue(
-            static_cast<CFDictionaryRef>(plist), CFSTR("CFBundleIdentifier"));
+            static_cast<CFDictionaryRef>(plist), key);
         if (value != nullptr &&
                 CFGetTypeID(value) == CFStringGetTypeID()) {
-            CFStringRef bundleIDRef = static_cast<CFStringRef>(value);
-            const CFIndex length = CFStringGetLength(bundleIDRef);
+            CFStringRef stringRef = static_cast<CFStringRef>(value);
+            const CFIndex length = CFStringGetLength(stringRef);
             const CFIndex maxSize = CFStringGetMaximumSizeForEncoding(
                 length, kCFStringEncodingUTF8) + 1;
             if (length > 0 && maxSize > 1 && maxSize <= 1024) {
                 std::string buffer(static_cast<size_t>(maxSize), '\0');
                 if (CFStringGetCString(
-                        bundleIDRef, buffer.data(), maxSize,
+                        stringRef, buffer.data(), maxSize,
                         kCFStringEncodingUTF8)) {
                     buffer.resize(strlen(buffer.c_str()));
-                    bundleID = std::move(buffer);
+                    resultValue = std::move(buffer);
                 }
             }
         }
     }
     CFRelease(plist);
-    return bundleID;
+    return resultValue;
+}
+
+static std::string LC32ReadBundleIdentifierFromExecPath(const char *execPath) {
+    return LC32ReadBundleInfoStringFromExecPath(
+        execPath, CFSTR("CFBundleIdentifier"));
+}
+
+static std::string LC32ReadBundleNameFromExecPath(const char *execPath) {
+    return LC32ReadBundleInfoStringFromExecPath(
+        execPath, CFSTR("CFBundleName"));
+}
+
+static void LC32RegisterMemoryPressureListener() {
+    static dispatch_source_t memoryPressureSource = nullptr;
+    if (memoryPressureSource != nullptr) {
+        return;
+    }
+    dispatch_queue_t queue = dispatch_get_global_queue(
+        QOS_CLASS_USER_INITIATED, 0);
+    memoryPressureSource = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+        DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+        queue);
+    if (memoryPressureSource == nullptr) {
+        return;
+    }
+    dispatch_source_set_event_handler(memoryPressureSource, ^{
+        const unsigned long pressure =
+            dispatch_source_get_data(memoryPressureSource);
+        if ((pressure & (DISPATCH_MEMORYPRESSURE_WARN |
+                         DISPATCH_MEMORYPRESSURE_CRITICAL)) == 0) {
+            return;
+        }
+        fprintf(stderr,
+            "LC32: host memory pressure event (0x%lx); notifying guest\n",
+            pressure);
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetLocalCenter(),
+            CFSTR("UIApplicationDidReceiveMemoryWarningNotification"),
+            nullptr, nullptr, true);
+        using NotifyFn = void (*)(void);
+        if (auto notifyHook = reinterpret_cast<NotifyFn>(
+                dlsym(RTLD_DEFAULT, "LC32NotifyGuestMemoryWarning"))) {
+            notifyHook();
+        }
+    });
+    dispatch_resume(memoryPressureSource);
 }
 
 static bool LC32IsSafeBundleIdentifier(const std::string &bundleID) {
@@ -1298,13 +1357,25 @@ static void LC32ApplyBuiltInBundleQuirks(const std::string &bundleID) {
     struct BundleQuirkRule {
         const char *pattern;
         bool isPrefix;
-        BundleQuirkKV quirks[3];
+        BundleQuirkKV quirks[4];
     };
 
     // Specific game entries must precede generic publisher prefixes so more
     // targeted defaults win; setenv(..., 0) always preserves user overrides.
     static constexpr BundleQuirkRule kQuirkRules[] = {
         // --- Existing exact/specific quirks ---
+        {"com.foursakenmedia.civilwar", false,
+            {{"LC32_REVERSE_ATTRIB_LOCATIONS", "1"}, {nullptr, nullptr}}},
+        {"com.ea.realracing3.bv", false,
+            {{"LC32_FIX_TEXTURE_MIN_FILTER", "0"}, {nullptr, nullptr}}},
+        {"com.disney.SwampyGame", false,
+            {{"LC32_HW_MACHINE", "iPhone2,1"}, {nullptr, nullptr}}},
+        {"com.anarchyent.mcwikipaid", false,
+            {{"LC32_SCREEN_SCALE", "2"}, {nullptr, nullptr}}},
+        {"com.gameloft.BIA", false,
+            {{"LC32_ZERO_STACK_AFTER_HOST_CALL", "52"}, {nullptr, nullptr}}},
+        {"com.activision.kiwipad", false,
+            {{"LC32_FOV_SCALE", "2"}, {nullptr, nullptr}}},
         {"com.indiagames.brucelee", false,
             {{"LC32_IGNORE_GL_ERRORS", "1"}, {nullptr, nullptr}}},
         {"com.2k.bioshock", false,
@@ -1525,6 +1596,7 @@ static void LC32ApplyBuiltInBundleQuirks(const std::string &bundleID) {
         // --- Capcom flagship titles (before jp.co.capcom. prefix) ---
         {"jp.co.capcom.deadrisingus", false,
             {{"LC32_HW_MACHINE", "iPhone3,1"},
+             {"LC32_SUBPIXEL_OFFSET", "0.01"},
              {"LC32_DISABLE_LEGACY_ADS", "1"},
              {"LC32_IGNORE_GL_ERRORS", "1"}}},
         {"jp.co.capcom.mhp2gjp", false,
@@ -1949,6 +2021,25 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
         fprintf(stderr, "LC32: could not expose the legacy app bundle in HOME: %s\n",
             strerror(legacyLayoutError));
     }
+    if (!configuredGuestHome.empty()) {
+        const std::string cfBundleName = LC32ReadBundleNameFromExecPath(execPath);
+        if (!cfBundleName.empty() && cfBundleName.size() <= 200 &&
+                cfBundleName != "." && cfBundleName != ".." &&
+                cfBundleName.find('/') == std::string::npos) {
+            const std::string execStr(execPath);
+            const size_t slash = execStr.find_last_of('/');
+            if (slash != std::string::npos && slash != 0) {
+                const std::string bundleDir = execStr.substr(0, slash);
+                const std::string cfAlias =
+                    configuredGuestHome + "/" + cfBundleName + ".app";
+                struct stat existing = {};
+                if (lstat(cfAlias.c_str(), &existing) != 0 && errno == ENOENT) {
+                    (void)symlink(bundleDir.c_str(), cfAlias.c_str());
+                }
+            }
+        }
+    }
+    LC32RegisterMemoryPressureListener();
     setenv("LC32_GUEST_EXECUTABLE", execPath, 1);
     LC32ConfigureLegacyAppTransportSecurity(
         guestExecutableSDKVersion);
@@ -2062,7 +2153,16 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
             "LC32_LEGACY_FONT_FOLDER",
             "LC32_LANGUAGE",
             "LC32_SYNTHETIC_ACCELEROMETER",
-            "LC32_DEFER_FREE" }) {
+            "LC32_DEFER_FREE",
+            "LC32_NO_GLES3",
+            "LC32_FORCE_GLES1_CONTEXT",
+            "LC32_GL_RENDERER",
+            "LC32_FORCE_WKWEBVIEW",
+            "LC32_TRUST_EXPIRED_CERTS",
+            "LC32_BYPASS_ASSERT_QUEUE",
+            "LC32_FOV_SCALE",
+            "LC32_SUBPIXEL_OFFSET",
+            "LC32_ZERO_STACK_AFTER_HOST_CALL" }) {
         forwardHostVarToGuest(name);
     }
 

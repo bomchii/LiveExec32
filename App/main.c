@@ -86,19 +86,46 @@ static void *LoadFramework(const char *name, int flags) {
     return framework;
 }
 
-static void ConfigureDynarmicCodeMemoryMode(void) {
+static bool HasBundledRuntime(char runtimeLauncherPath[PATH_MAX]) {
+    char executablePath[PATH_MAX];
+    uint32_t executablePathSize = sizeof(executablePath);
+    char rootPath[PATH_MAX];
+    char frameworkPath[PATH_MAX];
+    if(_NSGetExecutablePath(executablePath, &executablePathSize) == 0 &&
+            realpath(executablePath, runtimeLauncherPath) != NULL) {
+        const char *slash = strrchr(runtimeLauncherPath, '/');
+        if(slash != NULL) {
+            const int directoryLength = (int)(slash - runtimeLauncherPath);
+            const int rootLength = snprintf(rootPath, sizeof(rootPath),
+                "%.*s/RootFS", directoryLength, runtimeLauncherPath);
+            const int frameworkLength = snprintf(frameworkPath, sizeof(frameworkPath),
+                "%.*s/Frameworks/LiveExec32Shared.framework/LiveExec32Shared",
+                directoryLength, runtimeLauncherPath);
+            return rootLength >= 0 && (size_t)rootLength < sizeof(rootPath) &&
+                frameworkLength >= 0 && (size_t)frameworkLength < sizeof(frameworkPath) &&
+                access(rootPath, R_OK | X_OK) == 0 && access(frameworkPath, R_OK) == 0;
+        }
+    }
+    return false;
+}
+
+static void ConfigureDynarmicCodeMemoryMode(bool bundledRuntime) {
     /*
      * Configure this before loading LiveExec32Shared: Dynarmic also owns a
      * small code block constructed while the framework is initialized.
      *
      * A single-mapped iOS JIT cache changes the protection of the entire
      * cache before and after every newly translated block.  Separate RW and
-     * RX aliases avoid those costly mprotect transitions on the simulator
-     * and older jailbroken devices. Keep Catalyst and ordinary device builds
-     * on Dynarmic's normal policy, and preserve explicit debugging settings.
+     * RX aliases avoid those costly mprotect transitions on the simulator,
+     * standalone bundles, and older jailbroken devices. Keep Catalyst and
+     * ordinary device builds on Dynarmic's normal policy, and preserve
+     * explicit debugging settings.
      */
     const uint32_t platform = dyld_get_active_platform();
     bool useDualMapping = platform == PLATFORM_IOSSIMULATOR;
+    if(bundledRuntime) {
+        useDualMapping |= platform == PLATFORM_IOS;
+    }
 #ifdef LC32_JAILBREAK_PACKAGE
     useDualMapping |= platform == PLATFORM_IOS;
 #endif
@@ -112,7 +139,7 @@ static void ConfigureDynarmicCodeMemoryMode(void) {
 }
 
 static bool ConfigureInjectedEnvironment(
-        char runtimeLauncherPath[PATH_MAX]) {
+        char runtimeLauncherPath[PATH_MAX], bool bundledRuntime) {
     char guestHome[PATH_MAX];
     const char *currentHome = getenv("HOME");
     if(currentHome == NULL || currentHome[0] != '/' ||
@@ -121,28 +148,7 @@ static bool ConfigureInjectedEnvironment(
         snprintf(guestHome, sizeof(guestHome), "%s", "/var/mobile");
     }
 
-    /* A self-contained bundle must not depend on the jailbreak installation.
-     * Resolve the actual process executable, not a possibly relative argv[0]. */
-    char executablePath[PATH_MAX];
-    uint32_t executablePathSize = sizeof(executablePath);
     char rootPath[PATH_MAX];
-    char frameworkPath[PATH_MAX];
-    bool bundledRuntime = false;
-    if(_NSGetExecutablePath(executablePath, &executablePathSize) == 0 &&
-            realpath(executablePath, runtimeLauncherPath) != NULL) {
-        const char *slash = strrchr(runtimeLauncherPath, '/');
-        if(slash != NULL) {
-            const int directoryLength = (int)(slash - runtimeLauncherPath);
-            const int rootLength = snprintf(rootPath, sizeof(rootPath),
-                "%.*s/RootFS", directoryLength, runtimeLauncherPath);
-            const int frameworkLength = snprintf(frameworkPath, sizeof(frameworkPath),
-                "%.*s/Frameworks/LiveExec32Shared.framework/LiveExec32Shared",
-                directoryLength, runtimeLauncherPath);
-            bundledRuntime = rootLength >= 0 && (size_t)rootLength < sizeof(rootPath) &&
-                frameworkLength >= 0 && (size_t)frameworkLength < sizeof(frameworkPath) &&
-                access(rootPath, R_OK | X_OK) == 0 && access(frameworkPath, R_OK) == 0;
-        }
-    }
     if(!bundledRuntime && libroot_dyn_jbrootpath(
             "/Applications/LiveExec32.app/LiveExec32", runtimeLauncherPath) == NULL) {
         fprintf(stderr,
@@ -192,7 +198,9 @@ int main(int argc, char *argv[], char *envp[]) {
         return 1;
     }
 
-    ConfigureDynarmicCodeMemoryMode();
+    char runtimeLauncherPath[PATH_MAX] = {0};
+    const bool bundledRuntime = HasBundledRuntime(runtimeLauncherPath);
+    ConfigureDynarmicCodeMemoryMode(bundledRuntime);
 
     const char *executableName = strrchr(argv[0], '/');
     executableName = executableName == NULL ?
@@ -200,9 +208,8 @@ int main(int argc, char *argv[], char *envp[]) {
     const bool injectedLauncher =
         strncmp(executableName, "LiveExec32", 10) != 0;
 
-    char runtimeLauncherPath[PATH_MAX] = {0};
     if(injectedLauncher &&
-            !ConfigureInjectedEnvironment(runtimeLauncherPath)) {
+            !ConfigureInjectedEnvironment(runtimeLauncherPath, bundledRuntime)) {
         return 1;
     }
 

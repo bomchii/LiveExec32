@@ -3,12 +3,25 @@
 #include "darwin_file_syscalls.h"
 #include "crash_exception.h"
 #include "guest_mach_messages.h"
+#include "guest_yield_backoff.h"
 #include <mach/exception_types.h>
 #include <cmath>
 #include <sys/resource.h>
 
 #ifndef SYS_sigreturn
 #define SYS_sigreturn 184
+#endif
+#ifndef SYS___sigsuspend
+#define SYS___sigsuspend 111
+#endif
+#ifndef SYS___sigwait
+#define SYS___sigwait 330
+#endif
+#ifndef SYS___sigsuspend_nocancel
+#define SYS___sigsuspend_nocancel 410
+#endif
+#ifndef SYS___sigwait_nocancel
+#define SYS___sigwait_nocancel 411
 #endif
 
 #ifndef SYS_recvmsg_nocancel
@@ -480,7 +493,15 @@ public:
     };
     static_assert(sizeof(GuestUcontext32) == 32, "unexpected ucontext32 size");
 
-    bool TryDeliverGuestSignal(int sig, u32 faultAddress, int siCode = 0) {
+    void RedirectGuestFaultControlFlow() {
+        if (cpu != nullptr && cpu->IsExecuting()) {
+            guestFaultRedirectPending = true;
+            cpu->HaltExecution(LC32HaltReasonSVC);
+        }
+    }
+
+    bool TryDeliverGuestSignal(int sig, u32 faultAddress, int siCode = 0,
+                               uint32_t fsr = 0, uint32_t exception = 0) {
         if (cpu == nullptr || sig <= 0 || sig >= NSIG) {
             return false;
         }
@@ -528,7 +549,13 @@ public:
         sinfo.si_addr = faultAddress;
 
         GuestMcontext32 mc = {};
+        mc.es.__exception = exception;
+        mc.es.__fsr = fsr;
         mc.es.__far = faultAddress;
+        if (exception != 0 || fsr != 0 || faultAddress != 0) {
+            GuestThreadSetExceptionState(
+                GuestCurrentSyntheticThreadPort(), exception, fsr, faultAddress);
+        }
         for (int i = 0; i < 13; ++i) {
             mc.ss.__r[i] = cpu->Regs()[i];
         }
@@ -586,7 +613,8 @@ public:
     }
 
     void HandleBadMemoryAccess(
-            const char *operation, u32 address) {
+            const char *operation, u32 address,
+            size_t size = 1, bool isWrite = false) {
 #if !IGNORE_BAD_MEM_ACCESS
         SetPendingGuestCrashMessage(
             "%s at guest address 0x%08x", operation, address);
@@ -595,13 +623,32 @@ public:
         if (!dumpingBacktrace) {
             if (guestDebuggerEnabled.load(std::memory_order_relaxed)) {
                 StopForDebugger(SIGSEGV, true);
-            } else if (DeliverGuestMachException(
-                    EXC_BAD_ACCESS, KERN_INVALID_ADDRESS, address, cpu)) {
-                return;
-            } else if (TryDeliverGuestSignal(SIGSEGV, address, SEGV_MAPERR)) {
-                return;
             } else {
-                DumpCrashReport(SIGSEGV);
+                const int requiredPerms = isWrite ? PROT_WRITE : PROT_READ;
+                const LC32GuestMemoryAccessResult accessResult =
+                    classify_guest_memory_access(address, size, requiredPerms);
+                const bool permDenied =
+                    accessResult == LC32GuestMemoryAccessResult::PermDenied;
+                const int64_t kernCode = permDenied
+                    ? KERN_PROTECTION_FAILURE
+                    : KERN_INVALID_ADDRESS;
+                const int siCode = permDenied ? SEGV_ACCERR : SEGV_MAPERR;
+                // ARM32 DFSR: 0x0F (page permission fault) | WnR bit 11.
+                const uint32_t fsr =
+                    (permDenied ? 0x0Fu : 0x07u) | (isWrite ? (1u << 11) : 0u);
+                GuestThreadSetExceptionState(
+                    GuestCurrentSyntheticThreadPort(), EXC_BAD_ACCESS, fsr, address);
+                if (DeliverGuestMachException(
+                        EXC_BAD_ACCESS, kernCode, address, cpu)) {
+                    RedirectGuestFaultControlFlow();
+                    return;
+                } else if (TryDeliverGuestSignal(
+                        SIGSEGV, address, siCode, fsr, EXC_BAD_ACCESS)) {
+                    RedirectGuestFaultControlFlow();
+                    return;
+                } else {
+                    DumpCrashReport(SIGSEGV);
+                }
             }
         }
 #endif
@@ -618,7 +665,7 @@ public:
             return value;
         } else {
             fprintf(stderr, "MemoryRead8[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
-            HandleBadMemoryAccess("MemoryRead8", vaddr);
+            HandleBadMemoryAccess("MemoryRead8", vaddr, sizeof(value), false);
             return 0;
         }
     }
@@ -636,11 +683,23 @@ public:
             fprintf(stderr, "MemoryRead16[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
             // trace = tolerance bad mem access, else crash
             if(trace) {
-                HandleBadMemoryAccess("MemoryRead16", vaddr);
-            } else if (!TryDeliverGuestSignal(SIGSEGV, vaddr, SEGV_MAPERR)) {
-                SetPendingGuestCrashMessage(
-                    "MemoryRead16 at guest address 0x%08x", vaddr);
-                DumpCrashReport(SIGSEGV);
+                HandleBadMemoryAccess("MemoryRead16", vaddr, sizeof(value), false);
+            } else {
+                const bool permDenied =
+                    classify_guest_memory_access(vaddr, sizeof(value), PROT_READ) ==
+                    LC32GuestMemoryAccessResult::PermDenied;
+                const int siCode = permDenied ? SEGV_ACCERR : SEGV_MAPERR;
+                const uint32_t fsr = permDenied ? 0x0Fu : 0x07u;
+                GuestThreadSetExceptionState(
+                    GuestCurrentSyntheticThreadPort(), EXC_BAD_ACCESS, fsr, vaddr);
+                if (TryDeliverGuestSignal(
+                        SIGSEGV, vaddr, siCode, fsr, EXC_BAD_ACCESS)) {
+                    RedirectGuestFaultControlFlow();
+                } else {
+                    SetPendingGuestCrashMessage(
+                        "MemoryRead16 at guest address 0x%08x", vaddr);
+                    DumpCrashReport(SIGSEGV);
+                }
             }
             return 0;
         }
@@ -663,11 +722,23 @@ public:
             fprintf(stderr, "MemoryRead32[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
             // trace = tolerance bad mem access, else crash
             if(trace) {
-                HandleBadMemoryAccess("MemoryRead32", vaddr);
-            } else if (!TryDeliverGuestSignal(SIGSEGV, vaddr, SEGV_MAPERR)) {
-                SetPendingGuestCrashMessage(
-                    "MemoryRead32 at guest address 0x%08x", vaddr);
-                DumpCrashReport(SIGSEGV);
+                HandleBadMemoryAccess("MemoryRead32", vaddr, sizeof(value), false);
+            } else {
+                const bool permDenied =
+                    classify_guest_memory_access(vaddr, sizeof(value), PROT_READ) ==
+                    LC32GuestMemoryAccessResult::PermDenied;
+                const int siCode = permDenied ? SEGV_ACCERR : SEGV_MAPERR;
+                const uint32_t fsr = permDenied ? 0x0Fu : 0x07u;
+                GuestThreadSetExceptionState(
+                    GuestCurrentSyntheticThreadPort(), EXC_BAD_ACCESS, fsr, vaddr);
+                if (TryDeliverGuestSignal(
+                        SIGSEGV, vaddr, siCode, fsr, EXC_BAD_ACCESS)) {
+                    RedirectGuestFaultControlFlow();
+                } else {
+                    SetPendingGuestCrashMessage(
+                        "MemoryRead32 at guest address 0x%08x", vaddr);
+                    DumpCrashReport(SIGSEGV);
+                }
             }
             return 0;
         }
@@ -686,7 +757,7 @@ public:
             return value;
         } else {
             fprintf(stderr, "MemoryRead64[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
-            HandleBadMemoryAccess("MemoryRead64", vaddr);
+            HandleBadMemoryAccess("MemoryRead64", vaddr, sizeof(value), false);
             return 0;
         }
     }
@@ -700,7 +771,7 @@ public:
 #endif
         } else {
             fprintf(stderr, "MemoryWrite8[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
-            HandleBadMemoryAccess("MemoryWrite8", vaddr);
+            HandleBadMemoryAccess("MemoryWrite8", vaddr, sizeof(value), true);
         }
     }
     void MemoryWrite16(u32 vaddr, u16 value) override {
@@ -712,7 +783,7 @@ public:
 #endif
         } else {
             fprintf(stderr, "MemoryWrite16[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
-            HandleBadMemoryAccess("MemoryWrite16", vaddr);
+            HandleBadMemoryAccess("MemoryWrite16", vaddr, sizeof(value), true);
         }
     }
     void MemoryWrite32(u32 vaddr, u32 value) override {
@@ -724,7 +795,7 @@ public:
 #endif
         } else {
             fprintf(stderr, "MemoryWrite32[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
-            HandleBadMemoryAccess("MemoryWrite32", vaddr);
+            HandleBadMemoryAccess("MemoryWrite32", vaddr, sizeof(value), true);
         }
     }
     void MemoryWrite64(u32 vaddr, u64 value) override {
@@ -736,7 +807,7 @@ public:
 #endif
         } else {
             fprintf(stderr, "MemoryWrite64[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
-            HandleBadMemoryAccess("MemoryWrite64", vaddr);
+            HandleBadMemoryAccess("MemoryWrite64", vaddr, sizeof(value), true);
         }
     }
 
@@ -746,7 +817,7 @@ public:
                 vaddr, value, expected);
         if (result == ExclusiveGuestWriteResult::Fault) {
             fprintf(stderr, "MemoryWriteExclusive8[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
-            HandleBadMemoryAccess("MemoryWriteExclusive8", vaddr);
+            HandleBadMemoryAccess("MemoryWriteExclusive8", vaddr, sizeof(value), true);
         }
         return result ==
             ExclusiveGuestWriteResult::Committed;
@@ -757,7 +828,7 @@ public:
                 vaddr, value, expected);
         if (result == ExclusiveGuestWriteResult::Fault) {
             fprintf(stderr, "MemoryWriteExclusive16[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
-            HandleBadMemoryAccess("MemoryWriteExclusive16", vaddr);
+            HandleBadMemoryAccess("MemoryWriteExclusive16", vaddr, sizeof(value), true);
         }
         return result ==
             ExclusiveGuestWriteResult::Committed;
@@ -768,7 +839,7 @@ public:
                 vaddr, value, expected);
         if (result == ExclusiveGuestWriteResult::Fault) {
             fprintf(stderr, "MemoryWriteExclusive32[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
-            HandleBadMemoryAccess("MemoryWriteExclusive32", vaddr);
+            HandleBadMemoryAccess("MemoryWriteExclusive32", vaddr, sizeof(value), true);
         }
         return result ==
             ExclusiveGuestWriteResult::Committed;
@@ -779,7 +850,7 @@ public:
                 vaddr, value, expected);
         if (result == ExclusiveGuestWriteResult::Fault) {
             fprintf(stderr, "MemoryWriteExclusive64[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
-            HandleBadMemoryAccess("MemoryWriteExclusive64", vaddr);
+            HandleBadMemoryAccess("MemoryWriteExclusive64", vaddr, sizeof(value), true);
         }
         return result ==
             ExclusiveGuestWriteResult::Committed;
@@ -2009,12 +2080,32 @@ public:
         if (!guestDebuggerEnabled.load(std::memory_order_relaxed) &&
                 (signal == SIGSEGV || signal == SIGBUS || signal == SIGILL)) {
             const int machExc = (signal == SIGILL) ? EXC_BAD_INSTRUCTION : EXC_BAD_ACCESS;
-            if (DeliverGuestMachException(machExc, static_cast<int64_t>(exception), pc, cpu)) {
+            const bool isNxFault =
+                exception == Dynarmic::A32::Exception::NoExecuteFault;
+            const bool permDenied = isNxFault &&
+                classify_guest_memory_access(pc, 2, PROT_EXEC) ==
+                    LC32GuestMemoryAccessResult::PermDenied;
+            const int64_t code0 = (machExc == EXC_BAD_ACCESS)
+                ? (permDenied ? KERN_PROTECTION_FAILURE : KERN_INVALID_ADDRESS)
+                : static_cast<int64_t>(exception);
+            const uint32_t fsr = (machExc == EXC_BAD_ACCESS)
+                ? (permDenied ? 0x0Fu : 0x07u)
+                : 0u;
+            GuestThreadSetExceptionState(
+                GuestCurrentSyntheticThreadPort(),
+                static_cast<uint32_t>(machExc), fsr, pc);
+            if (DeliverGuestMachException(machExc, code0, pc, cpu)) {
+                RedirectGuestFaultControlFlow();
                 return;
             }
             const int siCode = (signal == SIGILL) ? ILL_ILLOPC
-                : (signal == SIGSEGV ? SEGV_ACCERR : 0);
-            if (TryDeliverGuestSignal(signal, pc, siCode)) {
+                : (signal == SIGSEGV
+                    ? (permDenied || !isNxFault ? SEGV_ACCERR : SEGV_MAPERR)
+                    : 0);
+            if (TryDeliverGuestSignal(
+                    signal, pc, siCode, fsr,
+                    static_cast<uint32_t>(machExc))) {
+                RedirectGuestFaultControlFlow();
                 return;
             }
         }
@@ -2563,6 +2654,7 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                     cpu->Regs()[0] =
                         return_with_carry_direct(EINTR, true);
                 } else {
+                    GuestVmEpochParkGuard parkGuard;
                     cpu->Regs()[0] = debugger_aware_host_wait(
                         [&] {
                             return syscallRetCarry(
@@ -2629,13 +2721,16 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 if (workqueueMayBlock) {
                     NativeGuestWorkqueueHostBlockEnter();
                 }
-                cpu->Regs()[0] = debugger_aware_host_wait(
-                    [&] {
-                        return syscallRetCarry(
-                            SYS_flock, cpu->Regs()[0], operation,
-                            0, 0, 0, 0, 0);
-                    },
-                    return_with_carry_direct(EINTR, true));
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] = debugger_aware_host_wait(
+                        [&] {
+                            return syscallRetCarry(
+                                SYS_flock, cpu->Regs()[0], operation,
+                                0, 0, 0, 0, 0);
+                        },
+                        return_with_carry_direct(EINTR, true));
+                }
                 if (workqueueMayBlock) {
                     NativeGuestWorkqueueHostBlockExit();
                 }
@@ -2769,10 +2864,10 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
             case -60: // swtch
                 /*
                  * These are scheduler hints used by libpthread's spin paths.
-                 * Yield the real host pthread in native mode and retain the
-                 * same call as a cooperative rotation point otherwise.
+                 * Apply adaptive backoff to avoid 100% CPU busy loops while
+                 * still providing a cooperative rotation point.
                  */
-                (void)sched_yield();
+                LC32::GuestYieldBackoff();
                 cpu->Regs()[0] = 0;
                 GuestThreadRequestRotation();
                 break;
@@ -3095,14 +3190,17 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                  * syscall so debugger all-stop can abort a blocked receive;
                  * cooperative mode retains the nocancel entry point.
                  */
-                cpu->Regs()[0] = static_cast<u32>(guest_recvfrom(
-                    NativeGuestThreadsEnabled()
-                        ? SYS_recvfrom
-                        : SYS_recvfrom_nocancel,
-                    static_cast<int>(cpu->Regs()[0]),
-                    cpu->Regs()[1], cpu->Regs()[2],
-                    static_cast<int>(cpu->Regs()[3]),
-                    cpu->Regs()[4], cpu->Regs()[5]));
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] = static_cast<u32>(guest_recvfrom(
+                        NativeGuestThreadsEnabled()
+                            ? SYS_recvfrom
+                            : SYS_recvfrom_nocancel,
+                        static_cast<int>(cpu->Regs()[0]),
+                        cpu->Regs()[1], cpu->Regs()[2],
+                        static_cast<int>(cpu->Regs()[3]),
+                        cpu->Regs()[4], cpu->Regs()[5]));
+                }
                 break;
             case SYS_getsockname: // 32
                 cpu->Regs()[0] = guest_getsockname(
@@ -3115,9 +3213,12 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 break;
             case SYS_accept:
             case SYS_accept_nocancel:
-                cpu->Regs()[0] = guest_accept(
-                    NR, static_cast<int>(cpu->Regs()[0]),
-                    cpu->Regs()[1], cpu->Regs()[2]);
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] = guest_accept(
+                        NR, static_cast<int>(cpu->Regs()[0]),
+                        cpu->Regs()[1], cpu->Regs()[2]);
+                }
                 break;
             case SYS_access:
                 cpu->Regs()[0] = guest_access(cpu->Regs()[0], cpu->Regs()[1]);
@@ -3235,17 +3336,23 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 break;
             case SYS_connect: // 98
             case SYS_connect_nocancel: // 409
-                cpu->Regs()[0] = guest_connect(
-                    NR, static_cast<int>(cpu->Regs()[0]),
-                    cpu->Regs()[1], cpu->Regs()[2]);
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] = guest_connect(
+                        NR, static_cast<int>(cpu->Regs()[0]),
+                        cpu->Regs()[1], cpu->Regs()[2]);
+                }
                 break;
             case SYS_select: // 93
             case SYS_select_nocancel: // 407
                 /* The armv7 wrapper places timeval * in r4. */
-                cpu->Regs()[0] = guest_select(
-                    NR, static_cast<int>(cpu->Regs()[0]),
-                    cpu->Regs()[1], cpu->Regs()[2],
-                    cpu->Regs()[3], cpu->Regs()[4]);
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] = guest_select(
+                        NR, static_cast<int>(cpu->Regs()[0]),
+                        cpu->Regs()[1], cpu->Regs()[2],
+                        cpu->Regs()[3], cpu->Regs()[4]);
+                }
                 break;
             case SYS_bind: // 104
                 cpu->Regs()[0] = guest_bind(
@@ -3519,10 +3626,16 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 cpu->Regs()[0] = guest_sem_unlink(cpu->Regs()[0]);
                 break;
             case SYS_sem_wait: // 271
-                cpu->Regs()[0] = guest_sem_wait(cpu->Regs()[0], false);
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] = guest_sem_wait(cpu->Regs()[0], false);
+                }
                 break;
             case SYS_sem_wait_nocancel: // 420
-                cpu->Regs()[0] = guest_sem_wait(cpu->Regs()[0], true);
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] = guest_sem_wait(cpu->Regs()[0], true);
+                }
                 break;
             case SYS_sem_trywait: // 272
                 cpu->Regs()[0] = guest_sem_trywait(cpu->Regs()[0]);
@@ -3561,9 +3674,12 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 break;
             case SYS_poll:
             case SYS_poll_nocancel:
-                cpu->Regs()[0] = guest_poll(
-                    NR, cpu->Regs()[0], cpu->Regs()[1],
-                    static_cast<int>(cpu->Regs()[2]));
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] = guest_poll(
+                        NR, cpu->Regs()[0], cpu->Regs()[1],
+                        static_cast<int>(cpu->Regs()[2]));
+                }
                 break;
             case SYS_sysctlbyname:
                 cpu->Regs()[0] = guest___sysctlbyname(cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2], cpu->Regs()[3], cpu->Regs()[4], cpu->Regs()[5]);
@@ -3591,10 +3707,13 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                         cpu->Regs()[6]);
                     fflush(stderr);
                 }
-                cpu->Regs()[0] =
-                    GuestPsynchRwWait(
-                        cpu->Regs()[0], cpu->Regs()[1],
-                        cpu->Regs()[3], NR != SYS_psynch_rw_rdlock);
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] =
+                        GuestPsynchRwWait(
+                            cpu->Regs()[0], cpu->Regs()[1],
+                            cpu->Regs()[3], NR != SYS_psynch_rw_rdlock);
+                }
                 if(tracePsynchRw) {
                     fprintf(stderr,
                         "LC32: psynch_rw return tid=%llu nr=%d "
@@ -3638,13 +3757,16 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                         stack + 32, false)) |
                     (static_cast<u64>(MemoryRead32(
                         stack + 36, false)) << 32);
-                cpu->Regs()[0] = GuestPsynchConditionWait(
-                    cpu->Regs()[0], cpu->Regs()[1],
-                    cpu->Regs()[2], cpu->Regs()[4],
-                    cpu->Regs()[5], cpu->Regs()[6],
-                    MemoryRead32(stack + 28, false),
-                    static_cast<int64_t>(timeoutSecondsBits),
-                    MemoryRead32(stack + 40, false));
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] = GuestPsynchConditionWait(
+                        cpu->Regs()[0], cpu->Regs()[1],
+                        cpu->Regs()[2], cpu->Regs()[4],
+                        cpu->Regs()[5], cpu->Regs()[6],
+                        MemoryRead32(stack + 28, false),
+                        static_cast<int64_t>(timeoutSecondsBits),
+                        MemoryRead32(stack + 40, false));
+                }
                 break;
             }
             case SYS_psynch_rw_unlock:
@@ -3712,6 +3834,7 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                         cpu->Regs()[0] =
                             return_with_carry_direct(0, false);
                         if (TryDeliverGuestSignal(static_cast<int>(sig), 0, 0)) {
+                            RedirectGuestFaultControlFlow();
                             return;
                         }
                         if (!IsBenignGuestThreadSignal(sig)) {
@@ -3721,12 +3844,18 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                     } else if (hasHandler && sig != SIGKILL && sig != SIGSTOP &&
                             sig != SIGSEGV && sig != SIGBUS && sig != SIGILL &&
                             sig != SIGABRT && sig != SIGFPE && sig != SIGTRAP) {
-                        // Wake blocked host waits (e.g., Mono Thread.Abort via SIGUSR1).
+                        // Record pending signal bit, wake blocked host waits,
+                        // and halt the target JIT so delivery runs at its loop
+                        // boundary (e.g., Mono Thread.Abort / Boehm GC suspend).
                         const gdb_thread_id_t targetTid =
                             FindGuestThreadIdByPort(targetPort);
                         if (targetTid != 0) {
+                            GuestThreadQueuePendingSignal(
+                                targetTid, static_cast<int>(sig));
                             InterruptNativeThreadStateHostCalls(
                                 targetTid, /*threadStatePause=*/false);
+                            HaltGuestThreadJit(
+                                targetTid, LC32HaltReasonWorkqueue);
                         } else {
                             InterruptDebuggerMachCalls();
                         }
@@ -3762,11 +3891,55 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 cpu->Regs()[0] =
                     return_with_carry_direct(0, false);
                 break;
-#if 0
-                case SYS___sigwait:
-                    backend.reg_write(ArmConst.UC_ARM_REG_R0, sigwait(emulator));
+            case SYS___sigwait:
+            case SYS___sigwait_nocancel: {
+                const u32 guestSetPtr = cpu->Regs()[0];
+                const u32 guestSigPtr = cpu->Regs()[1];
+                u32 waitMask = 0;
+                if (guestSetPtr == 0 || !read_guest_memory_with_permissions(
+                        guestSetPtr, &waitMask, sizeof(waitMask), PROT_READ)) {
+                    cpu->Regs()[0] = return_with_carry_direct(EFAULT, true);
                     break;
-#endif
+                }
+                if (waitMask == 0) {
+                    cpu->Regs()[0] = return_with_carry_direct(EINVAL, true);
+                    break;
+                }
+                const int waitedSig = GuestThreadWaitForPendingSignal(
+                    CurrentGuestThreadId(), waitMask, nullptr);
+                if (waitedSig < 0) {
+                    cpu->Regs()[0] =
+                        return_with_carry_direct(-waitedSig, true);
+                    break;
+                }
+                if (guestSigPtr != 0) {
+                    const int32_t outSig = waitedSig;
+                    if (!write_guest_memory_with_permissions(
+                            guestSigPtr, &outSig, sizeof(outSig), PROT_WRITE)) {
+                        cpu->Regs()[0] =
+                            return_with_carry_direct(EFAULT, true);
+                        break;
+                    }
+                }
+                cpu->Regs()[0] = return_with_carry_direct(0, false);
+                break;
+            }
+            case SYS___sigsuspend:
+            case SYS___sigsuspend_nocancel: {
+                const u32 tempMask = cpu->Regs()[0];
+                const u32 oldMask = GuestGetSignalMask();
+                GuestSetSignalMask(tempMask);
+                const int waitedSig = GuestThreadWaitForPendingSignal(
+                    CurrentGuestThreadId(), ~tempMask, nullptr);
+                GuestSetSignalMask(oldMask);
+                cpu->Regs()[0] = return_with_carry_direct(EINTR, true);
+                if (waitedSig > 0 &&
+                        TryDeliverGuestSignal(waitedSig, 0, 0)) {
+                    RedirectGuestFaultControlFlow();
+                    return;
+                }
+                break;
+            }
             case SYS_proc_info:
                 cpu->Regs()[0] = guest_proc_info(cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2], cpu->Regs()[3] | ((u64)cpu->Regs()[4] << 32), cpu->Regs()[5], cpu->Regs()[6]);
                 break;
@@ -3958,11 +4131,14 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 cpu->Regs()[0] = guest_getentropy(cpu->Regs()[0], cpu->Regs()[1]);
                 break;
             case SYS_ulock_wait:
-                cpu->Regs()[0] = GuestUlockWait(
-                    cpu->Regs()[0], cpu->Regs()[1],
-                    cpu->Regs()[2] |
-                        (static_cast<u64>(cpu->Regs()[3]) << 32),
-                    cpu->Regs()[4]);
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] = GuestUlockWait(
+                        cpu->Regs()[0], cpu->Regs()[1],
+                        cpu->Regs()[2] |
+                            (static_cast<u64>(cpu->Regs()[3]) << 32),
+                        cpu->Regs()[4]);
+                }
                 break;
             case SYS_ulock_wake:
                 cpu->Regs()[0] = GuestUlockWake(
@@ -4526,6 +4702,15 @@ void DynarmicCallbacks32BindJit(
     }
     callbacks->cpu = jit;
     callbacks->cpsr = cpsr;
+}
+
+bool DynarmicCallbacks32DeliverSignal(
+        DynarmicCallbacks32 *callbacks, int sig,
+        u32 faultAddress, int siCode) {
+    if (callbacks == nullptr) {
+        return false;
+    }
+    return callbacks->TryDeliverGuestSignal(sig, faultAddress, siCode);
 }
 
 Dynarmic::A32::Jit *DynarmicCallbacks32Jit(

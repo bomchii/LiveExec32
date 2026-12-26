@@ -1,5 +1,6 @@
 #include <array>
 #include <cstring>
+#include <copyfile.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -9,6 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "dynarmic.h"
+#include "dynarmic_internal.h"
 #include "darwin_file_syscalls.h"
 #include "filesystem.h"
 
@@ -682,6 +684,232 @@ bool LC32Filesystem::pathHostToGuest(const char *input, u32 outputAddr) {
         return false;
     }
     return pathLeftToRight(hostmpVec, guestmpVec, input, output.hostPtrForWriting());
+}
+
+namespace {
+
+bool EnsureParentDirectories(const std::string &filePath) {
+    const size_t lastSlash = filePath.rfind('/');
+    if(lastSlash == std::string::npos || lastSlash == 0) {
+        return true;
+    }
+    const std::string dirPath = filePath.substr(0, lastSlash);
+    struct stat st = {};
+    if(stat(dirPath.c_str(), &st) == 0) {
+        return S_ISDIR(st.st_mode);
+    }
+    std::string current;
+    current.reserve(dirPath.size());
+    size_t cursor = 0;
+    while(cursor < dirPath.size()) {
+        if(dirPath[cursor] == '/') {
+            current.push_back('/');
+            ++cursor;
+            continue;
+        }
+        const size_t start = cursor;
+        while(cursor < dirPath.size() && dirPath[cursor] != '/') {
+            ++cursor;
+        }
+        current.append(dirPath, start, cursor - start);
+        if(mkdir(current.c_str(), 0755) != 0 && errno != EEXIST) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ComputeBundleCoWDestination(
+        const char *hostPath, std::string *outCowPath) {
+    if(hostPath == nullptr || hostPath[0] != '/' || outCowPath == nullptr) {
+        return false;
+    }
+    const char *guestHomeEnv = getenv("LC32_GUEST_HOME");
+    if(guestHomeEnv == nullptr || guestHomeEnv[0] != '/') {
+        return false;
+    }
+    std::string guestHome(guestHomeEnv);
+    while(guestHome.size() > 1 && guestHome.back() == '/') {
+        guestHome.pop_back();
+    }
+    if(guestHome == "/" || guestHome.empty()) {
+        return false;
+    }
+    const std::string cowRoot =
+        guestHome + "/Library/Caches/LC32BundleCoW";
+    std::string path(hostPath);
+    if(path.compare(0, cowRoot.size(), cowRoot) == 0 &&
+            (path.size() == cowRoot.size() || path[cowRoot.size()] == '/')) {
+        return false;
+    }
+
+    // Locate the innermost `.app/` bundle prefix containing hostPath.
+    const std::string marker = ".app/";
+    size_t pos = path.find(marker);
+    if(pos == std::string::npos) {
+        return false;
+    }
+    const size_t bundleSlash = pos + marker.size() - 1;
+    const std::string bundleDir = path.substr(0, bundleSlash);
+    const std::string relPath = path.substr(bundleSlash + 1);
+    if(relPath.empty() || relPath.find("..") != std::string::npos) {
+        return false;
+    }
+    // Check that this path is inside the main executable's .app bundle or
+    // that the bundle directory itself is not writable (read-only app bundle).
+    bool isMainBundle = false;
+    if(const char *execEnv = getenv("LC32_GUEST_EXECUTABLE")) {
+        std::string execStr(execEnv);
+        const size_t execSlash = execStr.rfind('/');
+        if(execSlash != std::string::npos &&
+                execStr.compare(0, execSlash, bundleDir) == 0) {
+            isMainBundle = true;
+        }
+    }
+    if(!isMainBundle && access(bundleDir.c_str(), W_OK) == 0) {
+        return false;
+    }
+    std::string candidate = cowRoot + "/" + relPath;
+    if(candidate.size() >= PATH_MAX) {
+        return false;
+    }
+    *outCowPath = std::move(candidate);
+    return true;
+}
+
+bool CopyRegularFileToCoW(const char *source, const char *destination) {
+    if(!EnsureParentDirectories(destination)) {
+        return false;
+    }
+    if(copyfile(source, destination, nullptr,
+            COPYFILE_DATA | COPYFILE_STAT) == 0) {
+        (void)chmod(destination, 0644);
+        return true;
+    }
+    const int srcFd = open(source, O_RDONLY | O_CLOEXEC);
+    if(srcFd < 0) {
+        return false;
+    }
+    const int dstFd = open(destination,
+        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if(dstFd < 0) {
+        const int saved = errno;
+        close(srcFd);
+        return saved == EEXIST;
+    }
+    char buf[16384];
+    bool ok = true;
+    for(;;) {
+        const ssize_t n = read(srcFd, buf, sizeof(buf));
+        if(n < 0) {
+            if(errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if(n == 0) break;
+        size_t written = 0;
+        while(written < static_cast<size_t>(n)) {
+            const ssize_t w = write(dstFd, buf + written,
+                static_cast<size_t>(n) - written);
+            if(w < 0) {
+                if(errno == EINTR) continue;
+                ok = false;
+                break;
+            }
+            written += static_cast<size_t>(w);
+        }
+        if(!ok) break;
+    }
+    close(srcFd);
+    close(dstFd);
+    if(!ok) {
+        (void)unlink(destination);
+    }
+    return ok;
+}
+
+} // anonymous namespace
+
+bool LC32ResolveExistingBundleCoWPath(char hostPath[PATH_MAX]) {
+    std::string cowPath;
+    if(!ComputeBundleCoWDestination(hostPath, &cowPath)) {
+        return false;
+    }
+    struct stat st = {};
+    if(lstat(cowPath.c_str(), &st) == 0) {
+        memcpy(hostPath, cowPath.c_str(), cowPath.size() + 1);
+        return true;
+    }
+    return false;
+}
+
+int LC32ApplyBundleCoWAndCaseMatch(int oflag, char hostPath[PATH_MAX]) {
+    if(hostPath == nullptr || hostPath[0] == '\0') {
+        return 0;
+    }
+
+    const int savedErrno = errno;
+    const bool wantsWrite =
+        (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) != 0;
+
+    // 1. Inside guestHome, for O_CREAT resolve an existing case-insensitive
+    // match before creating a duplicate file on case-sensitive volumes.
+    if((oflag & O_CREAT) != 0) {
+        if(const char *guestHomeEnv = getenv("LC32_GUEST_HOME")) {
+            if(guestHomeEnv[0] == '/') {
+                std::string guestHome(guestHomeEnv);
+                while(guestHome.size() > 1 && guestHome.back() == '/') {
+                    guestHome.pop_back();
+                }
+                const std::string pathStr(hostPath);
+                const bool withinGuestHome =
+                    pathStr.size() > guestHome.size() &&
+                    pathStr.compare(0, guestHome.size(), guestHome) == 0 &&
+                    pathStr[guestHome.size()] == '/';
+                if(IsSafeCaseInsensitiveRoot(guestHome) && withinGuestHome) {
+                    struct stat st = {};
+                    if(lstat(hostPath, &st) != 0 && errno == ENOENT) {
+                        const std::string matched =
+                            ResolveCaseInsensitiveHostPath(pathStr, guestHome);
+                        if(matched != pathStr && matched.size() < PATH_MAX) {
+                            memcpy(hostPath, matched.c_str(),
+                                matched.size() + 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Copy-on-Write redirect for read-only .app bundle files (e.g. Scarface):
+    // if a CoW copy already exists serve it for reads too; on write/create,
+    // redirect into <guestHome>/Library/Caches/LC32BundleCoW/.
+    std::string cowPath;
+    if(ComputeBundleCoWDestination(hostPath, &cowPath)) {
+        struct stat cowStat = {};
+        if(lstat(cowPath.c_str(), &cowStat) == 0) {
+            memcpy(hostPath, cowPath.c_str(), cowPath.size() + 1);
+            errno = savedErrno;
+            return 0;
+        }
+        if(wantsWrite) {
+            struct stat origStat = {};
+            const bool origExists = (stat(hostPath, &origStat) == 0);
+            const bool origWritable = origExists &&
+                (access(hostPath, W_OK) == 0);
+            if(!origWritable) {
+                if(origExists && S_ISREG(origStat.st_mode)) {
+                    (void)CopyRegularFileToCoW(hostPath, cowPath.c_str());
+                } else {
+                    (void)EnsureParentDirectories(cowPath);
+                }
+                memcpy(hostPath, cowPath.c_str(), cowPath.size() + 1);
+            }
+        }
+    }
+
+    errno = savedErrno;
+    return 0;
 }
 
 #if 0

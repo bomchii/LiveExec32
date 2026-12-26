@@ -62,7 +62,7 @@ endif
 
 LiveExec32Shared_FILES = \
 	LiveExec32Shared.cpp guest_bootstrap.cpp debugger_server.cpp \
-	crash_exception.mm guest_dispatch.mm guest_timer_queue.cpp guest_timers.cpp \
+	crash_exception.mm guest_dispatch.mm guest_timer_queue.cpp guest_timers.cpp guest_yield_backoff.cpp \
 	arm_dynarmic_cp15.cpp dynarmic.cpp dynarmic_syscalls.cpp \
 	darwin_file_syscalls.cpp guest_mach_messages.cpp guest_mach_exceptions.cpp \
 	dynarmic_memory.cpp dynarmic_callbacks.cpp dynarmic_thread_state.cpp \
@@ -71,6 +71,7 @@ LiveExec32Shared_FILES = \
 	bridge.mm host_selector_hooks.mm block_bridge.mm bridge.s log.m \
 	../Foundation/Foundation.mm ../Foundation/NSString.mm ../Foundation/MachPort.mm \
 	../Foundation/NSInvocation.mm ../Foundation/ObjectCallbacks.mm \
+	../Foundation/LegacyLocale.mm ../Foundation/LegacyResourcePath.mm \
 	../CoreFoundation/CoreFoundation.mm ../CFNetwork/CFNetwork.mm \
 	../Security/Security.mm ../CoreGraphics/CoreGraphics.mm \
 	../SystemConfiguration/SystemConfiguration.mm \
@@ -84,7 +85,8 @@ LiveExec32Shared_FILES = \
 	../UIKit/LegacyAutoLayout.mm ../UIKit/LegacyFonts.mm ../UIKit/LegacyAlerts.mm \
 	../UIKit/LegacyRotation.mm ../UIKit/LegacyNibLoading.mm ../UIKit/LegacyNibClasses.mm ../UIKit/GuestSelectorHooks.mm \
 	../UIKit/GuestScreenMetrics.mm ../UIKit/GuestStatusBar.mm ../UIKit/ClassicPresentation.mm \
-	../UIKit/LegacyMoviePlayer.mm ../UIKit/LegacyTraitLayout.mm
+	../UIKit/LegacyMoviePlayer.mm ../UIKit/LegacyTraitLayout.mm \
+	../UIKit/ModernPhoneCanvas.mm ../UIKit/LegacyIPadRootLayer.mm ../UIKit/LegacyPasteboard.mm
 LiveExec32Shared_CFLAGS = \
 	-I. -I$(DYNARMIC_ROOT)/src -I../../include -DDYNARMIC_MASTER \
 	-I../../External/mini-gdbstub/include -DLC32_DEBUG_LOGS=$(LC32_DEBUG_LOGS) \
@@ -98,6 +100,11 @@ crash_exception.mm_CFLAGS = -fobjc-arc
 ../UIKit/ClassicPresentation.mm_CFLAGS = -fobjc-arc
 ../UIKit/LegacyMoviePlayer.mm_CFLAGS = -fobjc-arc
 ../UIKit/LegacyTraitLayout.mm_CFLAGS = -fobjc-arc
+../UIKit/ModernPhoneCanvas.mm_CFLAGS = -fobjc-arc
+../UIKit/LegacyIPadRootLayer.mm_CFLAGS = -fobjc-arc
+../UIKit/LegacyPasteboard.mm_CFLAGS = -fobjc-arc
+../Foundation/LegacyLocale.mm_CFLAGS = -fobjc-arc
+../Foundation/LegacyResourcePath.mm_CFLAGS = -fobjc-arc
 ../CloudKit/CloudKit.mm_CFLAGS = -fobjc-arc
 ../CoreText/LegacyFontFolder.mm_CFLAGS = -fobjc-arc
 LiveExec32Shared_OBJ_FILES = $(DYNARMIC_STATIC_LIBS)

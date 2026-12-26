@@ -1217,6 +1217,7 @@ int guest_openat(int syscall_number, int dirfd, u32 guest_path,
     if (path_error != 0) {
         return return_with_carry_direct(path_error, true);
     }
+    (void)LC32ApplyBundleCoWAndCaseMatch(oflag, host_path);
     return debugger_aware_host_wait(
         [&] {
             return syscallRetCarry(

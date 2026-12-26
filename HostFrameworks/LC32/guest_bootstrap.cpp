@@ -185,11 +185,59 @@ std::string SelectConfiguredHomeDirectory(
     return selected;
 }
 
+static std::string ExtractXmlCFBundleName(int bundleDirFd) {
+    const int fd = openat(
+        bundleDirFd, "Info.plist", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if(fd < 0) return {};
+    struct stat st = {};
+    if(fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+            st.st_size <= 0 || st.st_size > 256 * 1024) {
+        close(fd);
+        return {};
+    }
+    std::string content(static_cast<std::size_t>(st.st_size), '\0');
+    std::size_t totalRead = 0;
+    while(totalRead < content.size()) {
+        const ssize_t n = read(
+            fd, content.data() + totalRead, content.size() - totalRead);
+        if(n < 0) {
+            if(errno == EINTR) continue;
+            close(fd);
+            return {};
+        }
+        if(n == 0) break;
+        totalRead += static_cast<std::size_t>(n);
+    }
+    close(fd);
+    content.resize(totalRead);
+    // Skip binary plists; LiveExec32Shared handles those via CoreFoundation.
+    if(content.size() >= 6 && content.compare(0, 6, "bplist") == 0) {
+        return {};
+    }
+    const std::string keyTag = "<key>CFBundleName</key>";
+    const std::size_t keyPos = content.find(keyTag);
+    if(keyPos == std::string::npos) return {};
+    const std::size_t openTag = content.find("<string>", keyPos + keyTag.size());
+    if(openTag == std::string::npos) return {};
+    const std::size_t valStart = openTag + 8;
+    const std::size_t closeTag = content.find("</string>", valStart);
+    if(closeTag == std::string::npos) return {};
+    const std::string name = content.substr(valStart, closeTag - valStart);
+    if(name.empty() || name.size() > 200 ||
+            name == "." || name == ".." ||
+            name.find('/') != std::string::npos ||
+            name.find('\0') != std::string::npos) {
+        return {};
+    }
+    return name;
+}
+
 int EnsureLegacyBundleLayout(
         const std::string &configuredHome,
         const std::string &executablePath,
         std::uint32_t sdkVersion) {
-    if(sdkVersion >= 0x00080000 || configuredHome.empty() ||
+    (void)sdkVersion;
+    if(configuredHome.empty() ||
             configuredHome.front() != '/' || configuredHome == "/" ||
             executablePath.empty() || executablePath.front() != '/') {
         return 0;
@@ -253,11 +301,19 @@ int EnsureLegacyBundleLayout(
     const int error = EnsureDirectBundleAlias(home.value, LegacyBundleAliasName,
         relativeTarget.c_str(), bundleMetadata);
     if(error != 0) return error;
-    // Some games construct HOME/<executable>.app instead of enumerating HOME.
-    // LiveContainer can rename the installed bundle, so use the binary's name.
+    // Some games construct HOME/<executable>.app or HOME/<CFBundleName>.app
+    // instead of enumerating HOME. LiveContainer can rename the installed
+    // bundle, so expose both sibling aliases regardless of SDK version.
     const std::string namedAlias = executableName + ".app";
-    return EnsureDirectBundleAlias(home.value, namedAlias.c_str(),
+    const int namedError = EnsureDirectBundleAlias(home.value, namedAlias.c_str(),
         relativeTarget.c_str(), bundleMetadata);
+    const std::string cfBundleName = ExtractXmlCFBundleName(bundle.value);
+    if(!cfBundleName.empty() && cfBundleName != executableName) {
+        const std::string cfAlias = cfBundleName + ".app";
+        (void)EnsureDirectBundleAlias(home.value, cfAlias.c_str(),
+            relativeTarget.c_str(), bundleMetadata);
+    }
+    return namedError;
 }
 
 EnvironmentSelection CollectEnvironment(char *const environment[]) {

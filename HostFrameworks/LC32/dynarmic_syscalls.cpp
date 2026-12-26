@@ -41,6 +41,18 @@
 #ifndef ARM_VFP_STATE
 #define ARM_VFP_STATE 2
 #endif
+#ifndef ARM_EXCEPTION_STATE
+#define ARM_EXCEPTION_STATE 3
+#endif
+#ifndef PROTECTION_CLASS_A
+#define PROTECTION_CLASS_A 1
+#endif
+#ifndef PROTECTION_CLASS_B
+#define PROTECTION_CLASS_B 2
+#endif
+#ifndef PROTECTION_CLASS_C
+#define PROTECTION_CLASS_C 3
+#endif
 #ifndef SM_PRIVATE
 #define SM_PRIVATE 3
 #endif
@@ -4056,7 +4068,9 @@ guest_mach_msg_trap(u32 guest_msg,
                   request->flavor == ARM_THREAD_STATE32) &&
                  request->old_stateCnt >= 17) ||
                 (request->flavor == ARM_VFP_STATE &&
-                 request->old_stateCnt >= 65);
+                 request->old_stateCnt >= 65) ||
+                (request->flavor == ARM_EXCEPTION_STATE &&
+                 request->old_stateCnt >= 3);
             const bool validStateCount =
                 validStateRequest &&
                 request->old_stateCnt <=
@@ -4067,7 +4081,11 @@ guest_mach_msg_trap(u32 guest_msg,
                     ? static_cast<mach_msg_size_t>(
                         offsetof(ThreadGetStateReply32, old_state) +
                         65 * sizeof(reply->old_state[0]))
-                    : MinimumSuccessReplySize;
+                    : (request->flavor == ARM_EXCEPTION_STATE
+                        ? static_cast<mach_msg_size_t>(
+                            offsetof(ThreadGetStateReply32, old_state) +
+                            3 * sizeof(reply->old_state[0]))
+                        : MinimumSuccessReplySize);
             if (validStateCount && rcv_size < minReplySize) {
                 host_header->msgh_size = minReplySize;
                 result = MACH_RCV_TOO_LARGE;
@@ -4081,10 +4099,26 @@ guest_mach_msg_trap(u32 guest_msg,
             }
             if (validStateCount) {
                 stateCount = request->old_stateCnt;
-                kr = CopyGuestThreadState(
-                    host_header->msgh_request_port,
-                    request->flavor, request->old_stateCnt,
-                    reply->old_state, &stateCount);
+                if (request->flavor == ARM_EXCEPTION_STATE) {
+                    if (!IsGuestThreadPortAlive(
+                            host_header->msgh_request_port)) {
+                        kr = KERN_INVALID_ARGUMENT;
+                    } else {
+                        GuestThreadExceptionState excState = {};
+                        (void)GuestThreadGetExceptionState(
+                            host_header->msgh_request_port, &excState);
+                        reply->old_state[0] = excState.exception;
+                        reply->old_state[1] = excState.fsr;
+                        reply->old_state[2] = excState.far;
+                        stateCount = 3;
+                        kr = KERN_SUCCESS;
+                    }
+                } else {
+                    kr = CopyGuestThreadState(
+                        host_header->msgh_request_port,
+                        request->flavor, request->old_stateCnt,
+                        reply->old_state, &stateCount);
+                }
             }
             if (kr != KERN_SUCCESS) {
                 auto *error = reinterpret_cast<mig_reply_error_t *>(
@@ -4787,9 +4821,37 @@ guest_mach_msg_trap(u32 guest_msg,
                     request.count * sizeof(integer_t));
                 /* A synthetic guest port is not a kernel thread port.
                  * Retain the guest's hints without promoting the shared
-                 * emulator/UI pthread to a real-time scheduling policy. */
-                writeError(SetGuestThreadPolicy(request.Head.msgh_request_port,
-                    request.flavor, policy.data(), request.count));
+                 * emulator/UI pthread to a real-time scheduling policy.
+                 * On dedicated non-main native guest pthreads, forward raised
+                 * THREAD_PRECEDENCE_POLICY priority hints cleanly. */
+                const kern_return_t policyResult = SetGuestThreadPolicy(
+                    request.Head.msgh_request_port,
+                    request.flavor, policy.data(), request.count);
+                if (policyResult == KERN_SUCCESS &&
+                        NativeGuestThreadsEnabled() &&
+                        pthread_main_np() == 0 &&
+                        request.flavor == THREAD_PRECEDENCE_POLICY &&
+                        request.count >= 1 &&
+                        policy[0] > 0 &&
+                        IsCurrentGuestThreadPort(
+                            request.Head.msgh_request_port)) {
+                    int currentPolicy = SCHED_OTHER;
+                    struct sched_param param = {};
+                    if (pthread_getschedparam(
+                            pthread_self(), &currentPolicy, &param) == 0) {
+                        const int minPrio = sched_get_priority_min(currentPolicy);
+                        const int maxPrio = sched_get_priority_max(currentPolicy);
+                        const int requested = std::max(
+                            minPrio, std::min(maxPrio,
+                                param.sched_priority + static_cast<int>(policy[0])));
+                        if (requested > param.sched_priority) {
+                            param.sched_priority = requested;
+                            (void)pthread_setschedparam(
+                                pthread_self(), currentPolicy, &param);
+                        }
+                    }
+                }
+                writeError(policyResult);
                 break;
             }
 
@@ -7890,6 +7952,9 @@ int guest_open(int NR, u32 guest_path, int oflag, int mode) {
     }
     const bool openGuestAesDevice =
         strcmp(copied_path, "/dev/aes_0") == 0;
+    if (!openGuestAesDevice) {
+        (void)LC32ApplyBundleCoWAndCaseMatch(oflag, host_path);
+    }
     const char *openedHostPath = openGuestAesDevice
         ? "/dev/null" : host_path;
     int result = debugger_aware_host_wait(
@@ -7908,6 +7973,11 @@ int guest_open(int NR, u32 guest_path, int oflag, int mode) {
 
 int guest_open_dprotected_np(u32 guest_path, int oflag, int dpclass,
                              int dpflags, int mode) {
+    // Clamp strict foreground/first-unlock classes A/B -> C so files remain
+    // accessible across backgrounding and modern iOS sandboxes.
+    if (dpclass == PROTECTION_CLASS_A || dpclass == PROTECTION_CLASS_B) {
+        dpclass = PROTECTION_CLASS_C;
+    }
     (void)dpclass;
     (void)dpflags;
     return guest_open(
@@ -7934,6 +8004,9 @@ int guest_guarded_open_dprotected_np(u32 guest_path, u32 guest_guard,
                                      u32 guardflags, int oflag, int dpclass,
                                      int dpflags, int mode) {
     (void)guardflags;
+    if (dpclass == PROTECTION_CLASS_A || dpclass == PROTECTION_CLASS_B) {
+        dpclass = PROTECTION_CLASS_C;
+    }
     (void)dpclass;
     (void)dpflags;
     if (guest_guard != 0) {
@@ -8981,8 +9054,22 @@ int guest_fcntl(int fildes, int cmd, u32 guest_r2) {
             return result;
         }
         case F_GETPROTECTIONCLASS:
-        case F_SETPROTECTIONCLASS:
             return return_with_carry_direct(0, false);
+        case F_SETPROTECTIONCLASS: {
+            int dpclass = static_cast<int>(guest_r2);
+            if (dpclass == PROTECTION_CLASS_A ||
+                    dpclass == PROTECTION_CLASS_B) {
+                dpclass = PROTECTION_CLASS_C;
+            }
+            const int result = syscallRetCarry(
+                SYS_fcntl, fildes, cmd, dpclass, 0, 0, 0, 0);
+            if (threadHandle.cpsr->hasCarry() &&
+                    (result == EINVAL || result == ENOTSUP ||
+                     result == EOPNOTSUPP || result == ENOSYS)) {
+                return return_with_carry_direct(0, false);
+            }
+            return result;
+        }
         case F_ADDFILESIGS:
         case F_ADDFILESIGS_RETURN:
         {
