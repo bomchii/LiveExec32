@@ -96,6 +96,7 @@ LiveExec32Shared_CFLAGS = \
 	-include "$(LC32_GUEST_OVERRIDE_HEADER)"
 LiveExec32Shared_CCFLAGS = -std=c++17
 arm64_outline_atomics.c_CFLAGS = -mno-outline-atomics -fno-lto
+dynarmic_native_jit.cpp_CFLAGS = -Wno-module-import-in-extern-c
 jit_translations.mm_CFLAGS = -fobjc-arc
 ../Metal/Metal.mm_CFLAGS = -fobjc-arc
 crash_exception.mm_CFLAGS = -fobjc-arc
