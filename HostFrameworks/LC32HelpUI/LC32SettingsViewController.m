@@ -128,6 +128,8 @@ static NSArray<LC32SettingSpec *> *LC32SwitchSpecs(void) {
                                      label:@"Filter Stationary Touches"],
             [LC32SettingSpec switchWithKey:@"LC32_TILT_FROM_GAMEPAD"
                                      label:@"Map Gamepad Stick to Tilt"],
+            [LC32SettingSpec switchWithKey:@"LC32_AOT"
+                                     label:@"Enable Signed AOT Module"],
         ];
     });
     return specs;
@@ -686,7 +688,7 @@ static NSString *LC32VersionString(void) {
                 content.secondaryText = @"Enabled";
                 content.imageProperties.tintColor = UIColor.systemGreenColor;
             } else {
-                content.secondaryText = @"Disabled (Auto No-JIT Ready)";
+                content.secondaryText = @"Disabled (No-JIT + AOT Ready)";
                 content.imageProperties.tintColor = UIColor.systemOrangeColor;
             }
             break;

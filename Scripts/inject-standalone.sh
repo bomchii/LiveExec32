@@ -4,20 +4,30 @@ set -euo pipefail
 export LC_ALL=C
 
 usage() {
-    echo "Usage: $0 [--output OUTPUT.app|OUTPUT.ipa] GAME.app|GAME.ipa LiveExec32.app|LiveExec32.ipa"
+    echo "Usage: $0 [--output OUTPUT.app|OUTPUT.ipa] [--aot [--aot-max-blocks N]] GAME.app|GAME.ipa LiveExec32.app|LiveExec32.ipa"
     echo "Output uses the input game format; signing, JIT enablement and installation are separate."
     echo "Without --output, replaces the input and keeps INPUT.lc32-backup (must not exist)."
+    echo "With --aot, compiles an offline LC32AotCode.framework for no-JIT execution."
 }
 fail() { echo "inject-standalone: $*" >&2; exit 1; }
 
 output=
 in_place=0
+enable_aot=0
+aot_max_blocks=8192
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --output)
             [[ $# -ge 2 && -n "$2" && -z "$output" ]] || { usage >&2; exit 2; }
             output=$2; shift 2 ;;
         --in-place) in_place=1; shift ;;
+        --aot) enable_aot=1; shift ;;
+        --aot-max-blocks)
+            [[ $# -ge 2 && -n "$2" ]] || { usage >&2; exit 2; }
+            case "$2" in
+                *[!0-9]*|0) fail "--aot-max-blocks must be a positive integer" ;;
+            esac
+            aot_max_blocks=$2; shift 2 ;;
         --help|-h) usage; exit 0 ;;
         --) shift; break ;;
         -*) usage >&2; exit 2 ;;
@@ -145,6 +155,10 @@ for entry in "$runtime/Frameworks/"*; do
     [[ ! -e "$game/Frameworks/$name" && ! -L "$game/Frameworks/$name" ]] ||
         fail "framework collision: $name"
 done
+if [[ $enable_aot -eq 1 ]]; then
+    [[ ! -e "$game/Frameworks/LC32AotCode.framework" && ! -L "$game/Frameworks/LC32AotCode.framework" ]] ||
+        fail "framework collision: LC32AotCode.framework"
+fi
 
 # Reuse the jailbreak injector's validated Mach-O parser, SDK preservation,
 # entitlement merge and atomic executable replacement instead of a second lipo implementation.
@@ -175,9 +189,26 @@ for fw in "$staged/Frameworks/"*.framework; do
     fi
 done
 
+aot_framework=
+if [[ $enable_aot -eq 1 ]]; then
+    exec_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$staged/Info.plist" 2>/dev/null) ||
+        fail "missing CFBundleExecutable in game Info.plist"
+    game_exec="$staged/$exec_name"
+    [[ -f "$game_exec" && ! -L "$game_exec" ]] || fail "missing game executable: $exec_name"
+    aot_framework="$work/LC32AotCode.framework"
+    echo "inject-standalone: building AOT framework (max-blocks=$aot_max_blocks)..."
+    bash "$repo/Scripts/build-aot-framework.sh" \
+        --input "$game_exec" \
+        --out "$aot_framework" \
+        --max-blocks "$aot_max_blocks"
+fi
+
 "$work/inject" "$staged" "$runtime"
 mkdir -p "$staged/Frameworks"
 rsync -aH "$runtime/Frameworks/" "$staged/Frameworks/"
+if [[ -n "$aot_framework" ]]; then
+    rsync -aH "$aot_framework" "$staged/Frameworks/"
+fi
 rsync -aH "$runtime/RootFS/" "$staged/RootFS/"
 # Existing resource seals no longer describe this bundle. Do not alter the
 # preserved ARM32 slice or pretend the injector's arm64 ad-hoc signature signs the app.
@@ -197,5 +228,6 @@ mv -n -- "$staged" "$output"
 [[ ! -e "$staged" ]] || fail "output was not published"
 echo "Prepared: $output"
 [[ -z "$backup" ]] || echo "Original backup: $backup"
-echo "Re-sign the complete bundle and provide JIT before launching on a compatible iOS version."
+[[ -z "$aot_framework" ]] || echo "Embedded AOT framework: LC32AotCode.framework (toggle at runtime with LC32_AOT=1|0)"
+echo "Re-sign the complete bundle and provide JIT before launching on a compatible iOS version (or run in no-JIT interpreter/AOT mode)."
 echo "Note: free Apple ID signing strips com.apple.developer.kernel.increased-memory-limit; if heavy games Jetsam-crash, try LC32_MEMORY_LIMIT_MB=512."

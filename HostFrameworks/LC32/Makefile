@@ -62,7 +62,7 @@ endif
 
 LiveExec32Shared_FILES = \
 	arm64_outline_atomics.c \
-	lc32_profile.cpp jit_launch.cpp jit_snapshot.cpp jit_translations.mm \
+	lc32_profile.cpp jit_launch.cpp jit_snapshot.cpp jit_translations.mm aot_loader.cpp \
 	LiveExec32Shared.cpp guest_bootstrap.cpp debugger_server.cpp \
 	crash_exception.mm guest_dispatch.mm guest_timer_queue.cpp guest_timers.cpp guest_yield_backoff.cpp \
 	arm_dynarmic_cp15.cpp dynarmic.cpp dynarmic_syscalls.cpp \

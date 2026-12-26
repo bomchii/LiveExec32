@@ -1,4 +1,5 @@
 #include "dynarmic_internal.h"
+#include "aot_loader.h"
 #include "darwin_file_syscalls.h"
 #include "guest_dispatch.h"
 #include "guest_timers.h"
@@ -466,6 +467,8 @@ bool Dynarmic_nativeInitialize() {
 
         auto configureInterpreterFallback = [&]() {
             config.use_interpreter = true;
+            config.aot_module = LC32AotGetActiveModule();
+            config.aot_image_base = LC32AotGetActiveImageBase();
             config.code_slab.reset();
             config.code_slab_max_bytes = 0;
             config.translation_cache = nullptr;
@@ -496,6 +499,8 @@ bool Dynarmic_nativeInitialize() {
             }
         } else {
             gInterpreterModeActive.store(false, std::memory_order_release);
+            config.aot_module = nullptr;
+            config.aot_image_base = 0;
             LC32Translations::StartStartup(config, NativeGuestThreadsEnabled());
             startedTranslations = true;
             config.skip_constant_memory_reads = (config.translation_cache != nullptr);

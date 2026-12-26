@@ -1,5 +1,6 @@
 
 #include "dynarmic_internal.h"
+#include "aot_loader.h"
 #include "jit_launch.h"
 #include "jit_translations.h"
 
@@ -1177,6 +1178,8 @@ static bool BuildNativeGuestJitParts(
         config.check_halt_on_memory_access = true;
         config.define_unpredictable_behaviour = true;
         config.use_interpreter = true;
+        config.aot_module = LC32AotGetActiveModule();
+        config.aot_image_base = LC32AotGetActiveImageBase();
         config.skip_constant_memory_reads = false;
         config.code_slab.reset();
         config.code_slab_max_bytes = 0;

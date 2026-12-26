@@ -50,6 +50,29 @@ uses the bundled RootFS and the app's own data container. IPA repacking keeps
 the original archive's other files, Unix permissions, and symbolic links;
 hard links become separate files in the ZIP archive.
 
+## No-JIT execution and optional offline AOT
+
+Standalone apps can also run without JIT (for example on jailed iOS 15–27
+without StikDebug):
+
+- **Automatic IR interpreter:** When JIT is unavailable, LiveExec32 falls back
+  to the built-in A32 IR interpreter automatically. Control mode selection with:
+  - `LC32_EXECUTION_MODE=auto|jit|interpreter` (default: `auto`)
+  - `LC32_NO_JIT=1` (forces interpreter mode, equivalent to
+    `LC32_EXECUTION_MODE=interpreter`)
+- **Optional Mac-side static AOT (`--aot`):** For faster no-JIT execution, pass
+  `--aot` (and optionally `--aot-max-blocks <N>`, default `8192`) to
+  `Scripts/inject-standalone.sh`. This runs `Scripts/build-aot-framework.sh`
+  (requiring `cmake`, `ldid`, and `External/dynarmic`), compiles lifted ARM32
+  basic blocks ahead of time into `LC32AotCode.framework`, and embeds it under
+  `<app>/Frameworks/`. At runtime, toggle AOT usage with `LC32_AOT=1|0`.
+
+```bash
+bash Scripts/inject-standalone.sh --aot --aot-max-blocks 8192 \
+    --output "/path/to/Standalone.ipa" \
+    "/path/to/Game.ipa" ".theos/obj/LiveExec32.app"
+```
+
 ## Signing and limitations
 
 Re-sign the **complete modified bundle**, including embedded native frameworks,

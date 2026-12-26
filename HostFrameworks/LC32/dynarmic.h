@@ -17,6 +17,7 @@
 #include "LC32BlockBridgeABI.h"
 #include "LC32FoundationBridgeABI.h"
 #include "LC32ObjCBridgeABI.h"
+#include "aot_loader.h"
 #include "filesystem.h"
 #include "32bit.h"
 

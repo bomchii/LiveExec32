@@ -37,6 +37,7 @@
 #include <utility>
 #include <vector>
 #include "LiveExec32Shared.h"
+#include "aot_loader.h"
 #include "dynarmic.h"
 #include "arm_dynarmic_cp15.h"
 #include "debugger_server.h"
@@ -1880,6 +1881,7 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
         LC32ReadBundleIdentifierFromExecPath(preExecPath);
     LC32Launch::Begin(launchStart, preGuestHome, preBundleID, preExecPath);
     LC32Translations::Configure(preGuestHome, preBundleID, preExecPath);
+    (void)LC32AotTryLoadFromExecutablePath(preExecPath);
 
     // initialize page table, callback, Jit objects, paths
     if (!Dynarmic_nativeInitialize()) {
@@ -1985,6 +1987,13 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     LC32ApplyEnvFileIfPresent(
         "/private/var/idroid/lc32-env/global.env", &envFileKeys);
     LC32ApplyBuiltInBundleQuirks(bundleID);
+    if (const char *aotEnv = getenv("LC32_AOT")) {
+        if (strcmp(aotEnv, "0") == 0 ||
+                strcasecmp(aotEnv, "false") == 0 ||
+                strcasecmp(aotEnv, "no") == 0) {
+            LC32AotReset();
+        }
+    }
 
     extern std::string LC32MaybeCreateShortHomeAlias(
         const std::string &configuredHome);
@@ -2006,6 +2015,7 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
      * meaningful value for early binaries rather than "not initialized". */
     guestExecutableSDKVersion = 0;
     u32 execAddr = Dynarmic_map_file(false, 0x11000000, execPath);
+    (void)LC32AotVerifyMappedBase(execAddr);
     // Bundle discovery also needs the legacy HOME alias in LiveContainer,
     // independently of the host SDK or UIKit's native compatibility mode.
     int legacyLayoutError = LC32GuestBootstrap::EnsureLegacyBundleLayout(
@@ -2259,7 +2269,8 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
             "LC32_METAL",
             "LC32_JIT_TRANSLATIONS",
             "LC32_EXECUTION_MODE",
-            "LC32_NO_JIT" }) {
+            "LC32_NO_JIT",
+            "LC32_AOT" }) {
         forwardHostVarToGuest(name);
     }
     if (const char *posixLocale = getenv("LC32_FORCE_POSIX_LOCALE")) {
