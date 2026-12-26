@@ -11,10 +11,10 @@ index fe7e03d..0c2125b 100644
          interface/A32/config.h
          interface/A32/translation_cache.h
 diff --git a/src/dynarmic/backend/arm64/a32_ir_interpreter.cpp b/src/dynarmic/backend/arm64/a32_ir_interpreter.cpp
-index 2f40178..ba25bb1 100644
+index 4e7ffb6..f39adf2 100644
 --- a/src/dynarmic/backend/arm64/a32_ir_interpreter.cpp
 +++ b/src/dynarmic/backend/arm64/a32_ir_interpreter.cpp
-@@ -383,11 +383,38 @@
+@@ -387,11 +387,38 @@ inline bool CheckMemoryAbort(const A32::UserConfig& conf, volatile u32* halt_rea
      return true;
  }
  
@@ -54,7 +54,7 @@ index 2f40178..ba25bb1 100644
      slots.resize(256);
      aux.resize(256);
  }
-@@ -403,12 +430,19 @@
+@@ -407,12 +434,19 @@ void A32IRInterpreter::EnsureSlots(u32 num_slots) {
  
  void A32IRInterpreter::ClearCache() {
      ++cache_epoch;
@@ -74,12 +74,10 @@ index 2f40178..ba25bb1 100644
      const auto locs = block_ranges.InvalidateRanges(ranges);
      if (locs.empty()) {
          return;
-@@ -418,6 +452,609 @@
-     for (const auto& loc : locs) {
-         block_cache.erase(loc.Value());
+@@ -424,6 +458,609 @@ void A32IRInterpreter::InvalidateCacheRanges(const boost::icl::interval_set<u32>
      }
-+}
-+
+ }
+ 
 +void A32IRInterpreter::FlushAotTicks() {
 +    if (active_aot_ctx && conf.enable_cycle_counting && active_aot_ctx->ticks_executed != 0) {
 +        conf.callbacks->AddTicks(active_aot_ctx->ticks_executed);
@@ -681,31 +679,33 @@ index 2f40178..ba25bb1 100644
 +        return AotRunResult::Halt;
 +    }
 +    return AotRunResult::Fallback;
- }
- 
- HaltReason A32IRInterpreter::TakeHaltReason() {
-@@ -847,6 +1484,15 @@
- 
-     if (cycle_counting && ticks_remaining <= 0 && !single_step) {
-         return HaltReason::None;
-+    }
++}
 +
+ HaltReason A32IRInterpreter::TakeHaltReason() {
+ #ifdef _MSC_VER
+     const u32 hr = static_cast<u32>(_InterlockedExchange(reinterpret_cast<volatile long*>(halt_reason), 0));
+@@ -853,6 +1490,15 @@ HaltReason A32IRInterpreter::ExecuteLoop(A32JitState& state, bool single_step) {
+         return HaltReason{};
+     }
+ 
 +    ScopedValue<A32JitState*> state_guard{active_state, &state};
 +
 +    if (!single_step && aot_enabled && !aot_fully_invalidated) {
-+        HaltReason aot_halt = HaltReason::None;
++        HaltReason aot_halt = HaltReason{};
 +        if (RunAotChain(state, cycle_counting, ticks_remaining, cycles_to_run, aot_halt) == AotRunResult::Halt) {
 +            return aot_halt;
 +        }
-     }
- 
++    }
++
      const bool use_block_linking = conf.HasOptimization(OptimizationFlag::BlockLinking) && !single_step;
-@@ -3234,6 +3880,17 @@
+     const bool use_rsb = conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && !single_step;
+ 
+@@ -3238,6 +3884,17 @@ HaltReason A32IRInterpreter::ExecuteLoop(A32JitState& state, bool single_step) {
                      flush_ticks();
                      return TakeHaltReason();
                  }
 +                if (aot_enabled && !aot_fully_invalidated) {
-+                    HaltReason aot_halt = HaltReason::None;
++                    HaltReason aot_halt = HaltReason{};
 +                    const AotRunResult aot_res = RunAotChain(state, cycle_counting, ticks_remaining, cycles_to_run, aot_halt);
 +                    if (aot_res == AotRunResult::Halt) {
 +                        return aot_halt;
@@ -718,12 +718,12 @@ index 2f40178..ba25bb1 100644
                  const IR::LocationDescriptor next_desc = state.GetLocationDescriptor();
                  if (use_rsb) {
                      auto& rsb_entry = rsb[rsb_ptr];
-@@ -3268,6 +3925,12 @@
+@@ -3272,6 +3929,12 @@ HaltReason A32IRInterpreter::ExecuteLoop(A32JitState& state, bool single_step) {
                      flush_ticks();
                      return TakeHaltReason();
                  }
 +                if (aot_enabled && !aot_fully_invalidated) {
-+                    HaltReason aot_halt = HaltReason::None;
++                    HaltReason aot_halt = HaltReason{};
 +                    if (RunAotChain(state, cycle_counting, ticks_remaining, cycles_to_run, aot_halt) == AotRunResult::Halt) {
 +                        return aot_halt;
 +                    }
@@ -732,10 +732,10 @@ index 2f40178..ba25bb1 100644
                  break;
              }
 diff --git a/src/dynarmic/backend/arm64/a32_ir_interpreter.h b/src/dynarmic/backend/arm64/a32_ir_interpreter.h
-index 0f3c01d..3a75a68 100644
+index a69bf55..f7c9cd5 100644
 --- a/src/dynarmic/backend/arm64/a32_ir_interpreter.h
 +++ b/src/dynarmic/backend/arm64/a32_ir_interpreter.h
-@@ -168,6 +168,8 @@
+@@ -168,6 +168,8 @@ public:
  private:
      static constexpr size_t L1_CACHE_SIZE = 16384;
      static constexpr size_t L1_CACHE_MASK = L1_CACHE_SIZE - 1;
@@ -744,12 +744,10 @@ index 0f3c01d..3a75a68 100644
      static constexpr size_t RSB_SIZE = 16;
      static constexpr size_t RSB_MASK = RSB_SIZE - 1;
  
-@@ -175,6 +177,18 @@
-         u64 desc = ~u64{0};
-         u64 epoch = 0;
+@@ -177,6 +179,18 @@ private:
          InterpBlock* block = nullptr;
-+    };
-+
+     };
+ 
 +    struct AotL1Entry {
 +        u32 key = ~u32{0};
 +        u64 epoch = 0;
@@ -760,22 +758,24 @@ index 0f3c01d..3a75a68 100644
 +        Miss,
 +        Fallback,
 +        Halt,
-     };
- 
++    };
++
      struct RSBEntry {
-@@ -187,6 +201,11 @@
-     InterpBlock* GetOrCompileBlock(IR::LocationDescriptor descriptor);
+         u64 desc = ~u64{0};
+         u64 epoch = 0;
+@@ -188,6 +202,11 @@ private:
      std::unique_ptr<InterpBlock> CompileBlock(IR::LocationDescriptor descriptor);
      HaltReason ExecuteLoop(A32JitState& state, bool single_step);
-+
+ 
 +    LC32AotBlockFn LookupAotBlock(u32 pc_and_thumb);
 +    AotRunResult RunAotChain(A32JitState& state, bool cycle_counting, s64& ticks_remaining, u64& cycles_to_run, HaltReason& out_halt);
 +    void FlushAotTicks();
 +    void ReloadAotTicks();
- 
++
      void EnsureSlots(u32 num_slots);
      u32 LowerTerminal(const IR::Terminal& term, std::vector<InterpTermNode>& out);
-@@ -201,8 +220,45 @@
+ 
+@@ -201,9 +220,46 @@ private:
      void WriteMem32(u32 vaddr, u32 value) const;
      void WriteMem64(u32 vaddr, u64 value) const;
  
@@ -810,7 +810,7 @@ index 0f3c01d..3a75a68 100644
 +
      const A32::UserConfig conf;
      volatile u32* halt_reason = nullptr;
-+
+ 
 +    bool aot_enabled = false;
 +    bool aot_fully_invalidated = false;
 +    u64 aot_epoch = 1;
@@ -818,12 +818,13 @@ index 0f3c01d..3a75a68 100644
 +    boost::icl::interval_set<u32> aot_invalidated_ranges;
 +    A32JitState* active_state = nullptr;
 +    LC32AotContext* active_aot_ctx = nullptr;
- 
++
      u64 cache_epoch = 1;
      std::array<L1Entry, L1_CACHE_SIZE> l1_cache{};
+     std::unordered_map<u64, std::unique_ptr<InterpBlock>> block_cache;
 diff --git a/src/dynarmic/interface/A32/aot_runtime.h b/src/dynarmic/interface/A32/aot_runtime.h
 new file mode 100644
-index 0000000..10c729a
+index 0000000..260e4c0
 --- /dev/null
 +++ b/src/dynarmic/interface/A32/aot_runtime.h
 @@ -0,0 +1,130 @@
@@ -958,7 +959,7 @@ index 0000000..10c729a
 +
 +#endif /* DYNARMIC_INTERFACE_A32_AOT_RUNTIME_H */
 diff --git a/src/dynarmic/interface/A32/config.h b/src/dynarmic/interface/A32/config.h
-index 413e761..bd768e3 100644
+index 413e761..1b02640 100644
 --- a/src/dynarmic/interface/A32/config.h
 +++ b/src/dynarmic/interface/A32/config.h
 @@ -12,6 +12,7 @@
