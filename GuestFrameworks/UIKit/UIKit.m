@@ -1305,7 +1305,7 @@ void UIGraphicsBeginPDFPageWithInfo(CGRect bounds, NSDictionary *pageInfo) {
         [LC32UIGraphicsPDFContextStack(NO) lastObject];
     if(!state || !state.context) return;
     if(state.pageOpen) {
-        CGPDFContextEndPDFPage(state.context);
+        CGPDFContextEndPage(state.context);
         state.pageOpen = NO;
     }
     const CGRect mediaBox = CGRectIsEmpty(bounds) ? state.bounds : bounds;
@@ -1319,7 +1319,7 @@ void UIGraphicsBeginPDFPageWithInfo(CGRect bounds, NSDictionary *pageInfo) {
                                          length:sizeof(mediaBox)];
         [merged setObject:boxData forKey:mediaBoxKey];
     }
-    CGPDFContextBeginPDFPage(state.context,
+    CGPDFContextBeginPage(state.context,
         (__bridge CFDictionaryRef)merged);
     state.pageOpen = YES;
 }
@@ -1336,7 +1336,7 @@ void UIGraphicsEndPDFContext(void) {
     LC32UIGraphicsPDFContextState *state = [stack lastObject];
     if(!state) return;
     if(state.pageOpen && state.context) {
-        CGPDFContextEndPDFPage(state.context);
+        CGPDFContextEndPage(state.context);
         state.pageOpen = NO;
     }
     if(state.context) {

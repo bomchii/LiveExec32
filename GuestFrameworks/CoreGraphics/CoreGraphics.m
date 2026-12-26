@@ -2660,13 +2660,13 @@ CGContextRef CGPDFContextCreateWithURL(CFURLRef url, const CGRect *mediaBox,
         LC32_CG_HOST(auxiliaryInfo));
 }
 
-void CGPDFContextBeginPDFPage(CGContextRef context, CFDictionaryRef pageInfo) {
+void CGPDFContextBeginPage(CGContextRef context, CFDictionaryRef pageInfo) {
     if(!context) return;
     LC32_CG_CALL(LC32CoreGraphicsOpPDFContextBeginPDFPage,
         LC32_CG_HOST(context), LC32_CG_HOST(pageInfo));
 }
 
-void CGPDFContextEndPDFPage(CGContextRef context) {
+void CGPDFContextEndPage(CGContextRef context) {
     if(!context) return;
     LC32_CG_CALL(LC32CoreGraphicsOpPDFContextEndPDFPage,
         LC32_CG_HOST(context));

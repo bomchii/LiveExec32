@@ -4277,7 +4277,7 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
                 return 0;
             }
             CFDictionaryRef translated = TranslatePDFPageInfoRects(pageInfo);
-            CGPDFContextBeginPDFPage(context,
+            CGPDFContextBeginPage(context,
                 translated ? translated : pageInfo);
             if(translated) CFRelease(translated);
             return 1;
@@ -4286,7 +4286,7 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             if(!RequireCoreGraphicsSlots(call, 1)) return 0;
             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
             if(!context) return 0;
-            CGPDFContextEndPDFPage(context);
+            CGPDFContextEndPage(context);
             return 1;
         }
         case LC32CoreGraphicsOpPDFContextClose: {
