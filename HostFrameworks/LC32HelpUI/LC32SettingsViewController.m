@@ -168,6 +168,9 @@ static NSArray<LC32SettingSpec *> *LC32PickerSpecs(void) {
             [LC32SettingSpec pickerWithKey:@"LC32_JIT_TRANSLATIONS"
                                      label:@"JIT Translation Cache"
                                    options:@[@"shared", @"disk", @"off"]],
+            [LC32SettingSpec pickerWithKey:@"LC32_EXECUTION_MODE"
+                                     label:@"CPU Execution Mode"
+                                   options:@[@"auto", @"jit", @"interpreter"]],
         ];
     });
     return specs;
@@ -683,8 +686,8 @@ static NSString *LC32VersionString(void) {
                 content.secondaryText = @"Enabled";
                 content.imageProperties.tintColor = UIColor.systemGreenColor;
             } else {
-                content.secondaryText = @"Disabled";
-                content.imageProperties.tintColor = UIColor.systemRedColor;
+                content.secondaryText = @"Disabled (Auto No-JIT Ready)";
+                content.imageProperties.tintColor = UIColor.systemOrangeColor;
             }
             break;
         case LC32StatusRowRootFS:

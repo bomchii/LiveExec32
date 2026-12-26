@@ -6,7 +6,9 @@
 #include "jit_translations.h"
 #include "lc32_profile.h"
 
+#include <new>
 #include <setjmp.h>
+#include <strings.h>
 
 extern bool LC32CurrentThreadInGuestVmEpoch();
 
@@ -147,7 +149,15 @@ Dynarmic::A32::Jit *ConstructJitWithSigtrapGuard(
     if (installed) {
         gJitCtorTrapActive = 1;
     }
-    jit = new Dynarmic::A32::Jit(config);
+    try {
+        jit = new Dynarmic::A32::Jit(config);
+    } catch (...) {
+        if (installed) {
+            gJitCtorTrapActive = 0;
+            sigaction(SIGTRAP, &prev, nullptr);
+        }
+        throw;
+    }
     if (installed) {
         gJitCtorTrapActive = 0;
         sigaction(SIGTRAP, &prev, nullptr);
@@ -155,11 +165,54 @@ Dynarmic::A32::Jit *ConstructJitWithSigtrapGuard(
     return jit;
 }
 
+std::atomic<bool> gInterpreterModeActive{false};
+
+enum class ExecutionMode {
+    Auto,
+    Jit,
+    Interpreter,
+};
+
+bool IsTruthyEnvFlag(const char *value) {
+    if (value == nullptr || value[0] == '\0') {
+        return false;
+    }
+    return strcmp(value, "0") != 0 &&
+        strcasecmp(value, "false") != 0 &&
+        strcasecmp(value, "no") != 0 &&
+        strcasecmp(value, "off") != 0;
+}
+
+ExecutionMode ResolveExecutionMode() {
+    if (IsTruthyEnvFlag(getenv("LC32_NO_JIT"))) {
+        return ExecutionMode::Interpreter;
+    }
+    const char *mode = getenv("LC32_EXECUTION_MODE");
+    if (mode == nullptr || mode[0] == '\0' ||
+            strcasecmp(mode, "auto") == 0) {
+        return ExecutionMode::Auto;
+    }
+    if (strcasecmp(mode, "jit") == 0) {
+        return ExecutionMode::Jit;
+    }
+    if (strcasecmp(mode, "interpreter") == 0) {
+        return ExecutionMode::Interpreter;
+    }
+    fprintf(stderr,
+        "LC32: WARNING: unrecognized LC32_EXECUTION_MODE='%s', defaulting to 'auto'\n",
+        mode);
+    return ExecutionMode::Auto;
+}
+
 } // namespace
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+bool LC32IsInterpreterModeActive(void) {
+    return gInterpreterModeActive.load(std::memory_order_acquire);
+}
 
 void Dynarmic_register_direct_mapping_epoch_addr(u32 guestAddr) {
     if (guestAddr == 0 || (guestAddr & 3u) != 0) {
@@ -309,10 +362,13 @@ bool Dynarmic_nativeInitialize() {
         false, std::memory_order_release);
     guestProcessExitCode.store(
         0, std::memory_order_release);
+    gInterpreterModeActive.store(
+        false, std::memory_order_release);
 #ifdef LC32_GUEST_MEMORY_WATCH_ADDRESS
     ConfigureGuestMemoryWatch();
 #endif
-    if (!LC32IsJitAvailable()) {
+    const ExecutionMode execMode = ResolveExecutionMode();
+    if (!LC32IsJitAvailable() && execMode == ExecutionMode::Jit) {
         fprintf(stderr,
             "LC32: WARNING: JIT entitlement/debug state unavailable "
             "(CS_DEBUGGED / P_TRACED not set). On iOS 26+ TXM devices, "
@@ -404,19 +460,108 @@ bool Dynarmic_nativeInitialize() {
         }
 
         sharedHandle.cb = callbacks;
-        LC32Translations::StartStartup(config, NativeGuestThreadsEnabled());
-        config.skip_constant_memory_reads = (config.translation_cache != nullptr);
-        LC32Launch::Mark("main-jit-start");
-        ApplyMainGuestJitCacheSize(config);
-        bool jitTrapped = false;
-        threadHandle.jit = ConstructJitWithSigtrapGuard(config, &jitTrapped);
-        if (jitTrapped || threadHandle.jit == nullptr) {
+        const bool wantInterpreter =
+            (execMode == ExecutionMode::Interpreter) ||
+            (execMode == ExecutionMode::Auto && !LC32IsJitAvailable());
+
+        auto configureInterpreterFallback = [&]() {
+            config.use_interpreter = true;
+            config.code_slab.reset();
+            config.code_slab_max_bytes = 0;
+            config.translation_cache = nullptr;
+            config.compact_code_cache = false;
+            config.code_cache_max_size = 0;
+            config.prepare_code_cache_growth = nullptr;
+            config.report_code_cache_usage = nullptr;
+            config.skip_constant_memory_reads = false;
+        };
+
+        bool startedTranslations = false;
+        bool appliedMainJitCache = false;
+        if (wantInterpreter) {
+            gInterpreterModeActive.store(true, std::memory_order_release);
+            configureInterpreterFallback();
             fprintf(stderr,
-                "LC32: FATAL: Dynarmic JIT initialization trapped on SIGTRAP "
-                "(likely brk #0xf00d on iOS 26+ TXM without StikDebug JIT enabled).\n"
-                "LC32: Please attach StikDebug or enable JIT and relaunch.\n");
-            SetPendingGuestCrashMessage(
-                "JIT unavailable: SIGTRAP during Dynarmic initialization (enable JIT via StikDebug)");
+                "LC32: starting clean-room A32 IR Interpreter (No-JIT mode)\n");
+            LC32Launch::Mark("main-interpreter-start");
+            try {
+                threadHandle.jit = new Dynarmic::A32::Jit(config);
+            } catch (const std::exception &e) {
+                fprintf(stderr,
+                    "LC32: FATAL: A32 IR Interpreter initialization failed: %s\n",
+                    e.what());
+                SetPendingGuestCrashMessage(
+                    "A32 IR Interpreter initialization failed: %s", e.what());
+                threadHandle.jit = nullptr;
+            }
+        } else {
+            gInterpreterModeActive.store(false, std::memory_order_release);
+            LC32Translations::StartStartup(config, NativeGuestThreadsEnabled());
+            startedTranslations = true;
+            config.skip_constant_memory_reads = (config.translation_cache != nullptr);
+            LC32Launch::Mark("main-jit-start");
+            ApplyMainGuestJitCacheSize(config);
+            appliedMainJitCache = true;
+            bool jitTrapped = false;
+            bool jitException = false;
+            try {
+                threadHandle.jit = ConstructJitWithSigtrapGuard(config, &jitTrapped);
+            } catch (const std::bad_alloc &e) {
+                fprintf(stderr,
+                    "LC32: Dynarmic JIT initialization threw std::bad_alloc: %s\n",
+                    e.what());
+                jitException = true;
+                threadHandle.jit = nullptr;
+            } catch (const std::exception &e) {
+                fprintf(stderr,
+                    "LC32: Dynarmic JIT initialization threw exception: %s\n",
+                    e.what());
+                jitException = true;
+                threadHandle.jit = nullptr;
+            }
+            if ((jitTrapped || jitException || threadHandle.jit == nullptr) &&
+                    execMode == ExecutionMode::Auto) {
+                fprintf(stderr,
+                    "LC32: JIT unavailable; automatically falling back to clean-room A32 IR Interpreter (No-JIT mode)\n");
+                gInterpreterModeActive.store(true, std::memory_order_release);
+                if (startedTranslations) {
+                    LC32Translations::FinishStartup();
+                }
+                if (appliedMainJitCache) {
+                    ResetSharedNativeGuestJitSlabs();
+                }
+                configureInterpreterFallback();
+                LC32Launch::Mark("main-interpreter-start");
+                try {
+                    threadHandle.jit = new Dynarmic::A32::Jit(config);
+                } catch (const std::exception &e) {
+                    fprintf(stderr,
+                        "LC32: FATAL: A32 IR Interpreter fallback initialization failed: %s\n",
+                        e.what());
+                    SetPendingGuestCrashMessage(
+                        "A32 IR Interpreter fallback initialization failed: %s",
+                        e.what());
+                    threadHandle.jit = nullptr;
+                }
+            } else if (jitTrapped || jitException || threadHandle.jit == nullptr) {
+                fprintf(stderr,
+                    "LC32: FATAL: Dynarmic JIT initialization trapped on SIGTRAP "
+                    "(likely brk #0xf00d on iOS 26+ TXM without StikDebug JIT enabled).\n"
+                    "LC32: Please attach StikDebug or enable JIT and relaunch.\n");
+                SetPendingGuestCrashMessage(
+                    jitException
+                        ? "JIT unavailable: exception during Dynarmic initialization (enable JIT via StikDebug)"
+                        : "JIT unavailable: SIGTRAP during Dynarmic initialization (enable JIT via StikDebug)");
+            }
+        }
+        if (threadHandle.jit == nullptr) {
+            if (startedTranslations) {
+                LC32Translations::FinishStartup();
+            }
+            if (appliedMainJitCache) {
+                ResetSharedNativeGuestJitSlabs();
+            }
+            gInterpreterModeActive.store(false, std::memory_order_release);
             if (sharedHandle.page_table != nullptr) {
                 (void)munmap(
                     sharedHandle.page_table,
@@ -456,7 +601,9 @@ bool Dynarmic_nativeInitialize() {
 
 void Dynarmic_finishStartup() {
     LC32Translations::FinishStartup();
-    StartJit26TracedMonitorIfNeeded();
+    if (!LC32IsInterpreterModeActive()) {
+        StartJit26TracedMonitorIfNeeded();
+    }
 }
 
 static void ReleaseMemoryBackingReference(
@@ -689,6 +836,8 @@ void Dynarmic_nativeDestroy() {
         false, std::memory_order_release);
     guestProcessExitCode.store(
         0, std::memory_order_release);
+    gInterpreterModeActive.store(
+        false, std::memory_order_release);
 
     {
         std::lock_guard<std::mutex> lock(

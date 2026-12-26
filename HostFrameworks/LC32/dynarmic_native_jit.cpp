@@ -499,6 +499,9 @@ static void *RunJit26TracedMonitor(void *) {
 }
 
 void StartJit26TracedMonitorIfNeeded() {
+    if (LC32IsInterpreterModeActive()) {
+        return;
+    }
     if (!NativeGuestJitsNeedDebuggerPrepare() && !LC32Launch::Active() &&
             !LC32Launch::Measuring() && !LC32Translations::Active()) {
         return;
@@ -723,6 +726,9 @@ static size_t InitialWorkerCacheSizeForId(
 }
 
 void ApplyMainGuestJitCacheSize(Dynarmic::A32::UserConfig &config) {
+    if (LC32IsInterpreterModeActive()) {
+        return;
+    }
     if (NativeGuestJitSlabEnabled()) {
         if (LC32Launch::Configure(NativeGuestJitsNeedDebuggerPrepare(), true, /*allowAllGames=*/true)) {
             config.report_code_cache_usage = LC32Launch::Observe;
@@ -842,6 +848,9 @@ static long SpareJitCacheTarget(size_t size) {
 }
 
 static void ReserveMainGuestJitGrowthAddressSpace() {
+    if (LC32IsInterpreterModeActive()) {
+        return;
+    }
     static std::once_flag once;
     std::call_once(once, [] {
         (void)NativeJitElapsedSeconds();
@@ -853,6 +862,9 @@ static void ReserveMainGuestJitGrowthAddressSpace() {
 }
 
 void ReserveNativeGuestJitAddressSpace() {
+    if (LC32IsInterpreterModeActive()) {
+        return;
+    }
     static std::once_flag once;
     std::call_once(once, [] {
         ReserveMainGuestJitGrowthAddressSpace();
@@ -973,6 +985,9 @@ static bool PoolNativeGuestJit(
 }
 
 static void PrepareSpareJitCaches(size_t size) {
+    if (LC32IsInterpreterModeActive()) {
+        return;
+    }
     const long count = SpareJitCacheTarget(size);
     if (count <= 0) {
         return;
@@ -990,6 +1005,9 @@ static void PrepareSpareJitCaches(size_t size) {
 }
 
 static void PrewarmNativeGuestJits() {
+    if (LC32IsInterpreterModeActive()) {
+        return;
+    }
     static std::once_flag once;
     std::call_once(once, [] {
         std::shared_ptr<oaknut::CodeSlab> workerSlab;
@@ -1098,6 +1116,9 @@ static void PrewarmNativeGuestJits() {
 }
 
 void PrewarmNativeGuestJitsIfNeeded() {
+    if (LC32IsInterpreterModeActive()) {
+        return;
+    }
     if (NativeGuestWorkqueuePartitionEnabled() ||
             NativeGuestPthreadPrewarmEnabled()) {
         PrewarmNativeGuestJits();
@@ -1105,6 +1126,9 @@ void PrewarmNativeGuestJitsIfNeeded() {
 }
 
 void InitializeNativeGuestJitPools() {
+    if (LC32IsInterpreterModeActive()) {
+        return;
+    }
     std::shared_ptr<oaknut::CodeSlab> workerSlab;
     {
         std::lock_guard<std::mutex> lock(sharedSlabStatsMutex);
@@ -1130,6 +1154,69 @@ void InitializeNativeGuestJitPools() {
 static bool BuildNativeGuestJitParts(
         size_t processorId, size_t codeCacheSize,
         PooledNativeGuestJit &parts, bool isPrewarm) {
+    if (LC32IsInterpreterModeActive()) {
+        parts.callbacks =
+            CreateDynarmicCallbacks32(sharedHandle.memory);
+
+        Dynarmic::A32::UserConfig config;
+        config.callbacks =
+            DynarmicCallbacks32UserCallbacks(parts.callbacks);
+        const auto &ignoredCoprocessor =
+            ArmDynarmicSharedIgnoredCoprocessor();
+        for (size_t cp = 0; cp < 15; ++cp) {
+            config.coprocessors[cp] = ignoredCoprocessor;
+        }
+        auto interpWorkerCp15 = DynarmicCallbacks32CP15(parts.callbacks);
+        config.coprocessors[15] = interpWorkerCp15;
+        config.cp15_uro_ptr = &interpWorkerCp15->uro;
+        config.cp15_uprw_ptr = &interpWorkerCp15->uprw;
+        config.processor_id = processorId;
+        config.global_monitor = sharedHandle.monitor;
+        config.always_little_endian = true;
+        config.wall_clock_cntpct = true;
+        config.check_halt_on_memory_access = true;
+        config.define_unpredictable_behaviour = true;
+        config.use_interpreter = true;
+        config.skip_constant_memory_reads = false;
+        config.code_slab.reset();
+        config.code_slab_max_bytes = 0;
+        config.translation_cache = nullptr;
+        config.compact_code_cache = false;
+        config.code_cache_max_size = 0;
+        config.prepare_code_cache_growth = nullptr;
+
+        DynarmicCallbacks32SetPageTable(
+            parts.callbacks,
+            sharedHandle.num_page_table_entries,
+            sharedHandle.page_table);
+        if (sharedHandle.page_table != nullptr) {
+            config.page_table = reinterpret_cast<
+                std::array<std::uint8_t *,
+                    Dynarmic::A32::UserConfig::NUM_PAGE_TABLE_ENTRIES> *>(
+                        sharedHandle.page_table);
+            config.absolute_offset_page_table = false;
+            config.detect_misaligned_access_via_page_table =
+                16 | 32 | 64 | 128;
+            config.only_detect_misalignment_via_page_table_on_page_boundary =
+                true;
+        }
+
+        try {
+            parts.jit = new Dynarmic::A32::Jit(config);
+            parts.cpsr = new DynarmicCpsr(parts.jit);
+        } catch (const std::exception &exception) {
+            fprintf(stderr,
+                "LC32: interpreter worker JIT id=%zu creation failed: %s\n",
+                processorId, exception.what());
+            if (parts.jit != nullptr) {
+                delete parts.jit;
+            }
+            DestroyDynarmicCallbacks32(parts.callbacks);
+            parts = PooledNativeGuestJit{};
+            return false;
+        }
+        return true;
+    }
     std::shared_ptr<oaknut::CodeSlab> workerSlab;
     std::shared_ptr<oaknut::CodeSlab> mainSlab;
     {
@@ -1341,7 +1428,9 @@ static bool BuildNativeGuestJitParts(
 static NativeGuestJit *CreateNativeGuestJit(
         const context32 &initial, size_t processorId,
         size_t codeCacheSize, bool allowFreshBuild) {
-    PrewarmNativeGuestJits();
+    if (!LC32IsInterpreterModeActive()) {
+        PrewarmNativeGuestJits();
+    }
     auto *runtime = new NativeGuestJit();
     runtime->processorId = processorId;
     PooledNativeGuestJit parts;

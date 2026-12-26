@@ -293,6 +293,7 @@ bool Dynarmic_direct_read_page_span(u32 guestAddr, size_t size, const uint8_t **
 bool Dynarmic_read_guest_memory_checked(u32 guestAddr, size_t size, void *dst);
 u32 Dynarmic_direct_mmap(u32 address, u64 size, int protection, int flags, void *src, u64 off);
 bool LC32IsJitAvailable(void);
+bool LC32IsInterpreterModeActive(void);
 int64_t LC32FakeDateOffsetSeconds(void);
 uint64_t LC32TransformMonotonicTicks(uint64_t rawTicks);
 u32 Dynarmic_mmap(u32 address, u64 size, int protection, int flags,

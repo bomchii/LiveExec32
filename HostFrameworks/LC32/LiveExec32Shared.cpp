@@ -2257,7 +2257,9 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
             "LC32_DISK_FREE_MB",
             "LC32_LOCAL_PASTEBOARD",
             "LC32_METAL",
-            "LC32_JIT_TRANSLATIONS" }) {
+            "LC32_JIT_TRANSLATIONS",
+            "LC32_EXECUTION_MODE",
+            "LC32_NO_JIT" }) {
         forwardHostVarToGuest(name);
     }
     if (const char *posixLocale = getenv("LC32_FORCE_POSIX_LOCALE")) {
