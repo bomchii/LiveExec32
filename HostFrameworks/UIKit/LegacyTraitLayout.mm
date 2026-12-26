@@ -98,6 +98,7 @@ bool IsValidTraitCollectionOrNil(id traitCollection) {
 
 @interface UIView (LC32LegacyTraitLayout)
 - (void)lc32_safeViewTraitCollectionDidChange:(UITraitCollection *)previousTraitCollection;
+- (void)lc32_safeLayoutSublayersOfLayer:(CALayer *)layer;
 @end
 
 @implementation UIView (LC32LegacyTraitLayout)
@@ -110,6 +111,19 @@ bool IsValidTraitCollectionOrNil(id traitCollection) {
     @try {
         ((void (*)(id, SEL, UITraitCollection *))nativeImp)(
             self, selector, previousTraitCollection);
+    } @catch (NSException *exception) {
+        LogTraitGuardExceptionOnce(self, selector, exception);
+    }
+}
+
+// Guard theme-change trait-layout invalidations thrown inside
+// -[UIView layoutSublayersOfLayer:] on iOS/iPadOS 18 (e.g. Call of Atlantis).
+- (void)lc32_safeLayoutSublayersOfLayer:(CALayer *)layer {
+    const SEL selector = @selector(layoutSublayersOfLayer:);
+    IMP nativeImp = LC32NativeHostMethod(self, selector);
+    if (!nativeImp) return;
+    @try {
+        ((void (*)(id, SEL, CALayer *))nativeImp)(self, selector, layer);
     } @catch (NSException *exception) {
         LogTraitGuardExceptionOnce(self, selector, exception);
     }
@@ -141,6 +155,9 @@ bool IsValidTraitCollectionOrNil(id traitCollection) {
         LC32RegisterHostSelectorHook(viewClass,
             @selector(traitCollectionDidChange:),
             {@selector(lc32_safeViewTraitCollectionDidChange:), nullptr});
+        LC32RegisterHostSelectorHook(viewClass,
+            @selector(layoutSublayersOfLayer:),
+            {@selector(lc32_safeLayoutSublayersOfLayer:), nullptr});
     }
 }
 

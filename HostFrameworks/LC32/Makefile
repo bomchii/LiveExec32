@@ -61,6 +61,7 @@ DYNARMIC_CMAKE_POLICY_FLAGS :=
 endif
 
 LiveExec32Shared_FILES = \
+	arm64_outline_atomics.c \
 	lc32_profile.cpp jit_launch.cpp jit_snapshot.cpp jit_translations.mm \
 	LiveExec32Shared.cpp guest_bootstrap.cpp debugger_server.cpp \
 	crash_exception.mm guest_dispatch.mm guest_timer_queue.cpp guest_timers.cpp guest_yield_backoff.cpp \
@@ -87,12 +88,14 @@ LiveExec32Shared_FILES = \
 	../UIKit/LegacyRotation.mm ../UIKit/LegacyNibLoading.mm ../UIKit/LegacyNibClasses.mm ../UIKit/GuestSelectorHooks.mm \
 	../UIKit/GuestScreenMetrics.mm ../UIKit/GuestStatusBar.mm ../UIKit/ClassicPresentation.mm \
 	../UIKit/LegacyMoviePlayer.mm ../UIKit/LegacyTraitLayout.mm \
-	../UIKit/ModernPhoneCanvas.mm ../UIKit/LegacyIPadRootLayer.mm ../UIKit/LegacyPasteboard.mm
+	../UIKit/ModernPhoneCanvas.mm ../UIKit/LegacyIPadRootLayer.mm ../UIKit/LegacyPasteboard.mm ../UIKit/LegacyFrameRate.mm
 LiveExec32Shared_CFLAGS = \
+	-moutline-atomics \
 	-I. -I$(DYNARMIC_SRC_DIR)/src -I$(DYNARMIC_SRC_DIR)/externals/oaknut/include -I../../include -DDYNARMIC_MASTER \
 	-I../../External/mini-gdbstub/include -DLC32_DEBUG_LOGS=$(LC32_DEBUG_LOGS) \
 	-include "$(LC32_GUEST_OVERRIDE_HEADER)"
 LiveExec32Shared_CCFLAGS = -std=c++17
+arm64_outline_atomics.c_CFLAGS = -mno-outline-atomics -fno-lto
 jit_translations.mm_CFLAGS = -fobjc-arc
 ../Metal/Metal.mm_CFLAGS = -fobjc-arc
 crash_exception.mm_CFLAGS = -fobjc-arc
@@ -106,6 +109,7 @@ crash_exception.mm_CFLAGS = -fobjc-arc
 ../UIKit/ModernPhoneCanvas.mm_CFLAGS = -fobjc-arc
 ../UIKit/LegacyIPadRootLayer.mm_CFLAGS = -fobjc-arc
 ../UIKit/LegacyPasteboard.mm_CFLAGS = -fobjc-arc
+../UIKit/LegacyFrameRate.mm_CFLAGS = -fobjc-arc
 ../Foundation/LegacyLocale.mm_CFLAGS = -fobjc-arc
 ../Foundation/LegacyResourcePath.mm_CFLAGS = -fobjc-arc
 ../CloudKit/CloudKit.mm_CFLAGS = -fobjc-arc

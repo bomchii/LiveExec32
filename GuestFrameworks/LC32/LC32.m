@@ -3,6 +3,11 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import "LC32.h"
+#include "../../include/LC32AccelRotation.h"
+
+LC32GamepadTiltState gLC32GamepadTiltState = {
+    PTHREAD_MUTEX_INITIALIZER, 0.0, 0.0, 0.0, false
+};
 
 #include <dlfcn.h>
 #include <malloc/malloc.h>
@@ -579,6 +584,25 @@ uint32_t LC32ReleaseGuestLifetimePin(id object) {
     return releasedToZero;
 }
 
+extern id objc_initWeakOrNil(id *location, id obj);
+extern id objc_loadWeakRetained(id *location);
+extern void objc_destroyWeak(id *location);
+
+uint32_t LC32TryRetainGuestObject(id object) {
+    /* _objc_rootTryRetain mutates the guest SideTable refcount map without
+     * taking its lock (it assumes objc_loadWeakRetained already holds it).
+     * Route through the runtime's weak-slot primitives so the deallocating
+     * check and retain-count increment stay serialized under the SideTable
+     * stripe lock. Caller holds the host peer monitor so object cannot be
+     * freed until this returns. */
+    if(!object) return 0;
+    id weakSlot = nil;
+    if(!objc_initWeakOrNil(&weakSlot, object)) return 0;
+    id retained = objc_loadWeakRetained(&weakSlot);
+    objc_destroyWeak(&weakSlot);
+    return retained == object ? 1 : 0;
+}
+
 uint32_t LC32ReleaseGuestNativeProxyOwnership(id object) {
     /* The host holds native/pin leases and the mapping's private release gate.
      * Every ordinary/logical decrement for this native proxy uses that same
@@ -592,9 +616,10 @@ uint32_t LC32ReleaseGuestNativeProxyOwnership(id object) {
     if(!object) return 0;
     const uintptr_t count = _objc_rootRetainCount(object);
     if(!count) return 0;
-    if(count == 1 || count == UINTPTR_MAX) return 1;
+    if(count == UINTPTR_MAX) return 1;
+    if(count == 1) return 2;
     if(_objc_rootReleaseWasZero(object)) abort();
-    return 1;
+    return count == 2 ? 2 : 1;
 }
 
 static BOOL LC32OperationTraceEnabled(void) {
@@ -634,6 +659,117 @@ static void LC32OperationTraceObject(const char *event, id object,
 #define LC32_OPERATION_TRACE(event, object, hostObject) \
     LC32OperationTraceObject((event), (object), (hostObject), \
                              __builtin_return_address(0))
+
+/* Guest-only holder (LC32GuestBuffer keeps NSObject's own ownership
+ * methods), so associating it never creates a host peer. It sits under a
+ * private association key and keeps one slot per selector, so it never
+ * collides with the app's own associations. Its retains/releases of kept
+ * results go through message sends, which reach the proxy's paired
+ * ownership implementation. */
+typedef struct {
+    SEL selector;
+    id result;
+} LC32BorrowedResultSlot;
+
+@interface LC32BorrowedResultHolder : LC32GuestBuffer {
+@public
+    LC32BorrowedResultSlot *_slots;
+    uint32_t _count;
+    uint32_t _slotCapacity;
+}
+@end
+
+@implementation LC32BorrowedResultHolder
+- (void)dealloc {
+    for(uint32_t i = 0; i < _count; i++) [_slots[i].result release];
+    free(_slots);
+    [super dealloc];
+}
+@end
+
+static const void *kLC32BorrowedResults = &kLC32BorrowedResults;
+
+id LC32KeepBorrowedResultWithOwner(id owner, SEL selector, id result) {
+    if(!owner || !selector || !result) return result;
+
+    id replaced = nil;
+    @synchronized(owner) {
+        LC32BorrowedResultHolder *holder =
+            objc_getAssociatedObject(owner, kLC32BorrowedResults);
+        if(!holder) {
+            holder = [LC32BorrowedResultHolder new];
+            objc_setAssociatedObject(owner, kLC32BorrowedResults, holder,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [holder release];
+        }
+
+        LC32BorrowedResultSlot *slot = NULL;
+        for(uint32_t i = 0; i < holder->_count; i++) {
+            if(holder->_slots[i].selector == selector) {
+                slot = &holder->_slots[i];
+                break;
+            }
+        }
+        if(slot && slot->result == result) return result;
+        if(!slot) {
+            if(holder->_count == holder->_slotCapacity) {
+                const uint32_t capacity = holder->_slotCapacity
+                    ? holder->_slotCapacity * 2 : 2;
+                LC32BorrowedResultSlot *grown = realloc(holder->_slots,
+                    capacity * sizeof(*grown));
+                if(!grown) return result;
+                holder->_slots = grown;
+                holder->_slotCapacity = capacity;
+            }
+            slot = &holder->_slots[holder->_count++];
+            slot->selector = selector;
+            slot->result = nil;
+        }
+        replaced = slot->result;
+        slot->result = [result retain];
+    }
+    /* A replaced result's final release may run native release callbacks;
+     * keep those outside the owner's monitor. */
+    [replaced release];
+    return result;
+}
+
+CFTypeRef LC32AnchorBorrowedCFObject(id owner, CFTypeRef borrowed) {
+    if(!owner || !borrowed) return borrowed;
+    id result = (id)borrowed;
+    /* Key each distinct borrowed CF proxy by its own pointer-derived slot key
+     * (via a selector-less dedup scan) so multiple distinct CF objects anchored
+     * to the same owner do not evict one another or leak on repeat calls. */
+    @synchronized(owner) {
+        LC32BorrowedResultHolder *holder =
+            objc_getAssociatedObject(owner, kLC32BorrowedResults);
+        if(!holder) {
+            holder = [LC32BorrowedResultHolder new];
+            objc_setAssociatedObject(owner, kLC32BorrowedResults, holder,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [holder release];
+        }
+        for(uint32_t i = 0; i < holder->_count; i++) {
+            if(holder->_slots[i].selector == NULL &&
+               holder->_slots[i].result == result) {
+                return borrowed;
+            }
+        }
+        if(holder->_count == holder->_slotCapacity) {
+            const uint32_t capacity = holder->_slotCapacity
+                ? holder->_slotCapacity * 2 : 2;
+            LC32BorrowedResultSlot *grown = realloc(holder->_slots,
+                capacity * sizeof(*grown));
+            if(!grown) return borrowed;
+            holder->_slots = grown;
+            holder->_slotCapacity = capacity;
+        }
+        LC32BorrowedResultSlot *slot = &holder->_slots[holder->_count++];
+        slot->selector = NULL;
+        slot->result = [result retain];
+    }
+    return borrowed;
+}
 
 static const void *kLC32GuestBuffer = &kLC32GuestBuffer;
 
@@ -1050,11 +1186,55 @@ extern uint64_t LC32InvokeGuestBlockWords(
 #define LC32_GUEST_BLOCK_CALLBACK_MAX_WORDS 16
 
 static uint64_t LC32TypedGuestBlockCompletionFunction;
+static uint64_t LC32ReadGuestBlockPayloadFunction;
+static uint64_t LC32WriteGuestBlockResultPayloadFunction;
+
+static BOOL LC32ReadGuestBlockArgumentPayload(
+        uint64_t completionToken, uint32_t argIndex,
+        void *dest, uint32_t byteSize) {
+    if(!LC32ReadGuestBlockPayloadFunction || !completionToken || !dest ||
+       !byteSize) {
+        return NO;
+    }
+    LC32GuestBlockPayloadRequest req = {
+        completionToken, argIndex, byteSize,
+        (uint32_t)(uintptr_t)dest, 0
+    };
+    return LC32InvokeHostCRet32(
+        LC32ReadGuestBlockPayloadFunction,
+        (uint32_t)(uintptr_t)&req, 0, 0) != 0;
+}
+
+static BOOL LC32WriteGuestBlockResultPayload(
+        uint64_t completionToken, const void *src, uint32_t byteSize) {
+    if(!LC32WriteGuestBlockResultPayloadFunction || !completionToken ||
+       !src || !byteSize) {
+        return NO;
+    }
+    LC32GuestBlockPayloadRequest req = {
+        completionToken, UINT32_MAX, byteSize,
+        (uint32_t)(uintptr_t)src, 0
+    };
+    return LC32InvokeHostCRet32(
+        LC32WriteGuestBlockResultPayloadFunction,
+        (uint32_t)(uintptr_t)&req, 0, 0) != 0;
+}
 
 static BOOL LC32AppendGuestBlockWord(
         uint32_t *words, uint32_t *wordCount, uint32_t value) {
     if(*wordCount >= LC32_GUEST_BLOCK_CALLBACK_MAX_WORDS) return NO;
     words[(*wordCount)++] = value;
+    return YES;
+}
+
+static BOOL LC32AppendGuestBlockWords(
+        uint32_t *words, uint32_t *wordCount,
+        const void *bytes, uint32_t byteCount) {
+    if((byteCount % sizeof(uint32_t)) != 0) return NO;
+    const uint32_t count = byteCount / sizeof(uint32_t);
+    if(*wordCount + count > LC32_GUEST_BLOCK_CALLBACK_MAX_WORDS) return NO;
+    memcpy(words + *wordCount, bytes, byteCount);
+    *wordCount += count;
     return YES;
 }
 
@@ -1066,11 +1246,22 @@ static BOOL LC32InvokeGuestBlockCallback(
         return NO;
     }
 
-    uint32_t words[LC32_GUEST_BLOCK_CALLBACK_MAX_WORDS] = {
-        descriptor->guestBlock
-    };
-    uint32_t wordCount = 1;
+    uint32_t words[LC32_GUEST_BLOCK_CALLBACK_MAX_WORDS] = {};
+    uint32_t wordCount = 0;
+    uint32_t cmTimeResultWords[6] = {};
+    const BOOL returnsCMTime =
+        (LC32GuestBlockValueKind)descriptor->resultKind ==
+            LC32GuestBlockValueCMTime;
+    if(returnsCMTime) {
+        /* ARM32 softfp passes hidden sret buffer in r0, shifting block to r1. */
+        if(!LC32AppendGuestBlockWord(words, &wordCount,
+                (uint32_t)(uintptr_t)cmTimeResultWords)) return NO;
+    }
+    if(!LC32AppendGuestBlockWord(words, &wordCount,
+            descriptor->guestBlock)) return NO;
+
     char pointerValues[LC32_GUEST_BLOCK_CALLBACK_MAX_ARGUMENTS] = {};
+    id objectPointerValues[LC32_GUEST_BLOCK_CALLBACK_MAX_ARGUMENTS] = {};
 
     for(uint32_t index = 0; index < descriptor->argumentCount; index++) {
         LC32GuestBlockCallbackArgument *argument =
@@ -1086,6 +1277,7 @@ static BOOL LC32InvokeGuestBlockCallback(
             case LC32GuestBlockValueSignedChar:
             case LC32GuestBlockValueSigned32:
             case LC32GuestBlockValueUnsigned32:
+            case LC32GuestBlockValueFloat:
                 if(!LC32AppendGuestBlockWord(
                         words, &wordCount, (uint32_t)argument->value)) {
                     return NO;
@@ -1093,8 +1285,9 @@ static BOOL LC32InvokeGuestBlockCallback(
                 break;
             case LC32GuestBlockValueSigned64:
             case LC32GuestBlockValueUnsigned64:
-                /* Apple's 32-bit ABI packs integer argument words without
-                 * natural-alignment holes and may split a 64-bit value
+            case LC32GuestBlockValueDouble:
+                /* Apple's 32-bit ABI packs integer/softfp argument words
+                 * without natural-alignment holes and may split a 64-bit value
                  * between r3 and the stack. */
                 if(!LC32AppendGuestBlockWord(words, &wordCount,
                         (uint32_t)argument->value) ||
@@ -1107,11 +1300,61 @@ static BOOL LC32InvokeGuestBlockCallback(
                    !LC32AppendGuestBlockWord(words, &wordCount,
                         (uint32_t)argument->value2)) return NO;
                 break;
+            case LC32GuestBlockValueCGPoint:
+            case LC32GuestBlockValueCGSize: {
+                const uint64_t packed = argument->value;
+                if(!LC32AppendGuestBlockWords(words, &wordCount,
+                        &packed, sizeof(packed))) return NO;
+                break;
+            }
+            case LC32GuestBlockValueCGRect:
+            case LC32GuestBlockValueUIEdgeInsets: {
+                const uint64_t packed[2] = {argument->value, argument->value2};
+                if(!LC32AppendGuestBlockWords(words, &wordCount,
+                        packed, sizeof(packed))) return NO;
+                break;
+            }
+            case LC32GuestBlockValueCMTime: {
+                uint32_t timeWords[6] = {};
+                if(argument->value == 0 && argument->value2 == UINT64_MAX) {
+                    /* Sideband 24-byte CMTime payload (arbitrary epoch / sentinel). */
+                    if(!LC32ReadGuestBlockArgumentPayload(
+                            descriptor->completionToken, index,
+                            timeWords, sizeof(timeWords))) return NO;
+                } else {
+                    /* Inline fast path (epoch == 0): value + timescale + flags. */
+                    memcpy(&timeWords[0], &argument->value, sizeof(uint64_t));
+                    memcpy(&timeWords[2], &argument->value2, sizeof(uint64_t));
+                }
+                if(!LC32AppendGuestBlockWords(words, &wordCount,
+                        timeWords, sizeof(timeWords))) return NO;
+                break;
+            }
+            case LC32GuestBlockValueCGAffineTransform: {
+                uint32_t transformWords[6] = {};
+                if(!LC32ReadGuestBlockArgumentPayload(
+                        descriptor->completionToken, index,
+                        transformWords, sizeof(transformWords))) return NO;
+                if(!LC32AppendGuestBlockWords(words, &wordCount,
+                        transformWords, sizeof(transformWords))) return NO;
+                break;
+            }
             case LC32GuestBlockValueCharPointer:
                 pointerValues[index] = (char)argument->value;
                 if(!LC32AppendGuestBlockWord(words, &wordCount,
                         argument->value2
                             ? (uint32_t)(uintptr_t)&pointerValues[index]
+                            : 0)) return NO;
+                break;
+            case LC32GuestBlockValueObjectPointer:
+                if(argument->value2) {
+                    objectPointerValues[index] = argument->value
+                        ? LC32HostToGuestObject(argument->value)
+                        : nil;
+                }
+                if(!LC32AppendGuestBlockWord(words, &wordCount,
+                        argument->value2
+                            ? (uint32_t)(uintptr_t)&objectPointerValues[index]
                             : 0)) return NO;
                 break;
             case LC32GuestBlockValueVoid:
@@ -1136,14 +1379,30 @@ static BOOL LC32InvokeGuestBlockCallback(
         case LC32GuestBlockValueSignedChar:
         case LC32GuestBlockValueSigned32:
         case LC32GuestBlockValueUnsigned32:
+        case LC32GuestBlockValueFloat:
             descriptor->result = (uint32_t)result;
             break;
         case LC32GuestBlockValueSigned64:
         case LC32GuestBlockValueUnsigned64:
+        case LC32GuestBlockValueDouble:
             descriptor->result = result;
+            break;
+        case LC32GuestBlockValueCMTime:
+            if(!LC32WriteGuestBlockResultPayload(
+                    descriptor->completionToken,
+                    cmTimeResultWords, sizeof(cmTimeResultWords))) {
+                return NO;
+            }
+            descriptor->result = 0;
             break;
         case LC32GuestBlockValueRange:
         case LC32GuestBlockValueCharPointer:
+        case LC32GuestBlockValueObjectPointer:
+        case LC32GuestBlockValueCGPoint:
+        case LC32GuestBlockValueCGSize:
+        case LC32GuestBlockValueCGRect:
+        case LC32GuestBlockValueCGAffineTransform:
+        case LC32GuestBlockValueUIEdgeInsets:
         default:
             return NO;
     }
@@ -1154,6 +1413,13 @@ static BOOL LC32InvokeGuestBlockCallback(
            descriptor->arguments[index].value2) {
             descriptor->arguments[index].value =
                 (uint8_t)pointerValues[index];
+        } else if(descriptor->arguments[index].kind ==
+                LC32GuestBlockValueObjectPointer &&
+           descriptor->arguments[index].value2) {
+            id guestValue = objectPointerValues[index];
+            descriptor->arguments[index].value = guestValue
+                ? [guestValue host_self]
+                : 0;
         }
     }
     return YES;
@@ -1330,6 +1596,10 @@ static void LC32StartGuestCallbackExecutorIfSupported(void) {
         LC32Dlsym("LC32GuestCallbackExecutorCreationResult", YES);
     LC32TypedGuestBlockCompletionFunction =
         LC32Dlsym("LC32CompleteTypedGuestBlock", YES);
+    LC32ReadGuestBlockPayloadFunction =
+        LC32Dlsym("LC32ReadGuestBlockCallbackPayload", YES);
+    LC32WriteGuestBlockResultPayloadFunction =
+        LC32Dlsym("LC32WriteGuestBlockCallbackResultPayload", YES);
     if(!supportedFunction || !creationResultFunction ||
        !LC32TypedGuestBlockCompletionFunction ||
        !LC32InvokeHostCRet32(supportedFunction, 0, 0, 0)) {

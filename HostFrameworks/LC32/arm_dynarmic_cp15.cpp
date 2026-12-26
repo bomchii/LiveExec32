@@ -4,13 +4,67 @@
 
 #include "arm_dynarmic_cp15.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <unordered_set>
 
 #include <mach/mach_time.h>
+
+extern "C" uint64_t LC32TransformMonotonicTicks(uint64_t rawTicks) {
+    struct TimeTransformConfig {
+        bool enabled = false;
+        bool rebase = false;
+        double scale = 1.0;
+    };
+    static const TimeTransformConfig config = []() {
+        TimeTransformConfig cfg;
+        const char *rebaseEnv = getenv("LC32_REBASE_MONOTONIC_TIME");
+        if (rebaseEnv != nullptr && strcmp(rebaseEnv, "1") == 0) {
+            cfg.rebase = true;
+        }
+        const char *scaleEnv = getenv("LC32_TIME_SCALE");
+        if (scaleEnv != nullptr && scaleEnv[0] != '\0') {
+            char *end = nullptr;
+            const double parsed = strtod(scaleEnv, &end);
+            if (end != scaleEnv && std::isfinite(parsed) && parsed > 0.0) {
+                cfg.scale = std::clamp(parsed, 0.1, 10.0);
+            }
+        }
+        cfg.enabled = cfg.rebase || cfg.scale != 1.0;
+        if (cfg.enabled) {
+            fprintf(stderr,
+                "LC32: monotonic time transform enabled (rebase=%d scale=%.3f)\n",
+                cfg.rebase ? 1 : 0, cfg.scale);
+        }
+        return cfg;
+    }();
+    if (!config.enabled) {
+        return rawTicks;
+    }
+    static std::atomic<uint64_t> baseTicks{0};
+    uint64_t base = baseTicks.load(std::memory_order_acquire);
+    if (base == 0) {
+        uint64_t expected = 0;
+        const uint64_t seed = rawTicks != 0 ? rawTicks : 1u;
+        if (baseTicks.compare_exchange_strong(
+                expected, seed, std::memory_order_acq_rel)) {
+            base = seed;
+        } else {
+            base = expected;
+        }
+    }
+    const uint64_t delta = rawTicks >= base ? (rawTicks - base) : 0u;
+    const uint64_t scaled = config.scale == 1.0
+        ? delta
+        : static_cast<uint64_t>(static_cast<double>(delta) * config.scale);
+    return config.rebase ? scaled : (base + scaled);
+}
 
 using Callback = Dynarmic::A32::Coprocessor::Callback;
 using CallbackOrAccessOneWord = Dynarmic::A32::Coprocessor::CallbackOrAccessOneWord;
@@ -63,7 +117,7 @@ u64 ReadCounter24MHz() {
         }
     });
 
-    const u64 ticks = mach_absolute_time();
+    const u64 ticks = LC32TransformMonotonicTicks(mach_absolute_time());
     if (timebase.numer == 125 && timebase.denom == 3) {
         return ticks;
     }
@@ -86,7 +140,8 @@ Callback CycleCounterLow32Callback() {
     const auto callback =
         static_cast<u64 (*)(void *, u32, u32)>(
             [](void *, u32, u32) -> u64 {
-                return static_cast<u32>(mach_absolute_time());
+                return static_cast<u32>(
+                    LC32TransformMonotonicTicks(mach_absolute_time()));
             });
     return {callback, nullptr};
 }

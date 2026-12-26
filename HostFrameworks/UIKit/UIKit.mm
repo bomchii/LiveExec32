@@ -1,6 +1,7 @@
 @import Darwin;
 @import QuartzCore;
 @import UIKit;
+#import <objc/message.h>
 #import <objc/runtime.h>
 #include "bridge.h"
 #include "crash_exception.h"
@@ -13,10 +14,12 @@
 #include "../CoreGraphics/LC32CoreGraphicsHost.h"
 
 #include <atomic>
+#include <cmath>
 #include <dispatch/dispatch.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <vector>
 
 void LC32FlushHostThreadTransactions() {
     [CATransaction flush];
@@ -81,6 +84,19 @@ typedef NS_ENUM(NSUInteger, LC32LegacyIPadGeometryMode) {
 @implementation LC32LegacyRendererAutoresizingState
 @end
 
+/* Clean-room stationary touchesMoved: wobble filter state stored per UITouch
+ * (must be declared at global Objective-C scope, outside C++ namespaces). */
+@interface LC32TouchLastPoint : NSObject {
+@public
+    float x;
+    float y;
+    const void *space;
+}
+@end
+
+@implementation LC32TouchLastPoint
+@end
+
 /*
 symbol = r0 + r1 << 32
 r0 = r2
@@ -118,6 +134,12 @@ const void *LC32LegacyOverlayLayoutPendingKey =
     &LC32LegacyOverlayLayoutPendingKey;
 const void *LC32LegacyRootWindowGeometryKey =
     &LC32LegacyRootWindowGeometryKey;
+const void *LC32AdoptedMovieRootKey =
+    &LC32AdoptedMovieRootKey;
+const void *LC32AdoptedMovieReleasePendingKey =
+    &LC32AdoptedMovieReleasePendingKey;
+const void *LC32LastTouchPointKey =
+    &LC32LastTouchPointKey;
 
 struct LC32GuestUIKitPolicy {
     UIInterfaceOrientationMask declaredOrientations;
@@ -786,6 +808,136 @@ UIInterfaceOrientation LC32LegacyPreferredInterfaceOrientation(
 BOOL LC32LegacyPrefersStatusBarHidden(UIViewController *, SEL) {
     return LC32GuestInterfacePolicy().statusBarHidden;
 }
+
+static bool LC32DeferSystemGesturesEnabled(void) {
+    const char *env = getenv("LC32_DEFER_SYSTEM_GESTURES");
+    return !(env && env[0] == '0' && env[1] == '\0');
+}
+
+UIRectEdge LC32LegacyPreferredScreenEdgesDeferringSystemGestures(
+        UIViewController *, SEL) {
+    if(!LC32DeferSystemGesturesEnabled()) return UIRectEdgeNone;
+    const bool fullscreen = LC32GuestInterfacePolicy().statusBarHidden ||
+        LC32GuestNeedsLegacyIPadCanvas() ||
+        LC32GuestUsesFixedLandscapePhoneCanvas();
+    return fullscreen ? UIRectEdgeAll : UIRectEdgeNone;
+}
+
+BOOL LC32LegacyPrefersHomeIndicatorAutoHidden(UIViewController *, SEL) {
+    return LC32DeferSystemGesturesEnabled() ? YES : NO;
+}
+
+static bool LC32FilterStationaryTouchesEnabled(void) {
+    const char *env = getenv("LC32_FILTER_STATIONARY_TOUCHES");
+    return !(env && env[0] == '0' && env[1] == '\0');
+}
+
+static UIView *LC32TouchCoordinateView(id receiver, UITouch *touch) {
+    if([receiver isKindOfClass:UIView.class]) return (UIView *)receiver;
+    if([receiver isKindOfClass:UIViewController.class]) {
+        UIView *loaded = ((UIViewController *)receiver).viewIfLoaded;
+        if(loaded) return loaded;
+    }
+    return touch.window;
+}
+
+static void LC32RecordTouchPoint(UITouch *touch, UIView *space, CGPoint pt) {
+    if(!touch) return;
+    LC32TouchLastPoint *state =
+        objc_getAssociatedObject(touch, LC32LastTouchPointKey);
+    if(!state) {
+        state = [[LC32TouchLastPoint alloc] init];
+        objc_setAssociatedObject(touch, LC32LastTouchPointKey, state,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [state release];
+    }
+    state->x = static_cast<float>(pt.x);
+    state->y = static_cast<float>(pt.y);
+    state->space = (__bridge const void *)space;
+}
+
+static void LC32GuestTouchesBegan(id self, SEL selector,
+        NSSet<UITouch *> *touches, UIEvent *event) {
+    if(LC32FilterStationaryTouchesEnabled()) {
+        for(UITouch *touch in touches) {
+            UIView *space = LC32TouchCoordinateView(self, touch);
+            LC32RecordTouchPoint(touch, space, [touch locationInView:space]);
+        }
+    }
+    (void)LC32InvokeGuestSelector(self, selector,
+        reinterpret_cast<uintptr_t>(touches),
+        reinterpret_cast<uintptr_t>(event), 0, 0, 0, 0);
+}
+
+static void LC32GuestTouchesMoved(id self, SEL selector,
+        NSSet<UITouch *> *touches, UIEvent *event) {
+    if(LC32FilterStationaryTouchesEnabled() && touches.count > 0) {
+        NSMutableSet<UITouch *> *filtered =
+            [[NSMutableSet alloc] initWithCapacity:touches.count];
+        for(UITouch *touch in touches) {
+            UIView *space = LC32TouchCoordinateView(self, touch);
+            const CGPoint pt = [touch locationInView:space];
+            const float fx = static_cast<float>(pt.x);
+            const float fy = static_cast<float>(pt.y);
+            const void *spacePtr = (__bridge const void *)space;
+            LC32TouchLastPoint *last =
+                objc_getAssociatedObject(touch, LC32LastTouchPointKey);
+            if(last && last->space == spacePtr &&
+                    last->x == fx && last->y == fy) {
+                /* Drop stationary wobble without updating stored position so
+                 * gradual sub-pixel drift accumulates cleanly. */
+                continue;
+            }
+            LC32RecordTouchPoint(touch, space, pt);
+            [filtered addObject:touch];
+        }
+        if(filtered.count == 0) {
+            [filtered release];
+            return;
+        }
+        if(filtered.count != touches.count) {
+            (void)LC32InvokeGuestSelector(self, selector,
+                reinterpret_cast<uintptr_t>(filtered),
+                reinterpret_cast<uintptr_t>(event), 0, 0, 0, 0);
+            [filtered release];
+            return;
+        }
+        [filtered release];
+    }
+    (void)LC32InvokeGuestSelector(self, selector,
+        reinterpret_cast<uintptr_t>(touches),
+        reinterpret_cast<uintptr_t>(event), 0, 0, 0, 0);
+}
+
+static void LC32GuestTouchesEndedOrCancelled(id self, SEL selector,
+        NSSet<UITouch *> *touches, UIEvent *event) {
+    for(UITouch *touch in touches) {
+        objc_setAssociatedObject(touch, LC32LastTouchPointKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    (void)LC32InvokeGuestSelector(self, selector,
+        reinterpret_cast<uintptr_t>(touches),
+        reinterpret_cast<uintptr_t>(event), 0, 0, 0, 0);
+}
+
+static bool LC32ControllerIsMoviePlayer(UIViewController *controller) {
+    if(!controller) return false;
+    Class movieClass = NSClassFromString(@"MPMoviePlayerViewController");
+    return movieClass && [controller isKindOfClass:movieClass];
+}
+
+/* State of an SDK 8+ phone guest's root controller when its Info.plist lists
+ * both portrait and landscape (kingfisher5656/liveexec32 16b3487, Terraria):
+ *   -1 = no guest root controller assigned yet
+ *    0 = guest root controller allows portrait
+ *    1 = guest root controller is landscape-only */
+std::atomic<int> LC32SDK8RootLandscapeOnlyState{-1};
+std::atomic<bool> LC32GuestHasPresentedFrame{false};
+
+static bool LC32NoteSDK8RootControllerOrientation(
+        UIWindow *window, UIViewController *controller);
+static void LC32NoteSDK8RootControllersAfterStartup(void);
+static void LC32MaybeReleaseAdoptedMovieRoot(UIWindow *window, UIView *subview);
 
 void LC32ScaleLegacyIPadWindow(UIWindow *window);
 CGRect LC32WindowSceneBounds(UIWindow *window);
@@ -2563,6 +2715,11 @@ void LC32AdoptLegacyRootViewController(UIWindow *window) {
             needsPhoneCanvas
                 ? LC32LegacyPhoneCanvasGeometryMode(controller)
                 : LC32LegacyIPadGeometryModePreservePortraitCanvas);
+        if(LC32ControllerIsMoviePlayer(controller) &&
+                LC32GuestWindowRootViewController(window) == controller) {
+            objc_setAssociatedObject(window, LC32AdoptedMovieRootKey, @YES,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         fprintf(stderr, "LC32: adopted legacy root view controller %s\n",
                 object_getClassName(controller));
     }
@@ -2619,6 +2776,7 @@ void LC32FinishGuestOrientationStartupAfterLaunch(void) {
             } else {
                 LC32AdoptLegacyRootViewControllers();
             }
+            LC32NoteSDK8RootControllersAfterStartup();
         });
     if(observer) {
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
@@ -2684,7 +2842,258 @@ void LC32AdoptLegacyPhoneCanvases(UIApplication *application) {
     }
 }
 
+static bool LC32NoteSDK8RootControllerOrientation(
+        UIWindow *window, UIViewController *controller) {
+    if(LC32GetGuestExecutableSDKVersion() < 0x00080000 ||
+            !window || !controller || !window.guest_selfOrNull ||
+            window.windowLevel != UIWindowLevelNormal ||
+            UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        return false;
+    }
+    const UIInterfaceOrientationMask declared =
+        LC32GuestInterfacePolicy().declaredOrientations;
+    constexpr UIInterfaceOrientationMask portraitMask =
+        UIInterfaceOrientationMaskPortrait |
+        UIInterfaceOrientationMaskPortraitUpsideDown;
+    if(!(declared & UIInterfaceOrientationMaskLandscape) ||
+            !(declared & portraitMask)) {
+        return false;
+    }
+    UIInterfaceOrientationMask mask = 0;
+    if(LC32ObjectUsesGuestClass(controller) &&
+            LC32GuestClassHierarchyDefinesSelector(
+                object_getClass(controller),
+                @selector(supportedInterfaceOrientations))) {
+        if(!pthread_main_np() || !LC32CanQueryGuestOrientation()) {
+            return false;
+        }
+        static bool querying = false;
+        if(querying) return false;
+        querying = true;
+        @try {
+            using Supported = UIInterfaceOrientationMask (*)(id, SEL);
+            mask = ((Supported)objc_msgSend)(
+                controller, @selector(supportedInterfaceOrientations));
+        } @catch (NSException *) {
+            mask = 0;
+        } @finally {
+            querying = false;
+        }
+    }
+    if(!mask) return false;
+    const bool landscapeOnly =
+        (mask & UIInterfaceOrientationMaskLandscape) && !(mask & portraitMask);
+    const int next = landscapeOnly ? 1 : 0;
+    const int previous = LC32SDK8RootLandscapeOnlyState.exchange(
+        next, std::memory_order_relaxed);
+    if(previous != next && landscapeOnly) {
+        fprintf(stderr, "LC32: SDK 8+ root %s supports landscape only (0x%lx) "
+            "despite mixed Info.plist; launching landscape\n",
+            object_getClassName(controller), (unsigned long)mask);
+    }
+    return previous != next;
+}
+
+static void LC32NoteSDK8RootControllersAfterStartup(void) {
+    if(LC32GetGuestExecutableSDKVersion() < 0x00080000 ||
+            UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad ||
+            LC32SDK8RootLandscapeOnlyState.load(std::memory_order_relaxed) >= 0) {
+        return;
+    }
+    for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if(![scene isKindOfClass:UIWindowScene.class]) continue;
+        for(UIWindow *window in ((UIWindowScene *)scene).windows) {
+            UIViewController *root = LC32NativeWindowRootViewController(window);
+            if(LC32NoteSDK8RootControllerOrientation(window, root)) {
+                LC32ScaleLegacyIPadWindow(window);
+            }
+        }
+    }
+}
+
+/* Pre-iOS-6 games without a rootViewController can launch straight into an
+ * intro MPMoviePlayerViewController added via -addSubview:, then remove the
+ * movie view and add their real game hierarchy (kingfisher c952db8, Zombie Farm). */
+static void LC32MaybeReleaseAdoptedMovieRoot(UIWindow *window, UIView *subview) {
+    if(!pthread_main_np() || !window || !subview || !window.guest_selfOrNull ||
+            !objc_getAssociatedObject(window, LC32AdoptedMovieRootKey)) {
+        return;
+    }
+    UIViewController *movieRoot = LC32GuestWindowRootViewController(window);
+    if(!LC32ControllerIsMoviePlayer(movieRoot)) {
+        objc_setAssociatedObject(window, LC32AdoptedMovieRootKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    UIView *movieView = movieRoot.viewIfLoaded;
+    if(!movieView || movieView != subview) return;
+    if(objc_getAssociatedObject(window, LC32AdoptedMovieReleasePendingKey)) {
+        return;
+    }
+    objc_setAssociatedObject(window, LC32AdoptedMovieReleasePendingKey, @YES,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIWindow *retainedWindow = [window retain];
+    UIViewController *retainedMovieRoot = [movieRoot retain];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        objc_setAssociatedObject(retainedWindow,
+            LC32AdoptedMovieReleasePendingKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if(!objc_getAssociatedObject(retainedWindow, LC32AdoptedMovieRootKey)) {
+            [retainedMovieRoot release];
+            [retainedWindow release];
+            return;
+        }
+        UIViewController *current =
+            LC32GuestWindowRootViewController(retainedWindow);
+        if(current != retainedMovieRoot ||
+                !LC32ControllerIsMoviePlayer(current)) {
+            objc_setAssociatedObject(retainedWindow,
+                LC32AdoptedMovieRootKey, nil,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [retainedMovieRoot release];
+            [retainedWindow release];
+            return;
+        }
+        UIView *currentView = current.viewIfLoaded;
+        if((currentView && currentView.window == retainedWindow) ||
+                current.presentedViewController) {
+            [retainedMovieRoot release];
+            [retainedWindow release];
+            return;
+        }
+        objc_setAssociatedObject(retainedWindow, LC32AdoptedMovieRootKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        LC32LegacyIPadContainerController *container =
+            LC32LegacyContainerForWindow(retainedWindow);
+        UIView *containerView = container ? container.viewIfLoaded : nil;
+        NSArray<UIView *> *existingSubviews =
+            [retainedWindow.subviews copy];
+        UIViewController *nextController = nil;
+        UIView *nextView = nil;
+        for(UIView *view in existingSubviews) {
+            if(view == containerView || view == currentView) continue;
+            UIResponder *next = view.nextResponder;
+            if([next isKindOfClass:UIViewController.class]) {
+                UIViewController *owner = (UIViewController *)next;
+                if(owner != current && owner != container) {
+                    nextController = owner;
+                    nextView = view;
+                    break;
+                }
+            }
+        }
+        if(!nextController) {
+            for(UIView *view in existingSubviews) {
+                if(view == containerView || view == currentView) continue;
+                UIViewController *owner = LC32OwningViewController(view);
+                if(owner && owner != current && owner != container) {
+                    nextController = owner;
+                    nextView = view;
+                    break;
+                }
+            }
+        }
+        NSMutableArray<UIView *> *preservedAbove =
+            [[NSMutableArray alloc] init];
+        NSMutableArray<UIView *> *preservedBelow =
+            [[NSMutableArray alloc] init];
+        bool seenNext = false;
+        for(UIView *view in existingSubviews) {
+            if(view == containerView || view == currentView) continue;
+            if(view == nextView) {
+                seenNext = true;
+                continue;
+            }
+            if(seenNext) [preservedAbove addObject:view];
+            else [preservedBelow addObject:view];
+        }
+        [nextController retain];
+        [existingSubviews release];
+        fprintf(stderr, "LC32: adopted movie root %s view removed; "
+            "re-adopting window%s%s\n", object_getClassName(current),
+            nextController ? " with " : "",
+            nextController ? object_getClassName(nextController) : "");
+        if(container) {
+            [container setGuestContentController:nil
+                                     geometryMode:container.geometryMode];
+        }
+        LC32NativeSetWindowRootViewController(retainedWindow, nil);
+        if(nextController) {
+            const bool needsPhoneCanvas =
+                LC32WindowNeedsImmediateLegacyPhoneCanvas(
+                    retainedWindow, nextController);
+            LC32InstallGuestWindowRootViewController(retainedWindow,
+                nextController,
+                needsPhoneCanvas
+                    ? LC32LegacyPhoneCanvasGeometryMode(nextController)
+                    : LC32LegacyIPadGeometryModePreservePortraitCanvas);
+            if(LC32ControllerIsMoviePlayer(nextController) &&
+                    LC32GuestWindowRootViewController(retainedWindow) ==
+                        nextController) {
+                objc_setAssociatedObject(retainedWindow,
+                    LC32AdoptedMovieRootKey, @YES,
+                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            UIView *newRootView =
+                LC32NativeWindowRootViewController(retainedWindow).viewIfLoaded;
+            for(UIView *view in preservedBelow) {
+                if(!view.superview) {
+                    if(newRootView && newRootView.superview == retainedWindow) {
+                        [retainedWindow insertSubview:view
+                                         belowSubview:newRootView];
+                    } else {
+                        [retainedWindow insertSubview:view atIndex:0];
+                    }
+                }
+            }
+            for(UIView *view in preservedAbove) {
+                if(!view.superview) {
+                    [retainedWindow addSubview:view];
+                } else if(view.superview == retainedWindow) {
+                    [retainedWindow bringSubviewToFront:view];
+                }
+            }
+        } else {
+            LC32InstallLegacyDirectSubviewRoot(retainedWindow);
+        }
+        LC32ApplyLegacyWindowPolicy(retainedWindow);
+        LC32ScaleLegacyIPadWindow(retainedWindow);
+        [nextController release];
+        [preservedAbove release];
+        [preservedBelow release];
+        [retainedMovieRoot release];
+        [retainedWindow release];
+    });
+}
+
 } // namespace
+
+extern "C" void LC32UIKitNoteGuestPresent(void) {
+    LC32GuestHasPresentedFrame.store(true, std::memory_order_release);
+}
+
+extern "C" bool LC32UIKitSDK8GuestLaunchesLandscape(void) {
+    static const bool disabled = [] {
+        const char *value = getenv("LC32_LANDSCAPE_LAUNCH_BOUNDS");
+        return value && value[0] == '0';
+    }();
+    if(disabled || LC32GetGuestExecutableSDKVersion() < 0x00080000) return false;
+    const UIInterfaceOrientationMask declared =
+        LC32GuestInterfacePolicy().declaredOrientations;
+    const bool landscape = (declared & UIInterfaceOrientationMaskLandscape) != 0;
+    const bool portrait = (declared &
+        (UIInterfaceOrientationMaskPortrait |
+         UIInterfaceOrientationMaskPortraitUpsideDown)) != 0;
+    if(landscape && !portrait) return true;
+    if(!(landscape && portrait)) return false;
+    if(UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        return false;
+    }
+    const int rootState =
+        LC32SDK8RootLandscapeOnlyState.load(std::memory_order_relaxed);
+    if(rootState >= 0) return rootState == 1;
+    return false;
+}
 
 extern "C" u32 LC32UIKitLegacyIPadCanvasEnabled(void) {
 #if LC32_UIKIT_COMPATIBILITY
@@ -2819,6 +3228,14 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
 
 - (BOOL)prefersStatusBarHidden {
     return LC32GuestInterfacePolicy().statusBarHidden;
+}
+
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures {
+    return LC32LegacyPreferredScreenEdgesDeferringSystemGestures(self, _cmd);
+}
+
+- (BOOL)prefersHomeIndicatorAutoHidden {
+    return LC32LegacyPrefersHomeIndicatorAutoHidden(self, _cmd);
 }
 
 - (BOOL)shouldAutomaticallyForwardRotationMethods {
@@ -3195,6 +3612,22 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
     return LC32GuestInterfacePolicy().statusBarHidden;
 }
 
+- (UIViewController *)childViewControllerForScreenEdgesDeferringSystemGestures {
+    return _guestContentController;
+}
+
+- (UIViewController *)childViewControllerForHomeIndicatorAutoHidden {
+    return _guestContentController;
+}
+
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures {
+    return LC32LegacyPreferredScreenEdgesDeferringSystemGestures(self, _cmd);
+}
+
+- (BOOL)prefersHomeIndicatorAutoHidden {
+    return LC32LegacyPrefersHomeIndicatorAutoHidden(self, _cmd);
+}
+
 - (BOOL)shouldAutomaticallyForwardRotationMethods {
     /* LegacyRotation forwards to the guest through its guarded, FP-aware
      * callback path. Automatic forwarding would deliver the lifecycle twice. */
@@ -3245,6 +3678,25 @@ extern "C" void LC32UIKitPrepareGuestClass(Class cls) {
         if(guestDrawRect && method_getImplementation(guestDrawRect) ==
                 (IMP)&LC32InvokeGuestSelector) {
             method_setImplementation(guestDrawRect, (IMP)&LC32GuestDrawRect);
+        }
+    }
+    /* Wrap class-owned UIResponder touch handlers for the stationary
+     * touchesMoved: wobble filter at guest 32-bit float precision. */
+    {
+        const struct { SEL sel; IMP imp; } touchHooks[] = {
+            {@selector(touchesBegan:withEvent:), (IMP)&LC32GuestTouchesBegan},
+            {@selector(touchesMoved:withEvent:), (IMP)&LC32GuestTouchesMoved},
+            {@selector(touchesEnded:withEvent:),
+                (IMP)&LC32GuestTouchesEndedOrCancelled},
+            {@selector(touchesCancelled:withEvent:),
+                (IMP)&LC32GuestTouchesEndedOrCancelled},
+        };
+        for(const auto &hook : touchHooks) {
+            Method m = LC32ClassOwnMethod(cls, hook.sel);
+            if(m && method_getImplementation(m) ==
+                    (IMP)&LC32InvokeGuestSelector) {
+                method_setImplementation(m, hook.imp);
+            }
         }
     }
     if(!LC32ClassIsUIViewController(cls)) return;
@@ -3333,6 +3785,10 @@ extern "C" void LC32UIKitPrepareGuestClass(Class cls) {
      * method wins because class_addMethod leaves an existing method intact. */
     addNativeAdapter(@selector(prefersStatusBarHidden),
         (IMP)&LC32LegacyPrefersStatusBarHidden);
+    addNativeAdapter(@selector(preferredScreenEdgesDeferringSystemGestures),
+        (IMP)&LC32LegacyPreferredScreenEdgesDeferringSystemGestures);
+    addNativeAdapter(@selector(prefersHomeIndicatorAutoHidden),
+        (IMP)&LC32LegacyPrefersHomeIndicatorAutoHidden);
 #endif
 }
 
@@ -3504,6 +3960,7 @@ extern "C" u32 LC32UIKitGetLegacyStatusBarOrientation(void) {
 #if LC32_UIKIT_COMPATIBILITY
 @interface UIWindow (LC32LegacyRootViewController)
 - (void)lc32_makeKeyAndVisible;
+- (void)lc32_willRemoveSubview:(UIView *)subview;
 + (void)lc32_applicationDidBecomeActive:(NSNotification *)notification;
 @end
 
@@ -3519,10 +3976,22 @@ extern "C" u32 LC32UIKitGetLegacyStatusBarOrientation(void) {
     if(original && compatibility) {
         method_exchangeImplementations(original, compatibility);
     }
+    Method origRemove = class_getInstanceMethod(self,
+                                                @selector(willRemoveSubview:));
+    Method compatRemove = class_getInstanceMethod(
+        self, @selector(lc32_willRemoveSubview:));
+    if(origRemove && compatRemove) {
+        method_exchangeImplementations(origRemove, compatRemove);
+    }
     [NSNotificationCenter.defaultCenter addObserver:self
         selector:@selector(lc32_applicationDidBecomeActive:)
         name:UIApplicationDidBecomeActiveNotification
         object:nil];
+}
+
+- (void)lc32_willRemoveSubview:(UIView *)subview {
+    [self lc32_willRemoveSubview:subview];
+    LC32MaybeReleaseAdoptedMovieRoot(self, subview);
 }
 
 + (void)lc32_applicationDidBecomeActive:(NSNotification *)notification {
@@ -3995,13 +4464,94 @@ u32 LC32_UIKit_CGRectFromString(u32 stringLow, u32 stringHigh, u32 sp) {
         const_cast<char *>(reinterpret_cast<const char *>(&guestRect))) == 0;
 }
 
+/* iOS 17-26 throws NSInternalInconsistencyException when creating an image
+ * context with zero, negative, or non-finite dimensions. Track synthetic empty
+ * entries per thread so EndImageContext never pops a real outer context. */
+static thread_local std::vector<bool> gImageContextSyntheticEmpty;
+
+static void LC32DispatchMemoryWarningToVC(
+        UIViewController *vc, NSHashTable<UIViewController *> *visited) {
+    if(!vc || [visited containsObject:vc]) return;
+    [visited addObject:vc];
+    @try {
+        [vc didReceiveMemoryWarning];
+    } @catch (NSException *) {
+    }
+    NSArray<UIViewController *> *children = [vc.childViewControllers copy];
+    for(UIViewController *child in children) {
+        LC32DispatchMemoryWarningToVC(child, visited);
+    }
+    [children release];
+    UIViewController *presented = vc.presentedViewController;
+    if(presented) LC32DispatchMemoryWarningToVC(presented, visited);
+}
+
+static std::atomic<bool> gMemoryWarningPending{false};
+
+extern "C" void LC32NotifyGuestMemoryWarning(void) {
+    if(gMemoryWarningPending.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            gMemoryWarningPending.store(false, std::memory_order_release);
+            UIApplication *app = UIApplication.sharedApplication;
+            if(!app) return;
+            SEL performSel = sel_registerName("_performMemoryWarning");
+            bool deliveredViaUIKit = false;
+            if([app respondsToSelector:performSel]) {
+                @try {
+                    ((void (*)(id, SEL))objc_msgSend)(app, performSel);
+                    deliveredViaUIKit = true;
+                } @catch (NSException *) {
+                    deliveredViaUIKit = false;
+                }
+            }
+            if(!deliveredViaUIKit) {
+                [NSNotificationCenter.defaultCenter
+                    postNotificationName:UIApplicationDidReceiveMemoryWarningNotification
+                                  object:app];
+                id delegate = app.delegate;
+                if(delegate && [delegate respondsToSelector:
+                        @selector(applicationDidReceiveMemoryWarning:)]) {
+                    @try {
+                        [delegate applicationDidReceiveMemoryWarning:app];
+                    } @catch (NSException *) {
+                    }
+                }
+                NSHashTable<UIViewController *> *visited =
+                    [NSHashTable weakObjectsHashTable];
+                for(UIScene *scene in app.connectedScenes) {
+                    if(![scene isKindOfClass:UIWindowScene.class]) continue;
+                    for(UIWindow *window in ((UIWindowScene *)scene).windows) {
+                        if(window.rootViewController) {
+                            LC32DispatchMemoryWarningToVC(
+                                window.rootViewController, visited);
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 void LC32_UIKit_UIGraphicsBeginImageContext(
         u32 widthBits, u32 heightBits, u32) {
     float width;
     float height;
     memcpy(&width, &widthBits, sizeof(width));
     memcpy(&height, &heightBits, sizeof(height));
-    UIGraphicsBeginImageContext(CGSizeMake(width, height));
+    if(!std::isfinite(width) || !std::isfinite(height) ||
+            width <= 0.0f || height <= 0.0f) {
+        gImageContextSyntheticEmpty.push_back(true);
+        return;
+    }
+    @try {
+        UIGraphicsBeginImageContext(CGSizeMake(width, height));
+        gImageContextSyntheticEmpty.push_back(false);
+    } @catch (NSException *) {
+        gImageContextSyntheticEmpty.push_back(true);
+    }
 }
 
 void LC32_UIKit_UIGraphicsBeginImageContextWithOptions(
@@ -4015,11 +4565,28 @@ void LC32_UIKit_UIGraphicsBeginImageContextWithOptions(
     const u32 scaleBits =
         Dynarmic_current_user_callbacks()->MemoryRead32(sp + sizeof(u32));
     memcpy(&scale, &scaleBits, sizeof(scale));
-    UIGraphicsBeginImageContextWithOptions(
-        CGSizeMake(width, height), opaque, scale);
+    if(!std::isfinite(width) || !std::isfinite(height) ||
+            width <= 0.0f || height <= 0.0f) {
+        gImageContextSyntheticEmpty.push_back(true);
+        return;
+    }
+    const CGFloat safeScale =
+        (std::isfinite(scale) && scale >= 0.0f) ? scale : 0.0f;
+    @try {
+        UIGraphicsBeginImageContextWithOptions(
+            CGSizeMake(width, height), opaque, safeScale);
+        gImageContextSyntheticEmpty.push_back(false);
+    } @catch (NSException *) {
+        gImageContextSyntheticEmpty.push_back(true);
+    }
 }
 
 void LC32_UIKit_UIGraphicsEndImageContext(u32, u32, u32) {
+    if(!gImageContextSyntheticEmpty.empty()) {
+        const bool synthetic = gImageContextSyntheticEmpty.back();
+        gImageContextSyntheticEmpty.pop_back();
+        if(synthetic) return;
+    }
     UIGraphicsEndImageContext();
 }
 
@@ -4037,11 +4604,19 @@ void LC32_UIKit_UIGraphicsPopContext(u32, u32, u32) {
 }
 
 u32 LC32_UIKit_UIGraphicsGetCurrentContext(u32, u32, u32) {
+    if(!gImageContextSyntheticEmpty.empty() &&
+            gImageContextSyntheticEmpty.back()) {
+        return 0;
+    }
     CGContextRef context = UIGraphicsGetCurrentContext();
     return context ? [(id)context guest_self] : 0;
 }
 
 u32 LC32_UIKit_UIGraphicsGetImageFromCurrentImageContext(u32, u32, u32) {
+    if(!gImageContextSyntheticEmpty.empty() &&
+            gImageContextSyntheticEmpty.back()) {
+        return 0;
+    }
     UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
     return image ? image.guest_self : 0;
 }
@@ -4244,6 +4819,7 @@ void LC32_UIKit_SetWindowRootViewController(
         static_cast<uintptr_t>(controllerAddress));
     if(!window) return;
 #if LC32_UIKIT_COMPATIBILITY
+    LC32NoteSDK8RootControllerOrientation(window, controller);
     if(!LC32UIKitLegacyCompatibilityEnabled() &&
             !LC32UIKitLegacyIPadCanvasEnabled()) {
         LC32NativeSetWindowRootViewController(window, controller);
@@ -4252,6 +4828,8 @@ void LC32_UIKit_SetWindowRootViewController(
 
     const bool suppressGuestCallbacks = !pthread_main_np();
     dispatch_block_t setRoot = ^{
+        objc_setAssociatedObject(window, LC32AdoptedMovieRootKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         const bool previous = LC32SuppressGuestOrientationQuery;
         NSNumber *legacyDirectRootState =
             LC32LegacyDirectGuestRootStateForAssignment(window, controller);

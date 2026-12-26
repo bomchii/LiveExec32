@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import "../LC32/host_selector_hooks.h"
 #include "../../include/LC32UIKitCompatibilityConfig.h"
 #if LC32_UIKIT_COMPATIBILITY
 #include "../LC32/bridge.h"
@@ -9,10 +10,11 @@
 #include <cmath>
 
 extern "C" uint32_t LC32GetGuestExecutableSDKVersion(void);
+extern "C" bool LC32UIKitSDK8GuestLaunchesLandscape(void);
 
 namespace {
 
-static UIWindow *sLastGuestWindow = nil;
+static __weak UIWindow *gLastLiveGuestWindow = nil;
 
 bool ParsePhoneCanvasOverride(CGSize *outPortraitSize, bool *outExplicitlyDisabled) {
     if (outExplicitlyDisabled) *outExplicitlyDisabled = false;
@@ -66,7 +68,8 @@ void ApplyLetterboxTransformToWindow(UIWindow *window, CGSize portraitCanvas) {
     const CGRect sceneBounds = window.windowScene.coordinateSpace.bounds;
     if (sceneBounds.size.width <= 0.0 || sceneBounds.size.height <= 0.0) return;
 
-    const bool isLandscape = sceneBounds.size.width > sceneBounds.size.height;
+    const bool isLandscape = (sceneBounds.size.width > sceneBounds.size.height) ||
+        LC32UIKitSDK8GuestLaunchesLandscape();
     const CGSize logicalSize = isLandscape
         ? CGSizeMake(portraitCanvas.height, portraitCanvas.width)
         : portraitCanvas;
@@ -133,7 +136,52 @@ UIWindow *FindGuestWindowInScene(UIWindowScene *scene) {
                    selector:@selector(handleWindowDidBecomeKey:)
                        name:UIWindowDidBecomeKeyNotification
                      object:nil];
+        [center addObserver:self
+                   selector:@selector(handleAppDidBecomeActive:)
+                       name:UIApplicationDidBecomeActiveNotification
+                     object:nil];
+        if (@available(iOS 13.0, *)) {
+            [center addObserver:self
+                       selector:@selector(handleSceneWillEnterForeground:)
+                           name:UISceneWillEnterForegroundNotification
+                         object:nil];
+        }
     });
+}
+
++ (void)refitConnectedScenes {
+    // Leaving the app on iPad can transiently shrink the scene for the app
+    // switcher snapshot without re-triggering layoutSubviews on return
+    // (kingfisher5656/liveexec32 58562c3, ALONE).
+    CGSize canvas = CGSizeZero;
+    if (!ShouldApplyModernPhoneCanvas(&canvas)) return;
+    void (^refit)(void) = ^{
+        if (@available(iOS 13.0, *)) {
+            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                if (![scene isKindOfClass:UIWindowScene.class]) continue;
+                for (UIWindow *win in ((UIWindowScene *)scene).windows) {
+                    if (win.guest_selfOrNull) {
+                        gLastLiveGuestWindow = win;
+                        ApplyLetterboxTransformToWindow(win, canvas);
+                    }
+                }
+            }
+        }
+    };
+    if (NSThread.isMainThread) refit();
+    dispatch_async(dispatch_get_main_queue(), refit);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
+        dispatch_get_main_queue(), refit);
+}
+
++ (void)handleAppDidBecomeActive:(NSNotification *)notification {
+    (void)notification;
+    [self refitConnectedScenes];
+}
+
++ (void)handleSceneWillEnterForeground:(NSNotification *)notification {
+    (void)notification;
+    [self refitConnectedScenes];
 }
 
 + (void)handleSceneDidDisconnect:(NSNotification *)notification {
@@ -142,7 +190,7 @@ UIWindow *FindGuestWindowInScene(UIWindowScene *scene) {
         if (![sceneObj isKindOfClass:UIWindowScene.class]) return;
         UIWindow *guestWindow = FindGuestWindowInScene((UIWindowScene *)sceneObj);
         if (guestWindow) {
-            sLastGuestWindow = guestWindow;
+            gLastLiveGuestWindow = guestWindow;
         }
     }
 }
@@ -152,15 +200,16 @@ UIWindow *FindGuestWindowInScene(UIWindowScene *scene) {
         id sceneObj = notification.object;
         if (![sceneObj isKindOfClass:UIWindowScene.class]) return;
         UIWindowScene *scene = (UIWindowScene *)sceneObj;
-        if (sLastGuestWindow && !sLastGuestWindow.windowScene) {
-            sLastGuestWindow.windowScene = scene;
-            [sLastGuestWindow makeKeyAndVisible];
+        UIWindow *last = gLastLiveGuestWindow;
+        if (last && !last.windowScene) {
+            last.windowScene = scene;
+            [last makeKeyAndVisible];
         }
         CGSize canvas = CGSizeZero;
         if (!ShouldApplyModernPhoneCanvas(&canvas)) return;
-        UIWindow *guestWindow = FindGuestWindowInScene(scene) ?: sLastGuestWindow;
+        UIWindow *guestWindow = FindGuestWindowInScene(scene) ?: last;
         if (guestWindow) {
-            sLastGuestWindow = guestWindow;
+            gLastLiveGuestWindow = guestWindow;
             dispatch_async(dispatch_get_main_queue(), ^{
                 ApplyLetterboxTransformToWindow(guestWindow, canvas);
             });
@@ -173,12 +222,61 @@ UIWindow *FindGuestWindowInScene(UIWindowScene *scene) {
     if (![obj isKindOfClass:UIWindow.class]) return;
     UIWindow *window = (UIWindow *)obj;
     if (!window.guest_selfOrNull) return;
-    sLastGuestWindow = window;
+    gLastLiveGuestWindow = window;
     CGSize canvas = CGSizeZero;
     if (!ShouldApplyModernPhoneCanvas(&canvas)) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         ApplyLetterboxTransformToWindow(window, canvas);
     });
+}
+
+@end
+
+// Preserve the last live guest UIWindow in UIApplication.windows after iOS 13+
+// disconnects the UIWindowScene during app close or background teardown
+// (kingfisher5656/liveexec32 6459f08, Real Racing).
+@interface UIApplication (LC32ModernPhoneCanvasWindows)
+- (NSArray<UIWindow *> *)lc32_modernCanvasWindows;
+@end
+
+@implementation UIApplication (LC32ModernPhoneCanvasWindows)
+
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(windows),
+        {@selector(lc32_modernCanvasWindows), nullptr});
+}
+
+- (NSArray<UIWindow *> *)lc32_modernCanvasWindows {
+    const SEL original = @selector(windows);
+    using Getter = NSArray<UIWindow *> *(*)(id, SEL);
+    NSArray<UIWindow *> *windows =
+        ((Getter)LC32NativeHostMethod(self, original))(self, original);
+    if (windows.count) {
+        UIWindow *current = gLastLiveGuestWindow;
+        if (!current || ![windows containsObject:current]) {
+            for (UIWindow *window in windows) {
+                if (window.guest_selfOrNull) {
+                    gLastLiveGuestWindow = window;
+                    break;
+                }
+            }
+        }
+        return windows;
+    }
+    UIWindow *fallback = gLastLiveGuestWindow;
+    if (fallback) {
+        if (@available(iOS 13.0, *)) {
+            UIWindowScene *scene = fallback.windowScene;
+            if (!scene ||
+                scene.activationState == UISceneActivationStateUnattached ||
+                ![self.connectedScenes containsObject:scene]) {
+                return @[fallback];
+            }
+        } else {
+            return @[fallback];
+        }
+    }
+    return windows;
 }
 
 @end

@@ -2248,9 +2248,78 @@ size_t CGPDFDocumentGetNumberOfPages(CGPDFDocumentRef document) {
 
 CGPDFPageRef CGPDFDocumentGetPage(CGPDFDocumentRef document,
                                   size_t pageNumber) {
-    return document ? (CGPDFPageRef)(uintptr_t)LC32_CG_CALL(
+    if(!document) return NULL;
+    static char key;
+    CGPDFPageRef result = (CGPDFPageRef)(uintptr_t)LC32_CG_CALL(
         LC32CoreGraphicsOpPDFDocumentGetPage,
-        LC32_CG_HOST(document), LC32_CG_U32(pageNumber)) : NULL;
+        LC32_CG_HOST(document), LC32_CG_U32(pageNumber));
+    LC32CoreGraphicsAnchorBorrowed(document, &key, result);
+    return result;
+}
+
+static pthread_once_t LC32CoreGraphicsPDFOnce = PTHREAD_ONCE_INIT;
+static uint64_t LC32CoreGraphicsPDFAddress;
+
+static void LC32CoreGraphicsResolvePDF(void) {
+    LC32CoreGraphicsPDFAddress =
+        LC32Dlsym("LC32_CoreGraphics_PDF_Dispatch", YES);
+}
+
+static uint32_t LC32CoreGraphicsPDFDispatch(uint32_t op,
+                                            const uint64_t *slots,
+                                            uint32_t slotCount) {
+    if(slotCount > LC32CoreGraphicsMaxSlots) return 0;
+    pthread_once(&LC32CoreGraphicsPDFOnce, LC32CoreGraphicsResolvePDF);
+    if(!LC32CoreGraphicsPDFAddress) return 0;
+    LC32CoreGraphicsCall call = {
+        .version = LC32CoreGraphicsABIVersion,
+        .slotCount = slotCount,
+    };
+    if(slotCount) memcpy(call.slots, slots, slotCount * sizeof(*slots));
+    return LC32InvokeHostCRet32(LC32CoreGraphicsPDFAddress,
+        op, (uint32_t)(uintptr_t)&call);
+}
+
+int CGPDFPageGetRotationAngle(CGPDFPageRef page) {
+    if(!page) return 0;
+    const uint64_t slots[] = { LC32_CG_HOST(page) };
+    return (int)LC32CoreGraphicsPDFDispatch(1, slots, 1);
+}
+
+bool CGPDFDocumentIsEncrypted(CGPDFDocumentRef document) {
+    if(!document) return false;
+    const uint64_t slots[] = { LC32_CG_HOST(document) };
+    return LC32CoreGraphicsPDFDispatch(2, slots, 1) != 0;
+}
+
+bool CGPDFDocumentIsUnlocked(CGPDFDocumentRef document) {
+    if(!document) return false;
+    const uint64_t slots[] = { LC32_CG_HOST(document) };
+    return LC32CoreGraphicsPDFDispatch(3, slots, 1) != 0;
+}
+
+bool CGPDFDocumentUnlockWithPassword(CGPDFDocumentRef document,
+                                     const char *password) {
+    if(!document) return false;
+    const uint64_t slots[] = {
+        LC32_CG_HOST(document),
+        LC32_CG_U32((uintptr_t)password),
+    };
+    return LC32CoreGraphicsPDFDispatch(4, slots, 2) != 0;
+}
+
+CGPDFPageRef CGPDFPageRetain(CGPDFPageRef page) {
+    if(!page) return NULL;
+    const uint64_t slots[] = { LC32_CG_HOST(page) };
+    return (CGPDFPageRef)(uintptr_t)LC32CoreGraphicsPDFDispatch(5, slots, 1);
+}
+
+void CGPDFPageRelease(CGPDFPageRef page) {
+    if(!page) return;
+    const uint64_t hostPage = LC32_CG_HOST(page);
+    [(id)page LC32_releaseGuestOwnershipOnly];
+    const uint64_t slots[] = { hostPage };
+    (void)LC32CoreGraphicsPDFDispatch(6, slots, 1);
 }
 
 CGPDFDocumentRef CGPDFDocumentRetain(CGPDFDocumentRef document) {

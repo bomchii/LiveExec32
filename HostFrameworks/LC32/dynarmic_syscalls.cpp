@@ -38,6 +38,115 @@
 #ifndef NET_RT_IFLIST2
 #define NET_RT_IFLIST2 6
 #endif
+#ifndef AF_LINK
+#define AF_LINK 18
+#endif
+#ifndef RTM_VERSION
+#define RTM_VERSION 5
+#endif
+#ifndef RTM_IFINFO
+#define RTM_IFINFO 0xe
+#endif
+#ifndef RTA_IFP
+#define RTA_IFP 0x10
+#endif
+#ifndef IFT_ETHER
+#define IFT_ETHER 0x6
+#endif
+#ifndef IFF_UP
+#define IFF_UP 0x1
+#endif
+#ifndef IFF_BROADCAST
+#define IFF_BROADCAST 0x2
+#endif
+#ifndef IFF_RUNNING
+#define IFF_RUNNING 0x40
+#endif
+#ifndef IFF_MULTICAST
+#define IFF_MULTICAST 0x8000
+#endif
+
+extern "C" int64_t LC32FakeDateOffsetSeconds(void) {
+    static const int64_t offsetSeconds = []() -> int64_t {
+        const char *env = getenv("LC32_FAKE_DATE");
+        if (env == nullptr || env[0] == '\0') {
+            return 0;
+        }
+        int year = 0, month = 0, day = 0;
+        if (sscanf(env, "%d-%d-%d", &year, &month, &day) != 3 ||
+                year < 1970 || year > 2100 ||
+                month < 1 || month > 12 ||
+                day < 1 || day > 31) {
+            fprintf(stderr,
+                "LC32: ignoring invalid LC32_FAKE_DATE=%s (expected YYYY-MM-DD)\n",
+                env);
+            return 0;
+        }
+        struct tm targetTm = {};
+        targetTm.tm_year = year - 1900;
+        targetTm.tm_mon = month - 1;
+        targetTm.tm_mday = day;
+        targetTm.tm_hour = 12; // midday UTC avoids DST/timezone day-boundary drift
+        const time_t targetEpoch = timegm(&targetTm);
+        if (targetEpoch == static_cast<time_t>(-1)) {
+            return 0;
+        }
+        const time_t launchEpoch = time(nullptr);
+        const int64_t delta =
+            static_cast<int64_t>(targetEpoch) - static_cast<int64_t>(launchEpoch);
+        fprintf(stderr,
+            "LC32: LC32_FAKE_DATE=%04d-%02d-%02d (offset=%lld s)\n",
+            year, month, day, static_cast<long long>(delta));
+        return delta;
+    }();
+    return offsetSeconds;
+}
+
+namespace {
+
+bool IsGuestCalendarClockPort(mach_port_t port) {
+    if (!MACH_PORT_VALID(port)) {
+        return false;
+    }
+    static mach_port_t calendarClockPort = MACH_PORT_NULL;
+    static std::once_flag calendarClockOnce;
+    std::call_once(calendarClockOnce, [] {
+        mach_port_t host = mach_host_self();
+        if (host_get_clock_service(host, CALENDAR_CLOCK, &calendarClockPort) !=
+                KERN_SUCCESS) {
+            calendarClockPort = MACH_PORT_NULL;
+        }
+        mach_port_deallocate(mach_task_self(), host);
+    });
+    return calendarClockPort != MACH_PORT_NULL && port == calendarClockPort;
+}
+
+void SynthesizeGuestMacAddress(uint8_t mac[6]) {
+    const char *bundleId = getenv("LC32_BUNDLE_ID");
+    if (bundleId == nullptr || bundleId[0] == '\0') {
+        mac[0] = 0x02;
+        mac[1] = 0x00;
+        mac[2] = 0x00;
+        mac[3] = 0x00;
+        mac[4] = 0x00;
+        mac[5] = 0x00;
+        return;
+    }
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (const unsigned char *p =
+            reinterpret_cast<const unsigned char *>(bundleId); *p != '\0'; ++p) {
+        hash ^= static_cast<uint64_t>(*p);
+        hash *= UINT64_C(1099511628211);
+    }
+    mac[0] = 0x02; // locally administered, unicast
+    mac[1] = static_cast<uint8_t>((hash >> 0) & 0xFFu);
+    mac[2] = static_cast<uint8_t>((hash >> 8) & 0xFFu);
+    mac[3] = static_cast<uint8_t>((hash >> 16) & 0xFFu);
+    mac[4] = static_cast<uint8_t>((hash >> 24) & 0xFFu);
+    mac[5] = static_cast<uint8_t>((hash >> 32) & 0xFFu);
+}
+
+} // namespace
 #ifndef ARM_VFP_STATE
 #define ARM_VFP_STATE 2
 #endif
@@ -624,19 +733,147 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
     }
 
     // Never leak 64-bit host if_msghdr structs from PF_ROUTE into ARM32 buffers.
+    // Match both AF_UNSPEC (0) and AF_LINK (18) for NET_RT_IFLIST and synthesize
+    // an exact ARM32 if_msghdr + sockaddr_dl for en0 with a stable local MAC.
     if(namelen >= 5 && host_name[0] == CTL_NET &&
             host_name[1] == PF_ROUTE &&
-            host_name[2] == 0 && host_name[3] == 0 &&
+            host_name[2] == 0 &&
+            (host_name[3] == 0 || host_name[3] == AF_LINK) &&
             (host_name[4] == NET_RT_IFLIST ||
              host_name[4] == NET_RT_IFLIST2) &&
             !guest_newp && newlen == 0) {
-        if(guest_oldlenp) {
-            u32 zeroLength = 0;
-            if(Dynarmic_mem_1write(
-                    guest_oldlenp, sizeof(zeroLength),
-                    reinterpret_cast<char *>(&zeroLength)) != 0) {
-                return return_with_carry_direct(EFAULT, true);
+        if(host_name[4] == NET_RT_IFLIST2) {
+            if(guest_oldlenp) {
+                u32 zeroLength = 0;
+                if(Dynarmic_mem_1write(
+                        guest_oldlenp, sizeof(zeroLength),
+                        reinterpret_cast<char *>(&zeroLength)) != 0) {
+                    return return_with_carry_direct(EFAULT, true);
+                }
             }
+            return return_with_carry_direct(0, false);
+        }
+
+        struct __attribute__((packed, aligned(4))) GuestIfData32 {
+            uint8_t ifi_type;
+            uint8_t ifi_typelen;
+            uint8_t ifi_physical;
+            uint8_t ifi_addrlen;
+            uint8_t ifi_hdrlen;
+            uint8_t ifi_recvquota;
+            uint8_t ifi_xmitquota;
+            uint8_t ifi_unused1;
+            uint32_t ifi_mtu;
+            uint32_t ifi_metric;
+            uint32_t ifi_baudrate;
+            uint32_t ifi_ipackets;
+            uint32_t ifi_ierrors;
+            uint32_t ifi_opackets;
+            uint32_t ifi_oerrors;
+            uint32_t ifi_collisions;
+            uint32_t ifi_ibytes;
+            uint32_t ifi_obytes;
+            uint32_t ifi_imcasts;
+            uint32_t ifi_omcasts;
+            uint32_t ifi_iqdrops;
+            uint32_t ifi_noproto;
+            uint32_t ifi_recvtiming;
+            uint32_t ifi_xmittiming;
+            int32_t ifi_lastchange_sec;
+            int32_t ifi_lastchange_usec;
+            uint32_t ifi_unused2;
+            uint32_t ifi_hwassist;
+            uint32_t ifi_reserved1;
+            uint32_t ifi_reserved2;
+        };
+        struct __attribute__((packed, aligned(4))) GuestIfMsghdr32 {
+            uint16_t ifm_msglen;
+            uint8_t ifm_version;
+            uint8_t ifm_type;
+            int32_t ifm_addrs;
+            int32_t ifm_flags;
+            uint16_t ifm_index;
+            uint16_t _ifm_pad;
+            GuestIfData32 ifm_data;
+        };
+        struct __attribute__((packed, aligned(4))) GuestSockaddrDl32 {
+            uint8_t sdl_len;
+            uint8_t sdl_family;
+            uint16_t sdl_index;
+            uint8_t sdl_type;
+            uint8_t sdl_nlen;
+            uint8_t sdl_alen;
+            uint8_t sdl_slen;
+            char sdl_data[12];
+        };
+        struct __attribute__((packed, aligned(4))) GuestIfListMsg32 {
+            GuestIfMsghdr32 hdr;
+            GuestSockaddrDl32 dl;
+        };
+        static_assert(sizeof(GuestIfData32) == 96,
+            "unexpected ARM32 if_data layout");
+        static_assert(sizeof(GuestIfMsghdr32) == 112,
+            "unexpected ARM32 if_msghdr layout");
+        static_assert(sizeof(GuestSockaddrDl32) == 20,
+            "unexpected ARM32 sockaddr_dl layout");
+        static_assert(sizeof(GuestIfListMsg32) == 132,
+            "unexpected ARM32 NET_RT_IFLIST message layout");
+
+        const u32 msgLength = sizeof(GuestIfListMsg32);
+        if(guest_oldp && !guest_oldlenp) {
+            return return_with_carry_direct(EFAULT, true);
+        }
+        u32 guestCapacity = 0;
+        if(guest_oldp && Dynarmic_mem_1read(
+                guest_oldlenp, sizeof(guestCapacity),
+                reinterpret_cast<char *>(&guestCapacity)) != 0) {
+            return return_with_carry_direct(EFAULT, true);
+        }
+        if(guest_oldlenp && Dynarmic_mem_1write(
+                guest_oldlenp, sizeof(msgLength),
+                const_cast<char *>(reinterpret_cast<const char *>(&msgLength))) != 0) {
+            return return_with_carry_direct(EFAULT, true);
+        }
+        if(!guest_oldp) {
+            return return_with_carry_direct(0, false);
+        }
+        if(guestCapacity < msgLength) {
+            return return_with_carry_direct(ENOMEM, true);
+        }
+
+        GuestIfListMsg32 msg = {};
+        const uint16_t ifIndex =
+            namelen >= 6 && host_name[5] > 0
+                ? static_cast<uint16_t>(host_name[5]) : uint16_t{1};
+        msg.hdr.ifm_msglen = static_cast<uint16_t>(msgLength);
+        msg.hdr.ifm_version = RTM_VERSION;
+        msg.hdr.ifm_type = RTM_IFINFO;
+        msg.hdr.ifm_addrs = RTA_IFP;
+        msg.hdr.ifm_flags =
+            IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST;
+        msg.hdr.ifm_index = ifIndex;
+        msg.hdr.ifm_data.ifi_type = IFT_ETHER;
+        msg.hdr.ifm_data.ifi_typelen = 6;
+        msg.hdr.ifm_data.ifi_addrlen = 6;
+        msg.hdr.ifm_data.ifi_hdrlen = 14;
+        msg.hdr.ifm_data.ifi_mtu = 1500;
+
+        msg.dl.sdl_len = sizeof(GuestSockaddrDl32);
+        msg.dl.sdl_family = AF_LINK;
+        msg.dl.sdl_index = ifIndex;
+        msg.dl.sdl_type = IFT_ETHER;
+        msg.dl.sdl_nlen = 3;
+        msg.dl.sdl_alen = 6;
+        msg.dl.sdl_slen = 0;
+        memcpy(msg.dl.sdl_data, "en0", 3);
+        uint8_t mac[6] = {};
+        SynthesizeGuestMacAddress(mac);
+        memcpy(msg.dl.sdl_data + 3, mac, sizeof(mac));
+
+        if(Dynarmic_mem_1write(
+                guest_oldp, msgLength,
+                reinterpret_cast<char *>(&msg)) != 0) {
+            return return_with_carry_direct(EFAULT, true);
         }
         return return_with_carry_direct(0, false);
     }
@@ -1558,6 +1795,12 @@ static mach_msg_return_t debugger_aware_mach_msg(
     if ((option & (MACH_SEND_MSG | MACH_RCV_MSG)) == 0 ||
             (!guestDebuggerEnabled.load(std::memory_order_relaxed) &&
              !NativeGuestThreadsEnabled())) {
+        if ((option & MACH_RCV_MSG) != 0 &&
+                ((option & MACH_RCV_TIMEOUT) == 0 || timeout != 0)) {
+            GuestVmEpochParkGuard parkGuard;
+            return mach_msg(msg, option, send_size, rcv_size, rcv_name,
+                timeout, notify);
+        }
         return mach_msg(msg, option, send_size, rcv_size, rcv_name,
             timeout, notify);
     }
@@ -1631,9 +1874,16 @@ static mach_msg_return_t debugger_aware_mach_msg(
         hostOption |= MACH_RCV_INTERRUPT;
     }
 
-    const mach_msg_return_t result =
-        mach_msg(msg, hostOption, send_size, rcv_size, rcv_name, timeout,
-            notify);
+    mach_msg_return_t result = MACH_MSG_SUCCESS;
+    if ((hostOption & MACH_RCV_MSG) != 0 &&
+            ((hostOption & MACH_RCV_TIMEOUT) == 0 || timeout != 0)) {
+        GuestVmEpochParkGuard parkGuard;
+        result = mach_msg(msg, hostOption, send_size, rcv_size, rcv_name,
+            timeout, notify);
+    } else {
+        result = mach_msg(msg, hostOption, send_size, rcv_size, rcv_name,
+            timeout, notify);
+    }
     finishCall();
     if (stopRequested()) {
         (void)NativeThreadStatePauseHostWaitIfNeeded();
@@ -2598,6 +2848,15 @@ guest_mach_msg_trap(u32 guest_msg,
             reply->NDR = NDR_record;
             reply->RetCode = kr;
             if (kr == KERN_SUCCESS) {
+                if (IsGuestCalendarClockPort(host_header->msgh_request_port)) {
+                    const int64_t dateOffset = LC32FakeDateOffsetSeconds();
+                    if (dateOffset != 0) {
+                        const int64_t adjusted =
+                            static_cast<int64_t>(currentTime.tv_sec) + dateOffset;
+                        currentTime.tv_sec = static_cast<unsigned int>(
+                            adjusted >= 0 ? adjusted : 0);
+                    }
+                }
                 reply->cur_time = currentTime;
                 host_header->msgh_size = sizeof(*reply);
             } else {
@@ -7150,11 +7409,14 @@ int guest_gettimeofday(u32 guest_tp, u32 guest_tzp) {
     struct timeval host_tp;
     int result = syscallRetCarry(SYS_gettimeofday, &host_tp, NULL, 0,0,0,0,0);
     if (result == 0 && guest_tp != 0) {
+        const int64_t dateOffset = LC32FakeDateOffsetSeconds();
+        const int64_t adjustedSec =
+            static_cast<int64_t>(host_tp.tv_sec) + dateOffset;
         // time_t/suseconds_t are 64-bit in the arm64 host ABI but 32-bit in
         // this armv7 guest ABI.  Copying sizeof(host_tp) would overwrite the
         // eight bytes following the guest timeval.
         timeval_32 guest_tp_value = {
-            .tv_sec = static_cast<int32_t>(host_tp.tv_sec),
+            .tv_sec = static_cast<int32_t>(adjustedSec),
             .tv_usec = static_cast<int32_t>(host_tp.tv_usec),
         };
         Dynarmic_mem_1write(

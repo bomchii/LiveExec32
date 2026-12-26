@@ -5,7 +5,20 @@
 #import "LC32CoreMediaBridge.h"
 
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
+
+// Extended opcodes kept local here and in HostFrameworks/CoreMedia/CoreMedia.mm
+// so LC32CoreMediaBridge.h does not need to be modified.
+enum {
+    LC32CMBlockBufferCreateEmpty = LC32CMFormatDescriptionGetMediaSubType + 1,
+    LC32CMBlockBufferCreateWithMemoryBlock,
+    LC32CMBlockBufferAppendMemoryBlock,
+    LC32CMBlockBufferReplaceDataBytes,
+    LC32CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer,
+    LC32CMVideoFormatDescriptionCreateFromH264ParameterSets,
+    LC32CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
+};
 
 static pthread_once_t dispatcherOnce = PTHREAD_ONCE_INIT;
 static uint64_t dispatcherAddress;
@@ -288,4 +301,312 @@ FourCharCode CMFormatDescriptionGetMediaSubType(CMFormatDescriptionRef desc) {
     const uint64_t slots[] = {Host(desc)};
     return (FourCharCode)Dispatch(
         LC32CMFormatDescriptionGetMediaSubType, slots, 1);
+}
+
+static char LC32H264ParameterSetsKey;
+
+static void LC32InvalidateBlockBufferCache(CMBlockBufferRef theBuffer) {
+    if(!theBuffer) return;
+    @synchronized((id)theBuffer) {
+        objc_setAssociatedObject((id)theBuffer, &LC32BlockBufferDataKey,
+            nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+OSStatus CMBlockBufferCreateEmpty(CFAllocatorRef structureAllocator,
+                                  uint32_t capacity,
+                                  CMBlockBufferFlags flags,
+                                  CMBlockBufferRef *blockBufferOut) {
+    if(!blockBufferOut) return kCMBlockBufferBadPointerParameterErr;
+    *blockBufferOut = NULL;
+    const uint64_t slots[] = {
+        Allocator(structureAllocator),
+        (uint64_t)capacity,
+        (uint64_t)flags,
+        (uint32_t)(uintptr_t)blockBufferOut,
+    };
+    return (OSStatus)Dispatch((LC32CoreMediaOpcode)LC32CMBlockBufferCreateEmpty,
+        slots, 4);
+}
+
+OSStatus CMBlockBufferCreateWithMemoryBlock(
+        CFAllocatorRef structureAllocator,
+        void *memoryBlock,
+        size_t blockLength,
+        CFAllocatorRef blockAllocator,
+        const CMBlockBufferCustomBlockSource *customBlockSource,
+        size_t offsetToData,
+        size_t dataLength,
+        CMBlockBufferFlags flags,
+        CMBlockBufferRef *blockBufferOut) {
+    if(!blockBufferOut) return kCMBlockBufferBadPointerParameterErr;
+    *blockBufferOut = NULL;
+    if(customBlockSource) return kCMBlockBufferBadCustomBlockSourceErr;
+    (void)blockAllocator;
+    const uint64_t slots[] = {
+        Allocator(structureAllocator),
+        (uint32_t)(uintptr_t)memoryBlock,
+        (uint64_t)blockLength,
+        (uint64_t)offsetToData,
+        (uint64_t)dataLength,
+        (uint64_t)flags,
+        (uint32_t)(uintptr_t)blockBufferOut,
+    };
+    return (OSStatus)Dispatch(
+        (LC32CoreMediaOpcode)LC32CMBlockBufferCreateWithMemoryBlock, slots, 7);
+}
+
+OSStatus CMBlockBufferAppendMemoryBlock(
+        CMBlockBufferRef theBuffer,
+        void *memoryBlock,
+        size_t blockLength,
+        CFAllocatorRef blockAllocator,
+        const CMBlockBufferCustomBlockSource *customBlockSource,
+        size_t offsetToData,
+        size_t dataLength,
+        CMBlockBufferFlags flags) {
+    if(!theBuffer) return kCMBlockBufferStructureAllocationFailedErr;
+    if(customBlockSource) return kCMBlockBufferBadCustomBlockSourceErr;
+    (void)blockAllocator;
+    const uint64_t slots[] = {
+        Host(theBuffer),
+        (uint32_t)(uintptr_t)memoryBlock,
+        (uint64_t)blockLength,
+        (uint64_t)offsetToData,
+        (uint64_t)dataLength,
+        (uint64_t)flags,
+    };
+    const OSStatus status = (OSStatus)Dispatch(
+        (LC32CoreMediaOpcode)LC32CMBlockBufferAppendMemoryBlock, slots, 6);
+    if(status == kCMBlockBufferNoErr) LC32InvalidateBlockBufferCache(theBuffer);
+    return status;
+}
+
+OSStatus CMBlockBufferReplaceDataBytes(const void *sourceBytes,
+                                       CMBlockBufferRef destinationBuffer,
+                                       size_t offsetIntoDestination,
+                                       size_t dataLength) {
+    if(!destinationBuffer) return kCMBlockBufferStructureAllocationFailedErr;
+    if(dataLength && !sourceBytes) return kCMBlockBufferBadPointerParameterErr;
+    const uint64_t slots[] = {
+        (uint32_t)(uintptr_t)sourceBytes,
+        Host(destinationBuffer),
+        (uint64_t)offsetIntoDestination,
+        (uint64_t)dataLength,
+    };
+    const OSStatus status = (OSStatus)Dispatch(
+        (LC32CoreMediaOpcode)LC32CMBlockBufferReplaceDataBytes, slots, 4);
+    if(status == kCMBlockBufferNoErr)
+        LC32InvalidateBlockBufferCache(destinationBuffer);
+    return status;
+}
+
+OSStatus CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        CMSampleBufferRef sbuf,
+        size_t *bufferListSizeNeededOut,
+        AudioBufferList *bufferListOut,
+        size_t bufferListSize,
+        CFAllocatorRef blockBufferStructureAllocator,
+        CFAllocatorRef blockBufferMemoryAllocator,
+        uint32_t flags,
+        CMBlockBufferRef *blockBufferOut) {
+    if(bufferListSizeNeededOut) *bufferListSizeNeededOut = 0;
+    if(blockBufferOut) *blockBufferOut = NULL;
+    if(!sbuf) return kCMSampleBufferError_RequiredParameterMissing;
+
+    uint32_t neededBytes = 0;
+    uint32_t guestBlock = 0;
+    uint32_t metaOut[4] = {0, 0, 0, 0};
+    // metaOut: [0] = neededBytes (AudioBufferList size),
+    //          [1] = bufferCount,
+    //          [2] = payloadBytes,
+    //          [3] = reserved
+    const uint64_t querySlots[] = {
+        Host(sbuf),
+        (uint32_t)(uintptr_t)metaOut,
+        0u, // descOut (query mode)
+        0u, // maxDescCount
+        Allocator(blockBufferStructureAllocator),
+        Allocator(blockBufferMemoryAllocator),
+        (uint64_t)flags,
+        (uint32_t)(uintptr_t)&guestBlock,
+    };
+    OSStatus status = (OSStatus)Dispatch(
+        (LC32CoreMediaOpcode)
+            LC32CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer,
+        querySlots, 8);
+    if(status != noErr) return status;
+
+    neededBytes = metaOut[0];
+    const uint32_t bufferCount = metaOut[1];
+    if(bufferListSizeNeededOut) *bufferListSizeNeededOut = neededBytes;
+    if(!bufferListOut) {
+        if(guestBlock) CFRelease((CFTypeRef)(uintptr_t)guestBlock);
+        return noErr;
+    }
+    if(bufferListSize < neededBytes || !bufferCount || bufferCount > 256) {
+        if(guestBlock) CFRelease((CFTypeRef)(uintptr_t)guestBlock);
+        return kCMSampleBufferError_ArrayTooSmall;
+    }
+
+    // Read (mNumberChannels, mDataByteSize, mDataOffset) descriptors.
+    struct GuestAudioBufDesc {
+        uint32_t channels;
+        uint32_t byteSize;
+        uint32_t offset;
+    };
+    struct GuestAudioBufDesc *descs = (struct GuestAudioBufDesc *)calloc(
+        bufferCount, sizeof(*descs));
+    if(!descs) {
+        if(guestBlock) CFRelease((CFTypeRef)(uintptr_t)guestBlock);
+        return kCMSampleBufferError_AllocationFailed;
+    }
+    uint32_t descBlock = 0;
+    const uint64_t fetchSlots[] = {
+        Host(sbuf),
+        (uint32_t)(uintptr_t)metaOut,
+        (uint32_t)(uintptr_t)descs,
+        (uint64_t)bufferCount,
+        Allocator(blockBufferStructureAllocator),
+        Allocator(blockBufferMemoryAllocator),
+        (uint64_t)flags,
+        (uint32_t)(uintptr_t)&descBlock,
+    };
+    if(guestBlock) CFRelease((CFTypeRef)(uintptr_t)guestBlock);
+    status = (OSStatus)Dispatch(
+        (LC32CoreMediaOpcode)
+            LC32CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer,
+        fetchSlots, 8);
+    if(status != noErr) {
+        free(descs);
+        if(descBlock) CFRelease((CFTypeRef)(uintptr_t)descBlock);
+        return status;
+    }
+
+    CMBlockBufferRef blockBuf = (CMBlockBufferRef)(uintptr_t)descBlock;
+    char *basePtr = NULL;
+    size_t totalLen = 0;
+    if(blockBuf) {
+        status = CMBlockBufferGetDataPointer(blockBuf, 0, NULL, &totalLen,
+            &basePtr);
+        if(status != kCMBlockBufferNoErr) {
+            free(descs);
+            CFRelease(blockBuf);
+            return status;
+        }
+    }
+
+    bufferListOut->mNumberBuffers = bufferCount;
+    for(uint32_t i = 0; i < bufferCount; ++i) {
+        bufferListOut->mBuffers[i].mNumberChannels = descs[i].channels;
+        bufferListOut->mBuffers[i].mDataByteSize = descs[i].byteSize;
+        if(descs[i].byteSize && basePtr &&
+           (size_t)descs[i].offset + descs[i].byteSize <= totalLen) {
+            bufferListOut->mBuffers[i].mData = basePtr + descs[i].offset;
+        } else {
+            bufferListOut->mBuffers[i].mData = NULL;
+        }
+    }
+    free(descs);
+
+    if(blockBufferOut) {
+        *blockBufferOut = blockBuf;
+    } else if(blockBuf) {
+        CFRelease(blockBuf);
+    }
+    return noErr;
+}
+
+OSStatus CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        CFAllocatorRef allocator,
+        size_t parameterSetCount,
+        const uint8_t * const *parameterSetPointers,
+        const size_t *parameterSetSizes,
+        int NALUnitHeaderLength,
+        CMFormatDescriptionRef *formatDescriptionOut) {
+    if(!formatDescriptionOut) return kCMFormatDescriptionError_InvalidParameter;
+    *formatDescriptionOut = NULL;
+    if(!parameterSetCount || parameterSetCount > 64 ||
+       !parameterSetPointers || !parameterSetSizes) {
+        return kCMFormatDescriptionError_InvalidParameter;
+    }
+    const uint64_t slots[] = {
+        Allocator(allocator),
+        (uint64_t)parameterSetCount,
+        (uint32_t)(uintptr_t)parameterSetPointers,
+        (uint32_t)(uintptr_t)parameterSetSizes,
+        (uint64_t)(int64_t)NALUnitHeaderLength,
+        (uint32_t)(uintptr_t)formatDescriptionOut,
+    };
+    return (OSStatus)Dispatch(
+        (LC32CoreMediaOpcode)
+            LC32CMVideoFormatDescriptionCreateFromH264ParameterSets,
+        slots, 6);
+}
+
+OSStatus CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+        CMFormatDescriptionRef videoDesc,
+        size_t parameterSetIndex,
+        const uint8_t **parameterSetPointerOut,
+        size_t *parameterSetSizeOut,
+        size_t *parameterSetCountOut,
+        int *NALUnitHeaderLengthOut) {
+    if(parameterSetPointerOut) *parameterSetPointerOut = NULL;
+    if(parameterSetSizeOut) *parameterSetSizeOut = 0;
+    if(parameterSetCountOut) *parameterSetCountOut = 0;
+    if(NALUnitHeaderLengthOut) *NALUnitHeaderLengthOut = 0;
+    if(!videoDesc) return kCMFormatDescriptionError_InvalidParameter;
+
+    uint32_t meta[3] = {0, 0, 0}; // [0]=size, [1]=count, [2]=nalLen
+    const uint64_t querySlots[] = {
+        Host(videoDesc),
+        (uint64_t)parameterSetIndex,
+        0u, // dstBytes
+        0u, // dstCapacity
+        (uint32_t)(uintptr_t)meta,
+    };
+    OSStatus status = (OSStatus)Dispatch(
+        (LC32CoreMediaOpcode)
+            LC32CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
+        querySlots, 5);
+    if(status != noErr) return status;
+
+    const uint32_t paramSize = meta[0];
+    if(parameterSetSizeOut) *parameterSetSizeOut = paramSize;
+    if(parameterSetCountOut) *parameterSetCountOut = meta[1];
+    if(NALUnitHeaderLengthOut) *NALUnitHeaderLengthOut = (int)(int32_t)meta[2];
+    if(!parameterSetPointerOut || !paramSize) return noErr;
+
+    NSData *cached = nil;
+    @synchronized((id)videoDesc) {
+        NSMutableDictionary *dict = objc_getAssociatedObject((id)videoDesc,
+            &LC32H264ParameterSetsKey);
+        if(!dict) {
+            dict = [NSMutableDictionary dictionary];
+            objc_setAssociatedObject((id)videoDesc, &LC32H264ParameterSetsKey,
+                dict, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        NSNumber *key = @(parameterSetIndex);
+        cached = dict[key];
+        if(!cached || cached.length != paramSize) {
+            NSMutableData *data = [NSMutableData dataWithLength:paramSize];
+            if(!data) return kCMFormatDescriptionError_AllocationFailed;
+            const uint64_t copySlots[] = {
+                Host(videoDesc),
+                (uint64_t)parameterSetIndex,
+                (uint32_t)(uintptr_t)data.mutableBytes,
+                (uint64_t)paramSize,
+                (uint32_t)(uintptr_t)meta,
+            };
+            status = (OSStatus)Dispatch(
+                (LC32CoreMediaOpcode)
+                    LC32CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
+                copySlots, 5);
+            if(status != noErr) return status;
+            dict[key] = data;
+            cached = data;
+        }
+    }
+    *parameterSetPointerOut = (const uint8_t *)cached.bytes;
+    return noErr;
 }

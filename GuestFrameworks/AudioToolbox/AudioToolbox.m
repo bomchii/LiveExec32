@@ -777,6 +777,10 @@ static void LC32SilentAudioConvertBusToMonoFloat(
     const BOOL isFloat = (inFormat->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
     const BOOL isSignedInt =
         (inFormat->mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0;
+    const UInt32 fractionBits =
+        (inFormat->mFormatFlags & (0x3Fu << 7)) >> 7;
+    const Float32 sint32Scale = ldexpf(1.0f,
+        -(int)(fractionBits ? fractionBits : 31u));
     const BOOL isNonInterleaved =
         (inFormat->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
     const UInt32 channels =
@@ -806,7 +810,7 @@ static void LC32SilentAudioConvertBusToMonoFloat(
                 } else if(isSignedInt && bits == 32u) {
                     if((f + 1u) * sizeof(int32_t) <= b->mDataByteSize)
                         sum += (Float32)((const int32_t *)b->mData)[f] *
-                               (1.0f / 2147483648.0f);
+                               sint32Scale;
                 }
             }
             dstMono[f] = sum * invBufs;
@@ -828,7 +832,7 @@ static void LC32SilentAudioConvertBusToMonoFloat(
             } else if(isSignedInt && bits == 32u) {
                 if((idx + 1u) * sizeof(int32_t) <= buf0->mDataByteSize)
                     sum += (Float32)((const int32_t *)buf0->mData)[idx] *
-                           (1.0f / 2147483648.0f);
+                           sint32Scale;
             }
         }
         dstMono[f] = sum * invChannels;
@@ -1568,6 +1572,7 @@ static void *LC32SilentAudioPumpMain(void *context) {
         LC32SilentAudioResetBufferList(pump);
         AudioUnitRenderActionFlags actionFlags = 0;
         AudioTimeStamp timeStamp = {0};
+        sampleTime += pump->numberFrames;
         timeStamp.mSampleTime = sampleTime;
         timeStamp.mFlags = kAudioTimeStampSampleTimeValid;
         const size_t notifyCount =
@@ -1605,7 +1610,6 @@ static void *LC32SilentAudioPumpMain(void *context) {
             pump->renderNotifySnapshot, notifyCount, &actionFlags,
             postFlags, &timeStamp, 0, pump->numberFrames,
             pump->bufferList);
-        sampleTime += pump->numberFrames;
 
         BOOL hostPaced = NO;
         const uint32_t hostOutputToken = __atomic_load_n(
@@ -1651,6 +1655,12 @@ static void *LC32SilentAudioPumpMain(void *context) {
  * The new thread remains idle until AudioOutputUnitStart publishes started. */
 static OSStatus LC32SilentAudioPrepareThreadLocked(
         LC32SilentAudioUnit *unit) {
+    LC32SilentAudioUnit *mixer = unit->connectedMixer;
+    if(mixer) {
+        pthread_mutex_lock(&mixer->mutex);
+        if(!mixer->disposed) unit->format = mixer->format;
+        pthread_mutex_unlock(&mixer->mutex);
+    }
     LC32SilentAudioPump *pump = LC32SilentAudioCreatePump(unit);
     if(!pump) return kAudio_MemFullError;
     __atomic_store_n(&unit->stopRequested, 0, __ATOMIC_RELEASE);
@@ -2166,6 +2176,31 @@ static OSStatus LC32AudioUnitSetProperty(AudioUnit inUnit, AudioUnitPropertyID i
                 return noErr;
             }
         }
+        if(inID == kAudioUnitProperty_SampleRate &&
+           inDataSize == sizeof(Float64)) {
+            const Float64 rate = *(const Float64 *)inData;
+            if(!isfinite(rate) || !(rate >= 1.0 && rate <= 384000.0)) {
+                pthread_mutex_unlock(&silent->mutex);
+                return kAudioUnitErr_InvalidPropertyValue;
+            }
+            if(inScope == kAudioUnitScope_Input &&
+               inElement < silent->mixerInputBusCount) {
+                silent->mixerInputFormats[inElement].mSampleRate = rate;
+                pthread_mutex_unlock(&silent->mutex);
+                return noErr;
+            }
+            if((inScope == kAudioUnitScope_Output ||
+                inScope == kAudioUnitScope_Global) && inElement == 0) {
+                if(silent->initialized &&
+                   silent->format.mSampleRate != rate) {
+                    pthread_mutex_unlock(&silent->mutex);
+                    return kAudioUnitErr_Initialized;
+                }
+                silent->format.mSampleRate = rate;
+                pthread_mutex_unlock(&silent->mutex);
+                return noErr;
+            }
+        }
     } else if(silent->kind == LC32SilentAudioUnitKindAUConverter ||
               silent->kind == LC32SilentAudioUnitKindMusicDevice) {
         if(inID == kAudioUnitProperty_StreamFormat &&
@@ -2535,6 +2570,31 @@ OSStatus AudioUnitGetProperty(AudioUnit inUnit, AudioUnitPropertyID inID,
                 return kAudio_ParamError;
             }
             memcpy(outData, format, required);
+            *ioDataSize = required;
+            pthread_mutex_unlock(&silent->mutex);
+            return noErr;
+        }
+    }
+
+    if((silent->kind == LC32SilentAudioUnitKindSpatialMixer ||
+        silent->kind == LC32SilentAudioUnitKindMultiChannelMixer) &&
+       inID == kAudioUnitProperty_SampleRate) {
+        const AudioStreamBasicDescription *format = NULL;
+        if(inScope == kAudioUnitScope_Input &&
+                inElement < silent->mixerInputBusCount) {
+            format = &silent->mixerInputFormats[inElement];
+        } else if((inScope == kAudioUnitScope_Output ||
+                   inScope == kAudioUnitScope_Global) && inElement == 0) {
+            format = &silent->format;
+        }
+        if(format) {
+            const UInt32 required = sizeof(Float64);
+            if(*ioDataSize < required) {
+                *ioDataSize = required;
+                pthread_mutex_unlock(&silent->mutex);
+                return kAudio_ParamError;
+            }
+            memcpy(outData, &format->mSampleRate, required);
             *ioDataSize = required;
             pthread_mutex_unlock(&silent->mutex);
             return noErr;
@@ -3685,10 +3745,31 @@ static void LC32AudioSessionInvokeInterruption(uint32_t callbackAddress,
 
 static void LC32AudioSessionInvokePropertyListener(uint32_t callbackAddress,
                                                    void *clientData,
-                                                   uint32_t propertyID) {
+                                                   uint32_t propertyID,
+                                                   uint32_t reason) {
     if(!callbackAddress) return;
     AudioSessionPropertyListener callback =
         (AudioSessionPropertyListener)(uintptr_t)callbackAddress;
+    if((AudioSessionPropertyID)propertyID ==
+            kAudioSessionProperty_AudioRouteChange) {
+        SInt32 reasonValue = (SInt32)reason;
+        CFNumberRef reasonNumber = CFNumberCreate(
+            kCFAllocatorDefault, kCFNumberSInt32Type, &reasonValue);
+        const void *keys[1] = { kAudioSession_RouteChangeKey_Reason };
+        const void *values[1] = { reasonNumber };
+        CFDictionaryRef dict = reasonNumber
+            ? CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks)
+            : CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks);
+        callback(clientData, (AudioSessionPropertyID)propertyID,
+            (UInt32)sizeof(CFDictionaryRef), dict ? (const void *)&dict : NULL);
+        if(dict) CFRelease(dict);
+        if(reasonNumber) CFRelease(reasonNumber);
+        return;
+    }
     callback(clientData, (AudioSessionPropertyID)propertyID, 0, NULL);
 }
 

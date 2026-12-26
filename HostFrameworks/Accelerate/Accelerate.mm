@@ -4,8 +4,11 @@
 #include "../../GuestFrameworks/Accelerate/LC32AccelerateBridge.h"
 
 #include <algorithm>
+#include <mutex>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -70,6 +73,127 @@ bool Scatter(uint32_t address, int32_t stride, uint32_t index,
         if(!WriteFloat(ElementAddress(address, stride, index + i), values[i])) return false;
     }
     return true;
+}
+
+std::mutex FFTSetupCacheMutex;
+std::unordered_map<uint64_t, FFTSetup> FFTSetupCache;
+
+FFTSetup CachedFFTSetup(uint32_t log2n, uint32_t radix) {
+    const uint64_t key = (uint64_t(radix) << 32) | log2n;
+    std::lock_guard<std::mutex> lock(FFTSetupCacheMutex);
+    auto it = FFTSetupCache.find(key);
+    if(it != FFTSetupCache.end()) return it->second;
+    FFTSetup setup = vDSP_create_fftsetup(log2n, static_cast<FFTRadix>(radix));
+    if(setup) FFTSetupCache[key] = setup;
+    return setup;
+}
+
+uint32_t DispatchFFT2D(uint32_t guestCall, bool realPacked) {
+    LC32AccelerateFFT2DCall call;
+    if(!Range(guestCall, sizeof(call)) ||
+            !read_guest_memory_with_permissions(guestCall, &call, sizeof(call), PROT_READ) ||
+            call.version != LC32AccelerateABIVersion) {
+        return 0;
+    }
+    if(call.setupLog2n > 20 ||
+            (realPacked ? call.log2n0 == 0 : false) ||
+            call.log2n0 > call.setupLog2n || call.log2n1 > call.setupLog2n ||
+            call.log2n0 + call.log2n1 > 24 ||
+            call.ic0 == 0 ||
+            (call.direction != kFFTDirection_Forward &&
+             call.direction != kFFTDirection_Inverse)) {
+        return 0;
+    }
+    if(call.setupRadix != kFFTRadix2 && call.setupRadix != kFFTRadix3 &&
+            call.setupRadix != kFFTRadix5) {
+        return 0;
+    }
+
+    const uint64_t n0 = realPacked
+        ? (uint64_t(1) << (call.log2n0 - 1))
+        : (uint64_t(1) << call.log2n0);
+    const uint64_t n1 = uint64_t(1) << call.log2n1;
+    const uint64_t totalElements = n0 * n1;
+    if(totalElements == 0 || totalElements > (8u << 20)) return 0;
+
+    const int64_t ic1 = call.ic1 == 0
+        ? int64_t(call.ic0) * int64_t(n0)
+        : int64_t(call.ic1);
+
+    auto computeRowAddr = [](uint32_t base, int64_t rowStride, uint64_t row,
+                             uint32_t &out) -> bool {
+        if(!Range(base, FloatBytes)) return false;
+        if(row == 0 || rowStride == 0) {
+            out = base;
+            return true;
+        }
+        if(rowStride > 0) {
+            const uint64_t maxFloats =
+                (UINT32_MAX - (FloatBytes - 1) - base) / FloatBytes;
+            if(static_cast<uint64_t>(rowStride) > maxFloats / row) return false;
+            out = static_cast<uint32_t>(
+                uint64_t(base) + static_cast<uint64_t>(rowStride) * row * FloatBytes);
+            return true;
+        }
+        const uint64_t absStride = static_cast<uint64_t>(-rowStride);
+        const uint64_t maxBackFloats = (base - 1) / FloatBytes;
+        if(absStride > maxBackFloats / row) return false;
+        out = static_cast<uint32_t>(uint64_t(base) - absStride * row * FloatBytes);
+        return true;
+    };
+
+    // Validate all guest row bounds before reading or mutating memory.
+    for(uint64_t row = 0; row < n1; ++row) {
+        uint32_t rowReal = 0;
+        uint32_t rowImag = 0;
+        if(!computeRowAddr(call.realp, ic1, row, rowReal) ||
+                !computeRowAddr(call.imagp, ic1, row, rowImag) ||
+                !VectorRange(rowReal, call.ic0, static_cast<uint32_t>(n0)) ||
+                !VectorRange(rowImag, call.ic0, static_cast<uint32_t>(n0))) {
+            return 0;
+        }
+    }
+
+    FFTSetup setup = CachedFFTSetup(call.setupLog2n, call.setupRadix);
+    if(!setup) return 0;
+
+    std::vector<float> realBuf(totalElements);
+    std::vector<float> imagBuf(totalElements);
+    for(uint64_t row = 0; row < n1; ++row) {
+        uint32_t rowReal = 0;
+        uint32_t rowImag = 0;
+        if(!computeRowAddr(call.realp, ic1, row, rowReal) ||
+                !computeRowAddr(call.imagp, ic1, row, rowImag) ||
+                !Gather(rowReal, call.ic0, 0, static_cast<uint32_t>(n0), 0.0f,
+                    realBuf.data() + row * n0) ||
+                !Gather(rowImag, call.ic0, 0, static_cast<uint32_t>(n0), 0.0f,
+                    imagBuf.data() + row * n0)) {
+            return 0;
+        }
+    }
+
+    DSPSplitComplex split = { realBuf.data(), imagBuf.data() };
+    if(realPacked) {
+        vDSP_fft2d_zrip(setup, &split, 1, 0, call.log2n0, call.log2n1,
+            static_cast<FFTDirection>(call.direction));
+    } else {
+        vDSP_fft2d_zip(setup, &split, 1, 0, call.log2n0, call.log2n1,
+            static_cast<FFTDirection>(call.direction));
+    }
+
+    for(uint64_t row = 0; row < n1; ++row) {
+        uint32_t rowReal = 0;
+        uint32_t rowImag = 0;
+        if(!computeRowAddr(call.realp, ic1, row, rowReal) ||
+                !computeRowAddr(call.imagp, ic1, row, rowImag) ||
+                !Scatter(rowReal, call.ic0, 0, static_cast<uint32_t>(n0),
+                    realBuf.data() + row * n0) ||
+                !Scatter(rowImag, call.ic0, 0, static_cast<uint32_t>(n0),
+                    imagBuf.data() + row * n0)) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 } // namespace
@@ -151,4 +275,12 @@ extern "C" uint32_t LC32_Accelerate_Dispatch(uint32_t operation, uint32_t guestC
         index += count;
     }
     return !reduction || WriteFloat(call.output, total);
+}
+
+extern "C" uint32_t LC32_Accelerate_FFT2D_ZRIPT(uint32_t guestCall, uint32_t, uint32_t) {
+    return DispatchFFT2D(guestCall, true);
+}
+
+extern "C" uint32_t LC32_Accelerate_FFT2D_ZIPT(uint32_t guestCall, uint32_t, uint32_t) {
+    return DispatchFFT2D(guestCall, false);
 }

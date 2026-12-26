@@ -30,16 +30,33 @@ typedef enum {
     LC32AccelerateSVESq,
 } LC32AccelerateOpcode;
 
+typedef struct {
+    uint32_t version;
+    uint32_t setupLog2n;
+    uint32_t setupRadix;
+    uint32_t realp;
+    uint32_t imagp;
+    int32_t ic0;
+    int32_t ic1;
+    uint32_t log2n0;
+    uint32_t log2n1;
+    int32_t direction;
+} LC32AccelerateFFT2DCall;
+
 #ifdef __cplusplus
 static_assert(sizeof(LC32AccelerateCall) == 36 &&
     offsetof(LC32AccelerateCall, strideA) == 20 &&
     offsetof(LC32AccelerateCall, count) == 32,
     "Accelerate request layout must match ARM32");
+static_assert(sizeof(LC32AccelerateFFT2DCall) == 40,
+    "Accelerate FFT2D layout must match ARM32");
 #else
 _Static_assert(sizeof(LC32AccelerateCall) == 36 &&
     offsetof(LC32AccelerateCall, strideA) == 20 &&
     offsetof(LC32AccelerateCall, count) == 32,
     "Accelerate request layout must match ARM64");
+_Static_assert(sizeof(LC32AccelerateFFT2DCall) == 40,
+    "Accelerate FFT2D layout must match ARM64");
 #endif
 
 #endif

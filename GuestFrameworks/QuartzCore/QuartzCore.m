@@ -2,13 +2,78 @@
 #import <Foundation/Foundation+LC32.h>
 
 #include <mach/mach_time.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+static pthread_once_t LC32MediaTimeConfigOnce = PTHREAD_ONCE_INIT;
+static BOOL LC32MediaTimeTransformEnabled;
+static double LC32MediaTimeScale = 1.0;
+static _Atomic uint64_t LC32MediaTimeBaseTicks;
+static uint64_t LC32HostTransformMonotonicTicks;
+
+static void LC32InitMediaTimeConfig(void) {
+    /* Resolve optional host symbol marker cleanly (64-bit tick transform is
+     * applied locally here to avoid 32-bit return truncation over SVC 1002). */
+    LC32HostTransformMonotonicTicks =
+        LC32Dlsym("LC32TransformMonotonicTicks", NO);
+    (void)LC32HostTransformMonotonicTicks;
+
+    BOOL rebase = NO;
+    const char *rebaseEnv = getenv("LC32_REBASE_MONOTONIC_TIME");
+    if(rebaseEnv && strcmp(rebaseEnv, "1") == 0) {
+        rebase = YES;
+    }
+    double scale = 1.0;
+    const char *scaleEnv = getenv("LC32_TIME_SCALE");
+    if(scaleEnv && scaleEnv[0] != '\0') {
+        char *end = NULL;
+        const double parsed = strtod(scaleEnv, &end);
+        if(end != scaleEnv && isfinite(parsed) && parsed > 0.0) {
+            if(parsed < 0.1) scale = 0.1;
+            else if(parsed > 10.0) scale = 10.0;
+            else scale = parsed;
+        }
+    }
+    LC32MediaTimeScale = scale;
+    LC32MediaTimeTransformEnabled = (rebase || scale != 1.0);
+}
+
+static uint64_t LC32TransformGuestMonotonicTicks(uint64_t rawTicks) {
+    pthread_once(&LC32MediaTimeConfigOnce, LC32InitMediaTimeConfig);
+    if(!LC32MediaTimeTransformEnabled) {
+        return rawTicks;
+    }
+    uint64_t base = atomic_load_explicit(
+        &LC32MediaTimeBaseTicks, memory_order_acquire);
+    if(base == 0) {
+        uint64_t expected = 0;
+        const uint64_t seed = rawTicks != 0 ? rawTicks : 1u;
+        if(atomic_compare_exchange_strong_explicit(
+                &LC32MediaTimeBaseTicks, &expected, seed,
+                memory_order_acq_rel, memory_order_acquire)) {
+            base = seed;
+        } else {
+            base = expected;
+        }
+    }
+    const uint64_t delta = rawTicks >= base ? (rawTicks - base) : 0u;
+    if(LC32MediaTimeScale == 1.0) {
+        return delta;
+    }
+    return (uint64_t)((double)delta * LC32MediaTimeScale);
+}
 
 CFTimeInterval CACurrentMediaTime(void) {
     mach_timebase_info_data_t timebase = {0};
     if(mach_timebase_info(&timebase) != KERN_SUCCESS || !timebase.denom) {
         return 0;
     }
-    return (CFTimeInterval)mach_absolute_time() *
+    const uint64_t ticks =
+        LC32TransformGuestMonotonicTicks(mach_absolute_time());
+    return (CFTimeInterval)ticks *
         (CFTimeInterval)timebase.numer /
         (CFTimeInterval)timebase.denom / 1000000000.0;
 }

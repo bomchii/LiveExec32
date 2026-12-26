@@ -388,6 +388,41 @@ ensure_compatibility_symlink \
 ensure_compatibility_symlink \
     "$RAMDISK_ROOT/usr/lib/libiconv.dylib" libiconv.2.4.0.dylib
 
+# Emit /usr/lib/libcharset.1.dylib re-exporting /usr/lib/libiconv.2.dylib
+# (build-libiconv.sh already compiles localcharset.c into libiconv.2.dylib).
+libcharset_destination="$RAMDISK_ROOT/usr/lib/libcharset.1.dylib"
+charset_sdk="${LC32_GUEST_SDK:-$REPO_ROOT/tmp/iPhoneOS10.3.sdk}"
+if [ ! -d "$charset_sdk" ] && command -v xcrun >/dev/null 2>&1; then
+    charset_sdk=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)
+fi
+if [ -n "$charset_sdk" ] && [ -d "$charset_sdk" ] && command -v xcrun >/dev/null 2>&1; then
+    charset_cc=$(xcrun --find clang)
+    charset_stub_dir=$(mktemp -d "${TMPDIR:-/tmp}/lc32-libcharset.XXXXXX")
+    printf 'typedef int lc32_libcharset_reexport_unused;\n' > "$charset_stub_dir/stub.c"
+    "$charset_cc" -arch armv7s -isysroot "$charset_sdk" \
+        -miphoneos-version-min=10.3 -dynamiclib \
+        -compatibility_version 2.0.0 -current_version 2.0.0 \
+        -Wl,-install_name,/usr/lib/libcharset.1.dylib \
+        -Wl,-reexport_library,"$libiconv_source" \
+        -o "$charset_stub_dir/libcharset.1.dylib" \
+        "$charset_stub_dir/stub.c"
+    if ! file "$charset_stub_dir/libcharset.1.dylib" | grep -q 'arm_v7s'; then
+        rm -rf "$charset_stub_dir"
+        echo "Guest libcharset.1.dylib is not armv7s" >&2
+        exit 1
+    fi
+    charset_id=$(otool -D "$charset_stub_dir/libcharset.1.dylib" | tail -n 1)
+    if [ "$charset_id" != /usr/lib/libcharset.1.dylib ]; then
+        rm -rf "$charset_stub_dir"
+        echo "Unexpected guest libcharset install name: $charset_id" >&2
+        exit 1
+    fi
+    install -m 0755 "$charset_stub_dir/libcharset.1.dylib" "$libcharset_destination"
+    rm -rf "$charset_stub_dir"
+    ensure_compatibility_symlink \
+        "$RAMDISK_ROOT/usr/lib/libcharset.dylib" libcharset.1.dylib
+fi
+
 # Invert libstdc++.6.dylib / libstdc++.6.0.9.dylib so the primary LC_ID_DYLIB
 # path holds the real armv7s Mach-O binary rather than a ZIP symlink that
 # sideloaders/unzippers may flatten into a 21-byte text file (#58, #86).

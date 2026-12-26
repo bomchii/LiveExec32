@@ -20,12 +20,14 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <string>
 #include <strings.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // These Objective-C runtime entry points let the host manipulate ownership
@@ -151,6 +153,24 @@ static void LC32ClearGuestSelfIfEqual(id hostObject,
                                       u32 expectedGuestObject);
 static u32 LC32ReleaseNativeProxyOwnership(
     u32 guestObject, u64 hostAddress, bool releaseHostOwnership);
+static inline bool LC32HostObjectIsTaggedPointer(id object) {
+#if defined(__arm64__)
+    return (reinterpret_cast<uintptr_t>(object) & (uintptr_t(1) << 63)) != 0;
+#elif defined(__x86_64__)
+    return (reinterpret_cast<uintptr_t>(object) & uintptr_t(1)) != 0;
+#else
+    (void)object;
+    return false;
+#endif
+}
+static void LC32AssociateEnumeratorOwner(
+    id enumerator, id owner, bool forKeys);
+static id LC32RetainEnumeratorOwner(id enumerator, bool *outForKeys);
+static void LC32AssociateCollectionViewOwner(id view, id owner);
+static id LC32RetainCollectionViewOwner(id view);
+static void LC32ForgetDirectlyDeallocatedGuest(u32 guestObject);
+static bool LC32GuestMirrorIsRetiring(id hostObject);
+static u8 *LC32GuestMirrorRetiringState(id hostObject);
 
 /*
  * Some native initializers consume the allocation's original +1 even when
@@ -738,6 +758,9 @@ struct LC32HostWeakMappingEntry {
     LC32NativeWeakSlot weakHostObject;
     bool weakCompatible;
     bool invocationRetainCompatible;
+    /* Diagnostics only: the native class name at publication. LiveExec32
+     * never disposes classes, so the runtime's string outlives the entry. */
+    const char *hostClassName;
     /* Only ordinary/logical guest decrements acquire this private gate.
      * Native weak RR and guest weak-retain callbacks never take it. */
     std::mutex nativeProxyReleaseMutex;
@@ -751,7 +774,8 @@ struct LC32HostWeakMappingEntry {
           retirementProvenance(
               LC32HostMappingRetirementProvenance::None),
           weakHostObject(nil), weakCompatible(false),
-          invocationRetainCompatible(true) {
+          invocationRetainCompatible(true),
+          hostClassName(class_getName(object_getClass(hostObject))) {
         /* NSAutoreleasePool uses its object as a one-shot pool token. A
          * balanced retain/release around -init or -drain can pop that token
          * early on modern Foundation, so its guest owner remains the call
@@ -793,6 +817,7 @@ struct LC32HostWeakRegistry {
     std::unordered_map<u64,
         std::shared_ptr<LC32HostWeakMappingEntry>> retiringEntries;
     bool hostAddressIndexUsable = true;
+    std::atomic<size_t> liveTaggedProxyCount{0};
     std::atomic<u64> nextGeneration{1};
     dispatch_queue_t deferredReleaseQueue;
 
@@ -817,7 +842,12 @@ static void LC32DisableHostAddressIndexLocked(
 static void LC32IndexHostMappingLocked(
         LC32HostWeakRegistry &registry,
         const std::shared_ptr<LC32HostWeakMappingEntry>& entry) {
-    if(!registry.hostAddressIndexUsable || !entry) return;
+    if(!entry) return;
+    if(LC32HostObjectIsTaggedPointer(
+            (id)(uintptr_t)entry->expectedHostAddress)) {
+        registry.liveTaggedProxyCount.fetch_add(1, std::memory_order_release);
+    }
+    if(!registry.hostAddressIndexUsable) return;
     try {
         registry.guestObjectsByHostAddress.emplace(
             entry->expectedHostAddress, entry->guestObject);
@@ -832,7 +862,18 @@ static void LC32IndexHostMappingLocked(
 static void LC32UnindexHostMappingLocked(
         LC32HostWeakRegistry &registry,
         const std::shared_ptr<LC32HostWeakMappingEntry>& entry) {
-    if(!registry.hostAddressIndexUsable || !entry) return;
+    if(!entry) return;
+    if(LC32HostObjectIsTaggedPointer(
+            (id)(uintptr_t)entry->expectedHostAddress)) {
+        size_t previous =
+            registry.liveTaggedProxyCount.load(std::memory_order_relaxed);
+        while(previous > 0 &&
+              !registry.liveTaggedProxyCount.compare_exchange_weak(
+                  previous, previous - 1, std::memory_order_acq_rel,
+                  std::memory_order_relaxed)) {
+        }
+    }
+    if(!registry.hostAddressIndexUsable) return;
     auto range = registry.guestObjectsByHostAddress.equal_range(
         entry->expectedHostAddress);
     for(auto iterator = range.first; iterator != range.second;) {
@@ -902,6 +943,7 @@ static u64 LC32PublishHostMapping(
     u64 publishedGeneration = generation;
     bool rejectedStableReplacement = false;
     u64 rejectedHostAddress = 0;
+    const char *rejectedHostClassName = nullptr;
     LC32HostMappingLifetime rejectedLifetime =
         LC32HostMappingLifetime::Provisional;
     {
@@ -948,6 +990,7 @@ static u64 LC32PublishHostMapping(
             rejectedStableReplacement = true;
             rejectedHostAddress =
                 iterator->second->expectedHostAddress;
+            rejectedHostClassName = iterator->second->hostClassName;
             rejectedLifetime = iterator->second->lifetime;
             publishedGeneration = 0;
             unused = std::move(entry);
@@ -964,12 +1007,14 @@ static u64 LC32PublishHostMapping(
     if(rejectedStableReplacement) {
         fprintf(stderr,
             "LC32: refusing to replace %s host mapping for guest 0x%x "
-            "(old host 0x%llx, new host 0x%llx)\n",
+            "(old host 0x%llx %s, new host 0x%llx %s)\n",
             rejectedLifetime == LC32HostMappingLifetime::Pinned
                 ? "pinned" : "permanent",
             guestObject,
             (unsigned long long)rejectedHostAddress,
-            (unsigned long long)(u64)hostObject);
+            rejectedHostClassName ?: "?",
+            (unsigned long long)(u64)hostObject,
+            class_getName(object_getClass(hostObject)));
     }
     LC32DeferHostWeakEntryRelease(std::move(unused));
     LC32DeferHostWeakEntryRelease(std::move(replaced));
@@ -1143,6 +1188,12 @@ static bool LC32AcquireHostInvocationReceiver(
     if(!receiver) return false;
     *receiver = (id)(uintptr_t)hostAddress;
     if(!hostAddress) return true;
+    if(LC32HostObjectIsTaggedPointer(*receiver)) {
+        /* Tagged pointers are value-encoded and immortal in libobjc; they can
+         * never be freed or recycled as another object, even if a provisional
+         * guest proxy for the same value is retiring concurrently. */
+        return true;
+    }
 
     const auto acquireExplicitlyOwnedRawReceiver = [&]() {
         if(!allowUnmappedReceiver ||
@@ -1216,8 +1267,9 @@ static u32 LC32ClearHostMappingIfEqual(
         u32 guestObject, u64 expectedHostAddress) {
     if(!guestObject || !expectedHostAddress) return 0;
 
+    id expectedHostObject = (id)(uintptr_t)expectedHostAddress;
     std::shared_ptr<LC32HostWeakMappingEntry> removed;
-    {
+    const auto eraseLocked = [&]() -> u32 {
         LC32HostWeakRegistry &registry = LC32HostWeakMappings();
         std::lock_guard<std::mutex> lock(registry.mutex);
         auto iterator = registry.entries.find(guestObject);
@@ -1235,9 +1287,20 @@ static u32 LC32ClearHostMappingIfEqual(
         LC32UnindexHostMappingLocked(registry, iterator->second);
         removed = std::move(iterator->second);
         registry.entries.erase(iterator);
+        return 1;
+    };
+    u32 result = 0;
+    if(LC32HostObjectIsTaggedPointer(expectedHostObject)) {
+        // Tagged pointers are looked up in the registry under @synchronized(host)
+        // before guest LC32TryRetainGuestObject; keep erase serialized with it.
+        @synchronized(expectedHostObject) {
+            result = eraseLocked();
+        }
+    } else {
+        result = eraseLocked();
     }
     LC32DeferHostWeakEntryRelease(std::move(removed));
-    return 1;
+    return result;
 }
 
 struct LC32PendingGuestMappingTeardown {
@@ -1673,6 +1736,7 @@ extern "C" u32 LC32UpdateHostMapping(
             return LC32FinishGuestMappingTeardown(
                 guestObject, static_cast<u32>(hostObject), true);
         case LC32HostMappingGuestRootDealloc:
+            LC32ForgetDirectlyDeallocatedGuest(guestObject);
             return LC32DetachRetiringGuestKey(guestObject);
         case LC32HostMappingReleaseNativeProxy:
             return LC32ReleaseNativeProxyOwnership(
@@ -2639,6 +2703,392 @@ static bool LC32SelectorIsInInitializerFamily(SEL selector) {
     return next == '\0' || next < 'a' || next > 'z';
 }
 
+static bool LC32ReadGuestBytesChecked(
+        u64 address, void *destination, size_t size) {
+    if(!size) return true;
+    if(!GuestAddressRangeIsValid32(address, size)) return false;
+    return read_guest_memory_with_permissions(
+        address, destination, size, PROT_READ);
+}
+
+enum class LC32BorrowedResultPolicy : u8 {
+    Transient,
+    CollectionMember,
+    DictionaryKVCValue,
+    CollectionViewFactory,
+    EnumeratorFactory,
+    EnumeratorMember,
+};
+
+enum class LC32CollectionMutationKind : u8 {
+    None,
+    ClearAll,
+    AddOnly,
+    AddAndReconcile,
+    ReconcileOnly,
+};
+
+struct LC32CollectionDispatchInfo {
+    LC32BorrowedResultPolicy borrowedPolicy =
+        LC32BorrowedResultPolicy::Transient;
+    LC32CollectionMutationKind collectionMutation =
+        LC32CollectionMutationKind::None;
+    u8 collectionArgValueMask = 0;
+    u8 collectionArgKeyMask = 0;
+    bool anchorsReturnedCollection = false;
+    bool propagatesCollectionPolicy = false;
+    bool enumeratorIsForKeys = false;
+};
+
+static bool LC32ClassIsSubclassOf(Class cls, Class target) {
+    for(Class c = cls; c; c = class_getSuperclass(c)) {
+        if(c == target) return true;
+    }
+    return false;
+}
+
+static LC32CollectionDispatchInfo LC32ClassifyCollectionDispatch(
+        Class dispatchClass, SEL resolvedSelector, bool isMetaClass,
+        bool returnsObject, bool isInitializerFamily) {
+    LC32CollectionDispatchInfo info;
+    if(!dispatchClass || !resolvedSelector) return info;
+
+    if(!isMetaClass) {
+        const bool isDictionary =
+            LC32ClassIsSubclassOf(dispatchClass, [NSDictionary class]);
+        const bool isMutableDictionary =
+            isDictionary &&
+            LC32ClassIsSubclassOf(dispatchClass, [NSMutableDictionary class]);
+        const bool isArray =
+            !isDictionary &&
+            LC32ClassIsSubclassOf(dispatchClass, [NSArray class]);
+        const bool isMutableArray =
+            isArray &&
+            LC32ClassIsSubclassOf(dispatchClass, [NSMutableArray class]);
+        const bool isSet =
+            !isDictionary && !isArray &&
+            LC32ClassIsSubclassOf(dispatchClass, [NSSet class]);
+        const bool isMutableSet =
+            isSet &&
+            LC32ClassIsSubclassOf(dispatchClass, [NSMutableSet class]);
+        const bool isOrderedSet =
+            !isDictionary && !isArray && !isSet &&
+            LC32ClassIsSubclassOf(dispatchClass, [NSOrderedSet class]);
+        const bool isMutableOrderedSet =
+            isOrderedSet &&
+            LC32ClassIsSubclassOf(dispatchClass, [NSMutableOrderedSet class]);
+        const bool isCollection =
+            isDictionary || isArray || isSet || isOrderedSet;
+
+        if(isDictionary) {
+            if(resolvedSelector == @selector(objectForKey:) ||
+               resolvedSelector == @selector(objectForKeyedSubscript:)) {
+                info.borrowedPolicy =
+                    LC32BorrowedResultPolicy::CollectionMember;
+            } else if(resolvedSelector == @selector(valueForKey:) ||
+                      resolvedSelector == @selector(valueForKeyPath:)) {
+                info.borrowedPolicy =
+                    LC32BorrowedResultPolicy::DictionaryKVCValue;
+            } else if(resolvedSelector == @selector(keyEnumerator)) {
+                info.borrowedPolicy =
+                    LC32BorrowedResultPolicy::EnumeratorFactory;
+                info.enumeratorIsForKeys = true;
+            } else if(resolvedSelector == @selector(objectEnumerator)) {
+                info.borrowedPolicy =
+                    LC32BorrowedResultPolicy::EnumeratorFactory;
+            } else if(resolvedSelector == @selector(allKeys) ||
+                      resolvedSelector == @selector(allValues) ||
+                      resolvedSelector == @selector(allKeysForObject:) ||
+                      resolvedSelector ==
+                          @selector(objectsForKeys:notFoundMarker:) ||
+                      resolvedSelector ==
+                          @selector(keysSortedByValueUsingSelector:) ||
+                      resolvedSelector ==
+                          @selector(keysSortedByValueUsingComparator:) ||
+                      resolvedSelector ==
+                          @selector(keysSortedByValueWithOptions:usingComparator:) ||
+                      resolvedSelector ==
+                          @selector(keysOfEntriesPassingTest:) ||
+                      resolvedSelector ==
+                          @selector(keysOfEntriesWithOptions:passingTest:)) {
+                info.anchorsReturnedCollection = true;
+            } else if(resolvedSelector == @selector(setValue:forKeyPath:)) {
+                info.collectionMutation =
+                    LC32CollectionMutationKind::AddAndReconcile;
+                info.collectionArgValueMask = 1u << 0;
+                info.collectionArgKeyMask = 1u << 1;
+            }
+        } else if(isArray) {
+            if(resolvedSelector == @selector(objectAtIndex:) ||
+               resolvedSelector == @selector(firstObject) ||
+               resolvedSelector == @selector(lastObject) ||
+               resolvedSelector == @selector(objectAtIndexedSubscript:) ||
+               resolvedSelector == @selector(firstObjectCommonWithArray:)) {
+                info.borrowedPolicy =
+                    LC32BorrowedResultPolicy::CollectionMember;
+            } else if(resolvedSelector == @selector(objectEnumerator) ||
+                      resolvedSelector ==
+                          @selector(reverseObjectEnumerator)) {
+                info.borrowedPolicy =
+                    LC32BorrowedResultPolicy::EnumeratorFactory;
+            } else if(resolvedSelector == @selector(subarrayWithRange:) ||
+                      resolvedSelector == @selector(arrayByAddingObject:) ||
+                      resolvedSelector ==
+                          @selector(arrayByAddingObjectsFromArray:) ||
+                      resolvedSelector == @selector(objectsAtIndexes:) ||
+                      resolvedSelector ==
+                          @selector(filteredArrayUsingPredicate:) ||
+                      resolvedSelector ==
+                          @selector(sortedArrayUsingSelector:) ||
+                      resolvedSelector ==
+                          @selector(sortedArrayUsingComparator:) ||
+                      resolvedSelector ==
+                          @selector(sortedArrayWithOptions:usingComparator:) ||
+                      resolvedSelector ==
+                          @selector(sortedArrayUsingDescriptors:) ||
+                      resolvedSelector ==
+                          @selector(sortedArrayUsingFunction:context:) ||
+                      resolvedSelector ==
+                          @selector(sortedArrayUsingFunction:context:hint:)) {
+                info.anchorsReturnedCollection = true;
+            }
+        } else if(isSet) {
+            if(resolvedSelector == @selector(member:) ||
+               resolvedSelector == @selector(anyObject)) {
+                info.borrowedPolicy =
+                    LC32BorrowedResultPolicy::CollectionMember;
+            } else if(resolvedSelector == @selector(objectEnumerator)) {
+                info.borrowedPolicy =
+                    LC32BorrowedResultPolicy::EnumeratorFactory;
+            } else if(resolvedSelector == @selector(allObjects) ||
+                      resolvedSelector == @selector(setByAddingObject:) ||
+                      resolvedSelector ==
+                          @selector(setByAddingObjectsFromSet:) ||
+                      resolvedSelector ==
+                          @selector(setByAddingObjectsFromArray:) ||
+                      resolvedSelector ==
+                          @selector(filteredSetUsingPredicate:) ||
+                      resolvedSelector ==
+                          @selector(sortedArrayUsingDescriptors:) ||
+                      resolvedSelector ==
+                          @selector(sortedArrayUsingComparator:) ||
+                      resolvedSelector ==
+                          @selector(sortedArrayWithOptions:usingComparator:)) {
+                info.anchorsReturnedCollection = true;
+            }
+        } else if(isOrderedSet) {
+            if(resolvedSelector == @selector(objectAtIndex:) ||
+               resolvedSelector == @selector(firstObject) ||
+               resolvedSelector == @selector(lastObject) ||
+               resolvedSelector == @selector(objectAtIndexedSubscript:)) {
+                info.borrowedPolicy =
+                    LC32BorrowedResultPolicy::CollectionMember;
+            } else if(resolvedSelector == @selector(objectEnumerator) ||
+                      resolvedSelector ==
+                          @selector(reverseObjectEnumerator)) {
+                info.borrowedPolicy =
+                    LC32BorrowedResultPolicy::EnumeratorFactory;
+            } else if(resolvedSelector == @selector(array) ||
+                      resolvedSelector == @selector(set)) {
+                info.borrowedPolicy =
+                    LC32BorrowedResultPolicy::CollectionViewFactory;
+            } else if(resolvedSelector == @selector(reversedOrderedSet) ||
+                      resolvedSelector == @selector(objectsAtIndexes:) ||
+                      resolvedSelector ==
+                          @selector(filteredOrderedSetUsingPredicate:) ||
+                      resolvedSelector ==
+                          @selector(sortedArrayUsingComparator:) ||
+                      resolvedSelector ==
+                          @selector(sortedArrayWithOptions:usingComparator:) ||
+                      resolvedSelector ==
+                          @selector(sortedArrayUsingDescriptors:)) {
+                info.anchorsReturnedCollection = true;
+            }
+        } else if(LC32ClassIsSubclassOf(dispatchClass, [NSBundle class])) {
+            if(resolvedSelector == @selector(objectForInfoDictionaryKey:)) {
+                info.borrowedPolicy =
+                    LC32BorrowedResultPolicy::CollectionMember;
+            }
+        } else if(LC32ClassIsSubclassOf(dispatchClass, [NSEnumerator class])) {
+            if(resolvedSelector == @selector(nextObject)) {
+                info.borrowedPolicy =
+                    LC32BorrowedResultPolicy::EnumeratorMember;
+            } else if(resolvedSelector == @selector(allObjects)) {
+                info.anchorsReturnedCollection = true;
+            }
+        }
+
+        if(isCollection) {
+            if(isInitializerFamily) {
+                info.anchorsReturnedCollection = true;
+            } else if(resolvedSelector == @selector(copy) ||
+                      resolvedSelector == @selector(copyWithZone:) ||
+                      resolvedSelector == @selector(mutableCopy) ||
+                      resolvedSelector == @selector(mutableCopyWithZone:)) {
+                info.anchorsReturnedCollection = true;
+                info.propagatesCollectionPolicy = true;
+            }
+        }
+
+        if(isMutableDictionary) {
+            if(resolvedSelector == @selector(removeAllObjects)) {
+                info.collectionMutation = LC32CollectionMutationKind::ClearAll;
+            } else if(resolvedSelector == @selector(setObject:forKey:) ||
+                      resolvedSelector ==
+                          @selector(setObject:forKeyedSubscript:) ||
+                      resolvedSelector == @selector(setValue:forKey:)) {
+                info.collectionMutation =
+                    LC32CollectionMutationKind::AddAndReconcile;
+                info.collectionArgValueMask = 1u << 0;
+                info.collectionArgKeyMask = 1u << 1;
+            } else if(resolvedSelector == @selector(setDictionary:) ||
+                      resolvedSelector ==
+                          @selector(addEntriesFromDictionary:) ||
+                      resolvedSelector ==
+                          @selector(setValuesForKeysWithDictionary:)) {
+                info.collectionMutation =
+                    LC32CollectionMutationKind::AddAndReconcile;
+            } else if(resolvedSelector == @selector(removeObjectForKey:) ||
+                      resolvedSelector == @selector(removeObjectsForKeys:)) {
+                info.collectionMutation =
+                    LC32CollectionMutationKind::ReconcileOnly;
+            }
+        } else if(isMutableArray) {
+            if(resolvedSelector == @selector(removeAllObjects)) {
+                info.collectionMutation = LC32CollectionMutationKind::ClearAll;
+            } else if(resolvedSelector == @selector(addObject:) ||
+                      resolvedSelector == @selector(insertObject:atIndex:)) {
+                info.collectionMutation = LC32CollectionMutationKind::AddOnly;
+                info.collectionArgValueMask = 1u << 0;
+            } else if(resolvedSelector == @selector(addObjectsFromArray:) ||
+                      resolvedSelector ==
+                          @selector(insertObjects:atIndexes:)) {
+                info.collectionMutation = LC32CollectionMutationKind::AddOnly;
+            } else if(resolvedSelector ==
+                          @selector(replaceObjectAtIndex:withObject:)) {
+                info.collectionMutation =
+                    LC32CollectionMutationKind::AddAndReconcile;
+                info.collectionArgValueMask = 1u << 1;
+            } else if(resolvedSelector ==
+                          @selector(setObject:atIndexedSubscript:)) {
+                info.collectionMutation =
+                    LC32CollectionMutationKind::AddAndReconcile;
+                info.collectionArgValueMask = 1u << 0;
+            } else if(resolvedSelector == @selector(setArray:) ||
+                      resolvedSelector ==
+                          @selector(replaceObjectsInRange:withObjectsFromArray:) ||
+                      resolvedSelector ==
+                          @selector(replaceObjectsInRange:withObjectsFromArray:range:) ||
+                      resolvedSelector ==
+                          @selector(replaceObjectsAtIndexes:withObjects:)) {
+                info.collectionMutation =
+                    LC32CollectionMutationKind::AddAndReconcile;
+            } else if(resolvedSelector == @selector(removeLastObject) ||
+                      resolvedSelector == @selector(removeObjectAtIndex:) ||
+                      resolvedSelector == @selector(removeObject:) ||
+                      resolvedSelector == @selector(removeObject:inRange:) ||
+                      resolvedSelector ==
+                          @selector(removeObjectIdenticalTo:) ||
+                      resolvedSelector ==
+                          @selector(removeObjectIdenticalTo:inRange:) ||
+                      resolvedSelector == @selector(removeObjectsInRange:) ||
+                      resolvedSelector == @selector(removeObjectsAtIndexes:) ||
+                      resolvedSelector == @selector(removeObjectsInArray:) ||
+                      resolvedSelector == @selector(filterUsingPredicate:)) {
+                info.collectionMutation =
+                    LC32CollectionMutationKind::ReconcileOnly;
+            }
+        } else if(isMutableSet) {
+            if(resolvedSelector == @selector(removeAllObjects)) {
+                info.collectionMutation = LC32CollectionMutationKind::ClearAll;
+            } else if(resolvedSelector == @selector(addObject:)) {
+                info.collectionMutation = LC32CollectionMutationKind::AddOnly;
+                info.collectionArgValueMask = 1u << 0;
+            } else if(resolvedSelector == @selector(addObjectsFromArray:) ||
+                      resolvedSelector == @selector(unionSet:)) {
+                info.collectionMutation = LC32CollectionMutationKind::AddOnly;
+            } else if(resolvedSelector == @selector(setSet:)) {
+                info.collectionMutation =
+                    LC32CollectionMutationKind::AddAndReconcile;
+            } else if(resolvedSelector == @selector(removeObject:) ||
+                      resolvedSelector == @selector(minusSet:) ||
+                      resolvedSelector == @selector(intersectSet:) ||
+                      resolvedSelector == @selector(filterUsingPredicate:)) {
+                info.collectionMutation =
+                    LC32CollectionMutationKind::ReconcileOnly;
+            }
+        } else if(isMutableOrderedSet) {
+            if(resolvedSelector == @selector(removeAllObjects)) {
+                info.collectionMutation = LC32CollectionMutationKind::ClearAll;
+            } else if(resolvedSelector == @selector(addObject:) ||
+                      resolvedSelector == @selector(insertObject:atIndex:)) {
+                info.collectionMutation = LC32CollectionMutationKind::AddOnly;
+                info.collectionArgValueMask = 1u << 0;
+            } else if(resolvedSelector == @selector(addObjectsFromArray:) ||
+                      resolvedSelector == @selector(addObjects:count:) ||
+                      resolvedSelector ==
+                          @selector(insertObjects:atIndexes:) ||
+                      resolvedSelector == @selector(unionOrderedSet:) ||
+                      resolvedSelector == @selector(unionSet:)) {
+                info.collectionMutation = LC32CollectionMutationKind::AddOnly;
+            } else if(resolvedSelector ==
+                          @selector(replaceObjectAtIndex:withObject:)) {
+                info.collectionMutation =
+                    LC32CollectionMutationKind::AddAndReconcile;
+                info.collectionArgValueMask = 1u << 1;
+            } else if(resolvedSelector == @selector(setObject:atIndex:) ||
+                      resolvedSelector ==
+                          @selector(setObject:atIndexedSubscript:)) {
+                info.collectionMutation =
+                    LC32CollectionMutationKind::AddAndReconcile;
+                info.collectionArgValueMask = 1u << 0;
+            } else if(resolvedSelector ==
+                          @selector(replaceObjectsInRange:withObjects:count:) ||
+                      resolvedSelector ==
+                          @selector(replaceObjectsAtIndexes:withObjects:)) {
+                info.collectionMutation =
+                    LC32CollectionMutationKind::AddAndReconcile;
+            } else if(resolvedSelector == @selector(removeObjectAtIndex:) ||
+                      resolvedSelector == @selector(removeObject:) ||
+                      resolvedSelector == @selector(removeObjectsInRange:) ||
+                      resolvedSelector == @selector(removeObjectsAtIndexes:) ||
+                      resolvedSelector == @selector(removeObjectsInArray:) ||
+                      resolvedSelector == @selector(minusOrderedSet:) ||
+                      resolvedSelector == @selector(minusSet:) ||
+                      resolvedSelector == @selector(intersectOrderedSet:) ||
+                      resolvedSelector == @selector(intersectSet:) ||
+                      resolvedSelector == @selector(filterUsingPredicate:)) {
+                info.collectionMutation =
+                    LC32CollectionMutationKind::ReconcileOnly;
+            }
+        }
+    } else if(returnsObject) {
+        const char *selName = sel_getName(resolvedSelector);
+        Class instanceClass = objc_getClass(class_getName(dispatchClass));
+        if(selName && instanceClass) {
+            if(LC32ClassIsSubclassOf(instanceClass, [NSArray class]) &&
+               strncmp(selName, "arrayWith", 9) == 0) {
+                info.anchorsReturnedCollection = true;
+            } else if(LC32ClassIsSubclassOf(instanceClass,
+                                            [NSDictionary class]) &&
+                      strncmp(selName, "dictionaryWith", 14) == 0) {
+                info.anchorsReturnedCollection = true;
+            } else if(LC32ClassIsSubclassOf(instanceClass, [NSSet class]) &&
+                      strncmp(selName, "setWith", 7) == 0) {
+                info.anchorsReturnedCollection = true;
+            } else if(LC32ClassIsSubclassOf(instanceClass,
+                                            [NSOrderedSet class]) &&
+                      strncmp(selName, "orderedSetWith", 14) == 0) {
+                info.anchorsReturnedCollection = true;
+            }
+        }
+    }
+    return info;
+}
+
+static void LC32PublishHostExceptionContext(const char *receiverClassName,
+        SEL selector, NSException *raised);
+
 // guest to host call of objc_msgSend*
 u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
     /* Shadow any initializer which synchronously called guest code for this
@@ -2651,7 +3101,7 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
 
     // ARMv7 stores parameters in r0-r3 and stack pointer. r0-r3 is already reserved for self and cmd, so we read the rest from stack pointer
 
-    u32 structPtr = 0, structLen;
+    u32 structPtr = 0, structLen = 0;
     const bool returnGuestObject =
         (host_cmd & SEL_RETURN_GUEST_OBJECT) != 0;
     const bool allowUnmappedReceiver =
@@ -2664,51 +3114,29 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
     }
     if(host_cmd & SEL_RETURN_STRUCT) {
         host_cmd &= ~SEL_RETURN_STRUCT;
-        structPtr = Dynarmic_current_user_callbacks()->MemoryRead32(va_args);
-        structLen = Dynarmic_current_user_callbacks()->MemoryRead32(va_args += sizeof(u32));
-        va_args += sizeof(u32);
+        u32 header[2] = {};
+        if(LC32ReadGuestBytesChecked(va_args, header, sizeof(header))) {
+            structPtr = header[0];
+            structLen = header[1];
+        } else {
+            if(va_args > UINT32_MAX - (sizeof(header) - 1)) {
+                fprintf(stderr,
+                    "LC32: overflowing struct-return header address 0x%llx\n",
+                    (unsigned long long)va_args);
+                return 0;
+            }
+            structPtr = Dynarmic_current_user_callbacks()->MemoryRead32(
+                static_cast<u32>(va_args));
+            structLen = Dynarmic_current_user_callbacks()->MemoryRead32(
+                static_cast<u32>(va_args + sizeof(u32)));
+        }
+        va_args += sizeof(header);
     }
     host_cmd &= ~SEL_RETURN_GUEST_OBJECT;
     host_cmd &= ~SEL_ALLOW_UNMAPPED_RECEIVER;
 
-    // FIXME: how to read number of args for variadic methods and translate its values?
-    u64 args[9] = {
-        Dynarmic_current_user_callbacks()->MemoryRead64(va_args),
-        Dynarmic_current_user_callbacks()->MemoryRead64(va_args += sizeof(u64)),
-        Dynarmic_current_user_callbacks()->MemoryRead64(va_args += sizeof(u64)),
-        Dynarmic_current_user_callbacks()->MemoryRead64(va_args += sizeof(u64)),
-        Dynarmic_current_user_callbacks()->MemoryRead64(va_args += sizeof(u64)),
-        Dynarmic_current_user_callbacks()->MemoryRead64(va_args += sizeof(u64)),
-        Dynarmic_current_user_callbacks()->MemoryRead64(va_args += sizeof(u64)),
-        Dynarmic_current_user_callbacks()->MemoryRead64(va_args += sizeof(u64)),
-        Dynarmic_current_user_callbacks()->MemoryRead64(va_args += sizeof(u64))
-    };
-
-    /*
-     * A guest pointer cannot be handed to an ARM64 Objective-C method. Shim
-     * sources tag pointers to 64-bit guest temporaries; substitute native
-     * stack storage for objc_msgSend and copy the result back afterwards.
-     * Looking at the method encoding prevents a negative scalar or floating
-     * bit pattern from ever being mistaken for an indirect argument.
-     */
-    u32 indirectGuestStorage[9] = {};
-    u64 indirectHostStorage[9] = {};
-    u32 sizedIndirectGuestStorage[9] = {};
-    u32 sizedIndirectSize[9] = {};
-    alignas(16) std::array<u8,
-        LC32_HOST_SIZED_INDIRECT_MAX_SIZE> sizedIndirectHostStorage[9] = {};
-    enum class LC32FloatingIndirectType : u8 {
-        None,
-        Float,
-        Double,
-    };
-    LC32FloatingIndirectType floatingIndirectType[9] = {};
-    float floatingIndirectFloatStorage[9] = {};
-    double floatingIndirectDoubleStorage[9] = {};
-    alignas(16) std::array<u8, 64> aggregateHostStorage[9] = {};
-    size_t aggregateHostSize[9] = {};
-    std::unique_ptr<u64[]> objectArrayHostStorage[9];
     SEL selector = (SEL)host_cmd;
+    const SEL originalSelector = selector;
     LC32HostInvocationReceiverGuard receiverGuard;
     id receiver = nil;
     if(!LC32AcquireHostInvocationReceiver(
@@ -2721,15 +3149,12 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
             (unsigned long long)host_self);
         return 0;
     }
-    /*
-     * Diagnostics may inspect the native retain count. Keep them after the
-     * registry's weak promotion so a stale receiver is never dereferenced by
-     * tracing before the dispatch path has rejected it.
-    */
-    LC32OperationTraceRawSelector(receiver, selector, args[0]);
     Class dispatchClass = object_getClass(receiver);
+    const char *hostReceiverClassName =
+        dispatchClass ? class_getName(dispatchClass) : "(nil)";
     const bool invokeSuper = [(id)dispatchClass isGuestClass];
-    if(invokeSuper && !class_isMetaClass(dispatchClass)) {
+    const bool isMetaClass = dispatchClass && class_isMetaClass(dispatchClass);
+    if(invokeSuper && !isMetaClass) {
         /*
          * The receiver guard acquired the mirror before its isa was read and
          * keeps it alive across the complete native dispatch and result
@@ -2748,6 +3173,7 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
             dispatchClass, selector);
         if(retainMethod && method_getImplementation(retainMethod) ==
                 (IMP)&LC32GuestMirrorRetain) {
+            LC32OperationTraceRawSelector(receiver, originalSelector, 0);
             /* objc_msgSendSuper to NSObject's retain does not reliably add a
              * root reference when the receiver's class implements custom RR.
              * This is the native half of an ordinary guest retain, so invoke
@@ -2761,6 +3187,7 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
             dispatchClass, selector);
         if(releaseMethod && method_getImplementation(releaseMethod) ==
                 (IMP)&LC32GuestMirrorRelease) {
+            LC32OperationTraceRawSelector(receiver, originalSelector, 0);
             /* Ordinary guest-to-host sends deliberately start at the first
              * native superclass, avoiding recursion into guest methods. The
              * synthesized mirror's release override is host-only, however,
@@ -2795,6 +3222,7 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
         ? class_getInstanceMethod(dispatchClass, selector)
         : nullptr;
     if(!method && invokeSuper) {
+        LC32OperationTraceRawSelector(receiver, originalSelector, 0);
         /*
          * A guest-backed mirror forwarded this message to the host, but the
          * host class chain has no implementation for it.  The guest framework
@@ -2847,6 +3275,88 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
         : [forwardingSignature numberOfArguments];
     const bool hasMethodSignature =
         (method || forwardingSignature) && methodArgumentCount >= 2;
+
+    // Read all 9 guest argument slots in ONE permission-checked 72-byte copy
+    // instead of nine MemoryRead64 calls. Fixed 0-arg methods skip the read.
+    // If the bulk read fails (guard page within 72 bytes of SP), fall back to
+    // per-slot checked reads up to the first unreadable slot.
+    const bool usesHostStackVarargs =
+        LC32SelectorUsesHostStackVarargs(selector);
+    u64 args[9] = {};
+    size_t slotsRead = 0;
+    auto faultGuestArgSlot = [&](size_t slotIndex) {
+        const u64 faultAddr = va_args + slotIndex * sizeof(u64);
+        if(faultAddr > UINT32_MAX - (sizeof(u64) - 1)) {
+            fprintf(stderr,
+                "LC32: overflowing selector argument address 0x%llx for %s\n",
+                (unsigned long long)faultAddr,
+                selector ? sel_getName(selector) : "<null selector>");
+            return;
+        }
+        (void)Dynarmic_current_user_callbacks()->MemoryRead64(
+            static_cast<u32>(faultAddr));
+    };
+    const bool isZeroArgFixedMethod =
+        hasMethodSignature && !usesHostStackVarargs && methodArgumentCount == 2;
+    if(!isZeroArgFixedMethod) {
+        if(LC32ReadGuestBytesChecked(va_args, args, sizeof(args))) {
+            slotsRead = 9;
+        } else {
+            for(size_t i = 0; i < 9; i++) {
+                const u64 slotAddr = va_args + i * sizeof(u64);
+                if(!LC32ReadGuestBytesChecked(slotAddr, &args[i], sizeof(u64))) {
+                    break;
+                }
+                slotsRead = i + 1;
+            }
+            const size_t minRequiredSlots = hasMethodSignature
+                ? (size_t)MIN(methodArgumentCount - 2, (NSUInteger)9)
+                : 1u;
+            if(slotsRead < minRequiredSlots) {
+                faultGuestArgSlot(slotsRead);
+                return 0;
+            }
+        }
+    }
+    /*
+     * Diagnostics may inspect the native retain count. Keep them after the
+     * registry's weak promotion and argument read so a stale receiver or
+     * absent first argument is never dereferenced.
+     */
+    LC32OperationTraceRawSelector(receiver, originalSelector,
+                                  slotsRead ? args[0] : 0);
+
+    /*
+     * A guest pointer cannot be handed to an ARM64 Objective-C method. Shim
+     * sources tag pointers to 64-bit guest temporaries; substitute native
+     * stack storage for objc_msgSend and copy the result back afterwards.
+     * Instantiate this ~2 KiB scratch block lazily only when needed.
+     */
+    enum class LC32FloatingIndirectType : u8 {
+        None,
+        Float,
+        Double,
+    };
+    struct LC32HostSelectorScratch {
+        u32 indirectGuestStorage[9] = {};
+        u64 indirectHostStorage[9] = {};
+        u32 sizedIndirectGuestStorage[9] = {};
+        u32 sizedIndirectSize[9] = {};
+        alignas(16) std::array<u8, LC32_HOST_SIZED_INDIRECT_MAX_SIZE>
+            sizedIndirectHostStorage[9];
+        LC32FloatingIndirectType floatingIndirectType[9] = {};
+        float floatingIndirectFloatStorage[9] = {};
+        double floatingIndirectDoubleStorage[9] = {};
+        alignas(16) std::array<u8, 64> aggregateHostStorage[9];
+        size_t aggregateHostSize[9] = {};
+        std::unique_ptr<u64[]> objectArrayHostStorage[9];
+        bool hasIndirectWriteback = false;
+    };
+    std::optional<LC32HostSelectorScratch> scratch;
+    auto ensureScratch = [&]() -> LC32HostSelectorScratch & {
+        if(!scratch.has_value()) scratch.emplace();
+        return *scratch;
+    };
     auto copyArgumentType = [&](NSUInteger index) -> char * {
         if(method) return method_copyArgumentType(method, (unsigned int)index);
         if(!forwardingSignature || index >= methodArgumentCount) return nullptr;
@@ -2860,6 +3370,7 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
         return type ? strdup(type) : nullptr;
     };
 
+    bool hasTaggedAggregate = false;
     if(hasMethodSignature) {
         const unsigned int argumentCount =
             (unsigned int)MIN(methodArgumentCount - 2, (NSUInteger)9);
@@ -2939,7 +3450,7 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                 argumentTag == LC32_GUEST_OBJECT_ARRAY_ARGUMENT_TAG &&
                 (u32)args[index] != 0;
             const bool isTaggedAggregate =
-                unqualifiedType[0] == '{' &&
+                (unqualifiedType[0] == '{' || unqualifiedType[0] == '(') &&
                 argumentTag == LC32_GUEST_AGGREGATE_ARGUMENT_TAG &&
                 (u32)args[index] != 0;
             if(argumentTag == LC32_GUEST_OBJECT_ARRAY_ARGUMENT_TAG &&
@@ -3038,29 +3549,30 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                 }
 
                 if(descriptor.count) {
-                    objectArrayHostStorage[index].reset(
+                    auto &s = ensureScratch();
+                    s.objectArrayHostStorage[index].reset(
                         new(std::nothrow) u64[descriptor.count]);
-                    if(!objectArrayHostStorage[index]) {
+                    if(!s.objectArrayHostStorage[index]) {
                         printf("LC32: cannot allocate object-array argument "
                                "%u of %s\n", index,
                                sel_getName(selector));
                         free(argumentType);
                         return 0;
                     }
+                    if(objectBytes && Dynarmic_mem_1read(
+                            (u32)objectAddress, (size_t)objectBytes,
+                            reinterpret_cast<char *>(
+                                s.objectArrayHostStorage[index].get())) != 0) {
+                        printf("LC32: unreadable object-array descriptor for "
+                               "argument %u of %s\n", index,
+                               sel_getName(selector));
+                        free(argumentType);
+                        return 0;
+                    }
+                    args[index] = (u64)s.objectArrayHostStorage[index].get();
+                } else {
+                    args[index] = 0;
                 }
-                if(objectBytes && Dynarmic_mem_1read(
-                        (u32)objectAddress, (size_t)objectBytes,
-                        reinterpret_cast<char *>(
-                            objectArrayHostStorage[index].get())) != 0) {
-                    printf("LC32: unreadable object-array descriptor for "
-                           "argument %u of %s\n", index,
-                           sel_getName(selector));
-                    free(argumentType);
-                    return 0;
-                }
-                args[index] = descriptor.count
-                    ? (u64)objectArrayHostStorage[index].get()
-                    : 0;
                 free(argumentType);
                 continue;
             }
@@ -3078,11 +3590,16 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                     NSGetSizeAndAlignment(unqualifiedType, &nativeSize,
                                           &nativeAlignment);
                 }
+                auto &s = ensureScratch();
+                if(nativeSize &&
+                   nativeSize <= s.aggregateHostStorage[index].size()) {
+                    s.aggregateHostStorage[index].fill(0);
+                }
                 if(!nativeSize || nativeSize >
-                        aggregateHostStorage[index].size() ||
+                        s.aggregateHostStorage[index].size() ||
                    Dynarmic_mem_1read((u32)args[index], nativeSize,
                        reinterpret_cast<char *>(
-                           aggregateHostStorage[index].data())) != 0) {
+                           s.aggregateHostStorage[index].data())) != 0) {
                     printf("LC32: invalid aggregate argument %u of %s "
                            "(size=%lu alignment=%lu)\n", index,
                            sel_getName(selector), (unsigned long)nativeSize,
@@ -3090,14 +3607,16 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                     free(argumentType);
                     return 0;
                 }
-                aggregateHostSize[index] = nativeSize;
+                s.aggregateHostSize[index] = nativeSize;
+                hasTaggedAggregate = true;
                 free(argumentType);
                 continue;
             }
             if(isTaggedSizedPointer) {
                 LC32HostSizedIndirectDescriptor descriptor = {};
                 const u32 descriptorAddress = (u32)args[index];
-                const bool validDescriptor =
+                auto &s = ensureScratch();
+                const bool validDescriptorHeader =
                     Dynarmic_mem_1read(descriptorAddress,
                         sizeof(descriptor), reinterpret_cast<char *>(
                             &descriptor)) == 0 &&
@@ -3107,19 +3626,25 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                     descriptor.size <=
                         LC32_HOST_SIZED_INDIRECT_MAX_SIZE &&
                     (u64)descriptor.storage + descriptor.size <=
-                        UINT64_C(0x100000000) &&
+                        UINT64_C(0x100000000);
+                if(validDescriptorHeader) {
+                    s.sizedIndirectHostStorage[index].fill(0);
+                }
+                const bool validDescriptor =
+                    validDescriptorHeader &&
                     Dynarmic_mem_1read(descriptor.storage, descriptor.size,
                         reinterpret_cast<char *>(
-                            sizedIndirectHostStorage[index].data())) == 0;
+                            s.sizedIndirectHostStorage[index].data())) == 0;
                 if(!validDescriptor) {
                     printf("LC32: invalid sized-indirect argument %u of %s\n",
                            index, sel_getName(selector));
                     free(argumentType);
                     return 0;
                 }
-                sizedIndirectGuestStorage[index] = descriptor.storage;
-                sizedIndirectSize[index] = descriptor.size;
-                args[index] = (u64)sizedIndirectHostStorage[index].data();
+                s.sizedIndirectGuestStorage[index] = descriptor.storage;
+                s.sizedIndirectSize[index] = descriptor.size;
+                s.hasIndirectWriteback = true;
+                args[index] = (u64)s.sizedIndirectHostStorage[index].data();
                 free(argumentType);
                 continue;
             }
@@ -3133,20 +3658,22 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                     free(argumentType);
                     continue;
                 }
-                indirectGuestStorage[index] = guestStorage;
+                auto &s = ensureScratch();
+                s.indirectGuestStorage[index] = guestStorage;
+                s.hasIndirectWriteback = true;
                 if(*unqualifiedPointeeType == 'f') {
-                    floatingIndirectType[index] =
+                    s.floatingIndirectType[index] =
                         LC32FloatingIndirectType::Float;
-                    floatingIndirectFloatStorage[index] =
+                    s.floatingIndirectFloatStorage[index] =
                         (float)canonicalValue;
                     args[index] =
-                        (u64)&floatingIndirectFloatStorage[index];
+                        (u64)&s.floatingIndirectFloatStorage[index];
                 } else {
-                    floatingIndirectType[index] =
+                    s.floatingIndirectType[index] =
                         LC32FloatingIndirectType::Double;
-                    floatingIndirectDoubleStorage[index] = canonicalValue;
+                    s.floatingIndirectDoubleStorage[index] = canonicalValue;
                     args[index] =
-                        (u64)&floatingIndirectDoubleStorage[index];
+                        (u64)&s.floatingIndirectDoubleStorage[index];
                 }
                 free(argumentType);
                 continue;
@@ -3156,14 +3683,17 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
 
             const u32 guestStorage = (u32)args[index];
             args[index] = 0;
+            u64 initialValue = 0;
             if(!guestStorage || Dynarmic_mem_1read(
-                    guestStorage, sizeof(indirectHostStorage[index]),
-                    reinterpret_cast<char *>(
-                        &indirectHostStorage[index])) != 0) {
+                    guestStorage, sizeof(initialValue),
+                    reinterpret_cast<char *>(&initialValue)) != 0) {
                 continue;
             }
-            indirectGuestStorage[index] = guestStorage;
-            args[index] = (u64)&indirectHostStorage[index];
+            auto &s = ensureScratch();
+            s.indirectHostStorage[index] = initialValue;
+            s.indirectGuestStorage[index] = guestStorage;
+            s.hasIndirectWriteback = true;
+            args[index] = (u64)&s.indirectHostStorage[index];
         }
     } else {
         for(size_t index = 0; index < 9; index++) {
@@ -3188,41 +3718,45 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
 
     auto finishIndirectArguments = [&](u64 result) -> u64 {
         if(hook.didInvoke) hook.didInvoke(receiver, args);
+        if(!scratch.has_value() || !scratch->hasIndirectWriteback) {
+            return result;
+        }
+        auto &s = *scratch;
         for(size_t index = 0; index < 9; index++) {
-            if(sizedIndirectGuestStorage[index]) {
+            if(s.sizedIndirectGuestStorage[index]) {
                 (void)Dynarmic_mem_1write(
-                    sizedIndirectGuestStorage[index],
-                    sizedIndirectSize[index],
+                    s.sizedIndirectGuestStorage[index],
+                    s.sizedIndirectSize[index],
                     reinterpret_cast<char *>(
-                        sizedIndirectHostStorage[index].data()));
+                        s.sizedIndirectHostStorage[index].data()));
                 continue;
             }
-            if(!indirectGuestStorage[index]) continue;
-            if(floatingIndirectType[index] ==
+            if(!s.indirectGuestStorage[index]) continue;
+            if(s.floatingIndirectType[index] ==
                     LC32FloatingIndirectType::Float) {
-                floatingIndirectDoubleStorage[index] =
-                    (double)floatingIndirectFloatStorage[index];
+                s.floatingIndirectDoubleStorage[index] =
+                    (double)s.floatingIndirectFloatStorage[index];
                 (void)Dynarmic_mem_1write(
-                    indirectGuestStorage[index],
-                    sizeof(floatingIndirectDoubleStorage[index]),
+                    s.indirectGuestStorage[index],
+                    sizeof(s.floatingIndirectDoubleStorage[index]),
                     reinterpret_cast<char *>(
-                        &floatingIndirectDoubleStorage[index]));
+                        &s.floatingIndirectDoubleStorage[index]));
                 continue;
             }
-            if(floatingIndirectType[index] ==
+            if(s.floatingIndirectType[index] ==
                     LC32FloatingIndirectType::Double) {
                 (void)Dynarmic_mem_1write(
-                    indirectGuestStorage[index],
-                    sizeof(floatingIndirectDoubleStorage[index]),
+                    s.indirectGuestStorage[index],
+                    sizeof(s.floatingIndirectDoubleStorage[index]),
                     reinterpret_cast<char *>(
-                        &floatingIndirectDoubleStorage[index]));
+                        &s.floatingIndirectDoubleStorage[index]));
                 continue;
             }
             (void)Dynarmic_mem_1write(
-                indirectGuestStorage[index],
-                sizeof(indirectHostStorage[index]),
+                s.indirectGuestStorage[index],
+                sizeof(s.indirectHostStorage[index]),
                 reinterpret_cast<char *>(
-                    &indirectHostStorage[index]));
+                    &s.indirectHostStorage[index]));
         }
         return result;
     };
@@ -3281,8 +3815,10 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                     floatingArguments[floatingArgumentCount++] = args[index];
                     break;
                 case '{': {
-                    const size_t nativeSize = aggregateHostSize[index];
+                    const size_t nativeSize =
+                        scratch.has_value() ? scratch->aggregateHostSize[index] : 0;
                     if(!nativeSize) {
+                        // Legacy untagged by-value aggregate from older guest shims.
                         useTypedScalarArguments = false;
                         break;
                     }
@@ -3304,7 +3840,7 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                         }
                         NSRange range;
                         memcpy(&range,
-                               aggregateHostStorage[index].data(),
+                               scratch->aggregateHostStorage[index].data(),
                                sizeof(range));
                         integerArguments[integerArgumentCount++] =
                             (u64)range.location;
@@ -3317,9 +3853,6 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                         const size_t elementCount =
                             nativeSize / sizeof(double);
                         if(floatingArgumentCount + elementCount > 8) {
-                            /* AAPCS64 spills the whole HFA when it does not
-                             * fit. The fixed trampoline has no typed FP stack
-                             * path yet, so reject instead of corrupting it. */
                             useTypedScalarArguments = false;
                             break;
                         }
@@ -3327,15 +3860,19 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                                 element++) {
                             memcpy(&floatingArguments[
                                        floatingArgumentCount++],
-                                   aggregateHostStorage[index].data() +
+                                   scratch->aggregateHostStorage[index].data() +
                                        element * sizeof(double),
                                    sizeof(double));
                         }
                         break;
                     }
                     if(nativeSize > 16) {
+                        if(integerArgumentCount >= 9) {
+                            useTypedScalarArguments = false;
+                            break;
+                        }
                         integerArguments[integerArgumentCount++] =
-                            (u64)aggregateHostStorage[index].data();
+                            (u64)scratch->aggregateHostStorage[index].data();
                         break;
                     }
                     useTypedScalarArguments = false;
@@ -3359,6 +3896,10 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                 case 'l':
                 case 'q':
                 case 's':
+                    if(integerArgumentCount >= 9) {
+                        useTypedScalarArguments = false;
+                        break;
+                    }
                     integerArguments[integerArgumentCount++] = args[index];
                     break;
                 default:
@@ -3367,28 +3908,79 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
             }
             free(argumentType);
         }
+        if(hasTaggedAggregate && !useTypedScalarArguments) {
+            printf("LC32: cannot pack tagged aggregate arguments for %s\n",
+                   sel_getName(selector));
+            return 0;
+        }
         if(useTypedScalarArguments) {
-            /*
-             * Objective-C metadata describes only the fixed portion of a
-             * variadic method. Preserve the shim's remaining raw slots (and
-             * its explicit zero terminator) after the typed fixed arguments.
-             * On Darwin ARM64, unnamed variadic arguments start on the stack,
-             * not in unused x registers.  The fixed trampoline below places
-             * integerArguments[0...5] in x2...x7 and begins its stack payload
-             * at integerArguments[6], so leave the unused register slots
-             * empty for the variadic selectors known to cross this bridge.
-             */
-            if(LC32SelectorUsesHostStackVarargs(selector) &&
-               integerArgumentCount < 6) {
+            if(usesHostStackVarargs && integerArgumentCount < 6) {
                 integerArgumentCount = 6;
             }
+            bool sawVarargsTerminator =
+                !usesHostStackVarargs ||
+                (argumentCount > 0 && argumentCount <= slotsRead &&
+                 args[argumentCount - 1] == 0);
             for(size_t index = argumentCount;
                     index < 9 && integerArgumentCount < 9; index++) {
-                integerArguments[integerArgumentCount++] = args[index];
+                const u64 slotValue = args[index];
+                integerArguments[integerArgumentCount++] = slotValue;
+                if(usesHostStackVarargs && index < slotsRead && slotValue == 0) {
+                    sawVarargsTerminator = true;
+                }
+            }
+            if(usesHostStackVarargs && !sawVarargsTerminator) {
+                printf("LC32: variadic selector %s exceeds host stack "
+                       "argument slots\n", sel_getName(selector));
+                return 0;
             }
         }
     }
     if(!useTypedScalarArguments) {
+        if(slotsRead < 9) {
+            size_t requiredRawSlots = 9;
+            if(hasMethodSignature) {
+                const NSUInteger argumentCount = methodArgumentCount - 2;
+                size_t rawSlots = 0;
+                bool exactSize = true;
+                for(unsigned int i = 0; i < argumentCount; i++) {
+                    char *argType = copyArgumentType(i + 2);
+                    const char *unqual = argType;
+                    while(unqual && *unqual && strchr("rnNoORVA", *unqual)) {
+                        unqual++;
+                    }
+                    if(unqual && (*unqual == '{' || *unqual == '(')) {
+                        if(LC32NativeNSRangeType(unqual)) {
+                            if(rawSlots == 5) rawSlots = 6;
+                            rawSlots += 2;
+                        } else {
+                            NSUInteger sz = 0, align = 0;
+                            if(LC32NativeNSDecimalType(unqual)) {
+                                sz = sizeof(NSDecimal);
+                            } else {
+                                NSGetSizeAndAlignment(unqual, &sz, &align);
+                            }
+                            if(!sz) {
+                                exactSize = false;
+                                free(argType);
+                                break;
+                            }
+                            rawSlots += (sz + sizeof(u64) - 1) / sizeof(u64);
+                        }
+                    } else {
+                        rawSlots += 1;
+                    }
+                    free(argType);
+                }
+                if(exactSize) {
+                    requiredRawSlots = std::min<size_t>(rawSlots, 9u);
+                }
+            }
+            if(slotsRead < requiredRawSlots) {
+                faultGuestArgSlot(slotsRead);
+                return 0;
+            }
+        }
         memcpy(integerArguments, args, sizeof(integerArguments));
         memcpy(floatingArguments, args, sizeof(floatingArguments));
     }
@@ -3398,6 +3990,7 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
         Float,
         Double,
     } returnKind = HostReturnKind::Integer;
+    bool returnsObject = false;
     bool returnsBlock = false;
     bool returnsNSRange = false;
     char returnHFA = 0;
@@ -3418,6 +4011,7 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
             }
             returnsBlock = unqualifiedType[0] == '@' &&
                 unqualifiedType[1] == '?';
+            returnsObject = unqualifiedType[0] == '@' && !returnsBlock;
             returnsNSRange = LC32NativeNSRangeType(unqualifiedType);
             LC32PODType pod = {};
             if(LC32PODStructType(unqualifiedType, true, &pod)) {
@@ -3430,6 +4024,10 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
             free(returnType);
         }
     }
+    const LC32CollectionDispatchInfo collectionInfo =
+        LC32ClassifyCollectionDispatch(
+            dispatchClass, selector, isMetaClass, returnsObject,
+            LC32SelectorIsInInitializerFamily(selector));
 
     auto makeHostMessageInvocation = [&](bool invokeSuper, u64 target) {
         LC32HostMessageInvocation invocation = {};
@@ -3611,6 +4209,165 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
             result--;
         }
         result = finishIndirectArguments(result);
+
+        if(collectionInfo.collectionMutation !=
+               LC32CollectionMutationKind::None &&
+           receiver && !isMetaClass) {
+            id mutationTarget = receiver;
+            id kvcLeafKey = nil;
+            if(selector == @selector(setValue:forKeyPath:)) {
+                id keyPathObj = (id)(uintptr_t)integerArguments[1];
+                if(keyPathObj && [keyPathObj isKindOfClass:[NSString class]]) {
+                    NSString *keyPath = (NSString *)keyPathObj;
+                    if([keyPath rangeOfString:@"."].location != NSNotFound) {
+                        NSArray<NSString *> *parts =
+                            [keyPath componentsSeparatedByString:@"."];
+                        id cursor = receiver;
+                        bool walked = parts.count >= 2;
+                        for(NSUInteger i = 0; walked && i + 1 < parts.count; ++i) {
+                            Class c = object_getClass(cursor);
+                            if(!c || [(id)c isGuestClass] ||
+                               CFGetTypeID((CFTypeRef)cursor) !=
+                                   CFDictionaryGetTypeID()) {
+                                walked = false;
+                                break;
+                            }
+                            cursor = (id)CFDictionaryGetValue(
+                                (CFDictionaryRef)cursor,
+                                (const void *)parts[i]);
+                            if(!cursor) walked = false;
+                        }
+                        if(walked && cursor &&
+                           !LC32HostObjectIsTaggedPointer(cursor) &&
+                           CFGetTypeID((CFTypeRef)cursor) ==
+                               CFDictionaryGetTypeID()) {
+                            mutationTarget = cursor;
+                            kvcLeafKey = parts.lastObject;
+                        } else {
+                            mutationTarget = nil;
+                        }
+                    }
+                }
+            }
+            auto anchorValueCandidate = [&](id value) {
+                if(!mutationTarget || !value ||
+                   !LC32HostObjectIsTaggedPointer(value)) return;
+                Class recvClass = object_getClass(mutationTarget);
+                if(recvClass && ![(id)recvClass isGuestClass]) {
+                    const CFTypeID tid = CFGetTypeID((CFTypeRef)mutationTarget);
+                    if(tid == CFSetGetTypeID()) {
+                        if(CFSetGetValue((CFSetRef)mutationTarget,
+                                         (const void *)value) !=
+                           (const void *)value) {
+                            return;
+                        }
+                    } else if([mutationTarget isKindOfClass:[NSOrderedSet class]]) {
+                        NSOrderedSet *orderedSet = (NSOrderedSet *)mutationTarget;
+                        const NSUInteger idx = [orderedSet indexOfObject:value];
+                        if(idx == NSNotFound ||
+                           [orderedSet objectAtIndex:idx] != value) {
+                            return;
+                        }
+                    }
+                }
+                LC32AnchorExistingTaggedMemberToOwner(mutationTarget, value);
+            };
+            auto anchorArgSlots = [&]() {
+                if(!mutationTarget) return;
+                if(collectionInfo.collectionArgValueMask &&
+                   LC32HostCollectionRetainsValues(mutationTarget)) {
+                    for(unsigned i = 0; i < 8; ++i) {
+                        if(collectionInfo.collectionArgValueMask & (1u << i)) {
+                            anchorValueCandidate(
+                                (id)(uintptr_t)integerArguments[i]);
+                        }
+                    }
+                }
+                if(collectionInfo.collectionArgKeyMask &&
+                   integerArguments[0] != 0 &&
+                   LC32HostCollectionRetainsKeys(mutationTarget)) {
+                    if(kvcLeafKey) {
+                        LC32AnchorExistingTaggedMemberToOwner(
+                            mutationTarget, kvcLeafKey);
+                    } else {
+                        for(unsigned i = 0; i < 8; ++i) {
+                            if(collectionInfo.collectionArgKeyMask & (1u << i)) {
+                                LC32AnchorExistingTaggedMemberToOwner(
+                                    mutationTarget,
+                                    (id)(uintptr_t)integerArguments[i]);
+                            }
+                        }
+                    }
+                }
+                if(!collectionInfo.collectionArgValueMask &&
+                   !collectionInfo.collectionArgKeyMask) {
+                    LC32AnchorExistingTaggedMembersOfCollection(mutationTarget);
+                }
+            };
+            switch(collectionInfo.collectionMutation) {
+                case LC32CollectionMutationKind::None:
+                    break;
+                case LC32CollectionMutationKind::ClearAll:
+                    if(mutationTarget) {
+                        LC32ReconcileTaggedCollectionOwnership(
+                            mutationTarget, true);
+                    }
+                    break;
+                case LC32CollectionMutationKind::AddOnly:
+                    anchorArgSlots();
+                    break;
+                case LC32CollectionMutationKind::AddAndReconcile:
+                    anchorArgSlots();
+                    if(mutationTarget) {
+                        LC32ReconcileTaggedCollectionOwnership(
+                            mutationTarget, false);
+                    }
+                    break;
+                case LC32CollectionMutationKind::ReconcileOnly:
+                    if(mutationTarget) {
+                        LC32ReconcileTaggedCollectionOwnership(
+                            mutationTarget, false);
+                    }
+                    break;
+            }
+        }
+
+        if(result) {
+            if(collectionInfo.anchorsReturnedCollection) {
+                id returnedCollection = (id)(uintptr_t)result;
+                if(collectionInfo.propagatesCollectionPolicy && receiver &&
+                   !isMetaClass) {
+                    LC32CopyHostCollectionRetainingPolicy(
+                        receiver, returnedCollection);
+                }
+                LC32AnchorExistingTaggedMembersOfCollection(returnedCollection);
+            }
+            if(collectionInfo.borrowedPolicy ==
+                   LC32BorrowedResultPolicy::CollectionViewFactory &&
+               receiver && !isMetaClass) {
+                id view = (id)(uintptr_t)result;
+                if(view != receiver) {
+                    id backingOwner = LC32RetainCollectionViewOwner(receiver);
+                    LC32AssociateCollectionViewOwner(
+                        view, backingOwner ?: receiver);
+#if !__has_feature(objc_arc)
+                    [backingOwner release];
+#endif
+                }
+            }
+            if(collectionInfo.borrowedPolicy ==
+                   LC32BorrowedResultPolicy::EnumeratorFactory &&
+               receiver && !isMetaClass) {
+                id backingOwner = LC32RetainCollectionViewOwner(receiver);
+                LC32AssociateEnumeratorOwner(
+                    (id)(uintptr_t)result, backingOwner ?: receiver,
+                    collectionInfo.enumeratorIsForKeys);
+#if !__has_feature(objc_arc)
+                    [backingOwner release];
+#endif
+            }
+        }
+
         if(!returnGuestObject || !result) return result;
 
         /*
@@ -3633,6 +4390,78 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                     sel_getName(selector));
             }
             return guestBlock;
+        }
+        if(collectionInfo.borrowedPolicy ==
+               LC32BorrowedResultPolicy::CollectionMember &&
+           receiver && !isMetaClass) {
+            return LC32HostCollectionRetainsValues(receiver)
+                ? LC32GuestObjectForBorrowedTaggedMember(receiver, objectResult)
+                : LC32GuestObjectForBorrowedHostResult(objectResult);
+        }
+        if(collectionInfo.borrowedPolicy ==
+               LC32BorrowedResultPolicy::DictionaryKVCValue &&
+           receiver && !isMetaClass &&
+           LC32HostObjectIsTaggedPointer(objectResult)) {
+            id targetDict = receiver;
+            const void *leafKey = (const void *)(uintptr_t)integerArguments[0];
+            if(selector == @selector(valueForKeyPath:) &&
+               leafKey && [(id)leafKey isKindOfClass:[NSString class]]) {
+                NSString *keyPath = (NSString *)leafKey;
+                if([keyPath rangeOfString:@"."].location != NSNotFound) {
+                    NSArray<NSString *> *parts =
+                        [keyPath componentsSeparatedByString:@"."];
+                    id cursor = receiver;
+                    bool walked = parts.count >= 2;
+                    for(NSUInteger i = 0; walked && i + 1 < parts.count; ++i) {
+                        Class c = object_getClass(cursor);
+                        if(!c || [(id)c isGuestClass] ||
+                           CFGetTypeID((CFTypeRef)cursor) !=
+                               CFDictionaryGetTypeID()) {
+                            walked = false;
+                            break;
+                        }
+                        cursor = (id)CFDictionaryGetValue(
+                            (CFDictionaryRef)cursor,
+                            (const void *)parts[i]);
+                        if(!cursor) walked = false;
+                    }
+                    if(walked && cursor &&
+                       !LC32HostObjectIsTaggedPointer(cursor)) {
+                        targetDict = cursor;
+                        leafKey = (const void *)parts.lastObject;
+                    } else {
+                        targetDict = nil;
+                    }
+                }
+            }
+            Class targetClass = targetDict ? object_getClass(targetDict) : Nil;
+            if(targetClass && ![(id)targetClass isGuestClass] && leafKey &&
+               LC32HostCollectionRetainsValues(targetDict) &&
+               CFGetTypeID((CFTypeRef)targetDict) == CFDictionaryGetTypeID() &&
+               CFDictionaryGetValue((CFDictionaryRef)targetDict, leafKey) ==
+                   (const void *)objectResult) {
+                return LC32GuestObjectForBorrowedTaggedMember(
+                    targetDict, objectResult);
+            }
+        }
+        if(collectionInfo.borrowedPolicy ==
+               LC32BorrowedResultPolicy::EnumeratorMember &&
+           receiver && !isMetaClass) {
+            bool forKeys = false;
+            id enumOwner = LC32RetainEnumeratorOwner(receiver, &forKeys);
+            if(enumOwner) {
+                const bool retains = forKeys
+                    ? LC32HostCollectionRetainsKeys(enumOwner)
+                    : LC32HostCollectionRetainsValues(enumOwner);
+                const u32 guestObject = retains
+                    ? LC32GuestObjectForBorrowedTaggedMember(
+                          enumOwner, objectResult)
+                    : LC32GuestObjectForBorrowedHostResult(objectResult);
+#if !__has_feature(objc_arc)
+                [enumOwner release];
+#endif
+                return guestObject;
+            }
         }
         return LC32GuestObjectForBorrowedHostResult(objectResult);
     };
@@ -3680,6 +4509,7 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
         if(LC32IsGuestCrashException(exc)) {
             @throw;
         }
+        LC32PublishHostExceptionContext(hostReceiverClassName, selector, exc);
         if(inExceptionTranslation) {
             @throw;
         }
@@ -4957,6 +5787,125 @@ static double LC32InvokeGuestSelectorCGRectGuestDoubleHostDouble(
         LC32InvokeGuestSelectorCGRectRaw(self, _cmd, rect));
 }
 
+/*
+ * Remember the active native-to-guest selector callback (and its host object
+ * argument classes) plus the last host NSException crossing the bridge so
+ * guest crash reports can diagnose which callback triggered the exception.
+ * Only class names are read here; no argument method is invoked while guest
+ * execution could be re-entered.
+ */
+struct LC32GuestCallbackDiagnostic {
+    const char *receiverClassName;
+    const char *selectorName;
+    u32 guestReceiver;
+    char arguments[4][64];
+    unsigned argumentCount;
+};
+
+static thread_local const LC32GuestCallbackDiagnostic *
+    LC32ActiveGuestCallbackDiagnostics[16];
+static thread_local unsigned LC32ActiveGuestCallbackDiagnosticDepth;
+
+struct LC32GuestCallbackDiagnosticScope {
+    bool pushed;
+    explicit LC32GuestCallbackDiagnosticScope(
+            const LC32GuestCallbackDiagnostic *diagnostic) {
+        constexpr unsigned capacity =
+            sizeof(LC32ActiveGuestCallbackDiagnostics) /
+                sizeof(*LC32ActiveGuestCallbackDiagnostics);
+        pushed = diagnostic &&
+            LC32ActiveGuestCallbackDiagnosticDepth < capacity;
+        if(pushed) {
+            LC32ActiveGuestCallbackDiagnostics[
+                LC32ActiveGuestCallbackDiagnosticDepth++] = diagnostic;
+        }
+    }
+    ~LC32GuestCallbackDiagnosticScope() {
+        if(pushed) --LC32ActiveGuestCallbackDiagnosticDepth;
+    }
+};
+
+static std::mutex &LC32LastHostExceptionContextMutex() {
+    static std::mutex *mutex = new std::mutex;
+    return *mutex;
+}
+
+static std::string &LC32LastHostExceptionContextStorage() {
+    static std::string *context = new std::string;
+    return *context;
+}
+
+static void LC32AppendExceptionText(std::string &text, const char *value,
+        size_t limit) {
+    if(!value) {
+        text += "(null)";
+        return;
+    }
+    const size_t length = strlen(value);
+    const size_t clipped = length < limit ? length : limit;
+    for(size_t index = 0; index < clipped; index++) {
+        const unsigned char character = (unsigned char)value[index];
+        text += (character >= 0x20 && character < 0x7f)
+            ? (char)character : ' ';
+    }
+    if(length > limit) text += "...";
+}
+
+static void LC32PublishHostExceptionContext(const char *receiverClassName,
+        SEL selector, NSException *raised) {
+    std::string context = "Host exception ";
+    LC32AppendExceptionText(context,
+        raised && raised.name ? raised.name.UTF8String : nullptr, 80);
+    context += ": ";
+    LC32AppendExceptionText(context,
+        raised && raised.reason ? raised.reason.UTF8String : nullptr, 220);
+    context += "\n  host call: -[";
+    context += receiverClassName ? receiverClassName : "(null)";
+    context += ' ';
+    context += selector ? sel_getName(selector) : "(null)";
+    context += ']';
+    if(LC32ActiveGuestCallbackDiagnosticDepth != 0) {
+        const LC32GuestCallbackDiagnostic *callback =
+            LC32ActiveGuestCallbackDiagnostics[
+                LC32ActiveGuestCallbackDiagnosticDepth - 1];
+        char guest[16];
+        snprintf(guest, sizeof(guest), "0x%08x",
+            callback->guestReceiver);
+        context += "\n  callback: -[";
+        context += callback->receiverClassName
+            ? callback->receiverClassName : "(null)";
+        context += ' ';
+        context += callback->selectorName
+            ? callback->selectorName : "(null)";
+        context += "] guest=";
+        context += guest;
+        for(unsigned index = 0; index < callback->argumentCount; index++) {
+            context += ' ';
+            context += callback->arguments[index];
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(LC32LastHostExceptionContextMutex());
+        LC32LastHostExceptionContextStorage() = context;
+    }
+    fprintf(stderr, "LC32: %s\n", context.c_str());
+    fflush(stderr);
+}
+
+size_t LC32CopyLastHostExceptionContext(char *buffer, size_t capacity,
+                                        bool clearAfterCopy) {
+    std::lock_guard<std::mutex> lock(LC32LastHostExceptionContextMutex());
+    std::string &stored = LC32LastHostExceptionContextStorage();
+    const size_t length = stored.size();
+    if(buffer && capacity) {
+        const size_t toCopy = length < (capacity - 1) ? length : (capacity - 1);
+        if(toCopy) memcpy(buffer, stored.data(), toCopy);
+        buffer[toCopy] = '\0';
+    }
+    if(clearAfterCopy) stored.clear();
+    return length;
+}
+
 // Keep x2-x7 as explicit parameters, then consume any arguments which the
 // arm64 caller placed on the stack through va_list.
 static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
@@ -4985,6 +5934,13 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
     const u32 guestSelf = registered
         ? (u32)(u64)[self guest_self]
         : [self guest_selfOrNull];
+    LC32GuestCallbackDiagnostic diagnostic = {};
+    if(registered) {
+        diagnostic.receiverClassName = self
+            ? class_getName(object_getClass(self)) : "(null)";
+        diagnostic.selectorName = _cmd ? sel_getName(_cmd) : "(null)";
+        diagnostic.guestReceiver = guestSelf;
+    }
 
     LC32GuestBlockCallbackDescriptor callback = {};
     std::vector<id> callbackObjects;
@@ -5158,6 +6114,19 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
                 }
                 guest_args[guest_argc++] = LC32HostToGuestArgument(
                     argType, hostArgument);
+                if(unqualifiedType[0] == '@' &&
+                        unqualifiedType[1] != '?' &&
+                        diagnostic.argumentCount <
+                            sizeof(diagnostic.arguments) /
+                                sizeof(*diagnostic.arguments)) {
+                    id argumentObject = (id)hostArgument;
+                    snprintf(diagnostic.arguments[
+                                diagnostic.argumentCount++],
+                        sizeof(*diagnostic.arguments),
+                        "arg%d=%s", i - 2,
+                        argumentObject ? class_getName(
+                            object_getClass(argumentObject)) : "(nil)");
+                }
             } else if(!callbackFailure) {
                 LC32GuestBlockCallbackArgument &argument =
                     callback.arguments[i - 2];
@@ -5301,6 +6270,7 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
             default:  return hostResult;
         }
     }
+    LC32GuestCallbackDiagnosticScope diagnosticScope(&diagnostic);
     return guest_objc_msgSend((int)guest_argc, guest_args);
 }
 
@@ -5590,6 +6560,9 @@ extern "C" u64 LC32InvokeGuestSelectorScalarFrame(
     const u32 guestSelector = registered
         ? guest_sel_registerName(sel_getName(selector))
         : LC32LookupGuestSelectorMapping(selector);
+    /* A mirror whose guest object was destroyed by a direct -dealloc keeps
+     * receiving native callbacks; answer them like a nil receiver. */
+    if(!guestSelf && LC32GuestMirrorIsRetiring(self)) return 0;
     if(!guestSelf || !guestSelector) {
         [NSException raise:NSInternalInconsistencyException
             format:@"LC32: missing guest scalar callback target for %s", sel_getName(selector)];
@@ -5940,24 +6913,32 @@ static void LC32WriteGuestScalarIvar(
     }
 }
 
+/* A retired mirror (its guest object was destroyed by a direct -dealloc)
+ * has no guest receiver; its synthesized ivar accessors act on nil. */
 void LC32SetGuestScalarIvar(id self, SEL _cmd, u64 value) {
     LC32GuestIvarBinding binding;
     if(!LC32GuestIvarBindingForReceiver(self, _cmd, &binding)) return;
-    LC32WriteGuestScalarIvar([self guest_self], binding, value);
+    const u32 guestSelf = [self guest_self];
+    if(!guestSelf) return;
+    LC32WriteGuestScalarIvar(guestSelf, binding, value);
 }
 
 void LC32SetGuestNSObjectIvar(id self, SEL _cmd, id value) {
     LC32GuestIvarBinding binding;
     if(!LC32GuestIvarBindingForReceiver(self, _cmd, &binding)) return;
+    const u32 guestSelf = [self guest_self];
+    if(!guestSelf) return;
     guest_object_setInstanceVariableWithStrongDefault(
-        [self guest_self], binding.name.c_str(), (u32)(u64)[value guest_self]);
+        guestSelf, binding.name.c_str(), (u32)(u64)[value guest_self]);
 }
 
 id LC32GetGuestNSObjectIvar(id self, SEL _cmd) {
     LC32GuestIvarBinding binding;
     if(!LC32GuestIvarBindingForReceiver(self, _cmd, &binding)) return nil;
+    const u32 guestSelf = [self guest_self];
+    if(!guestSelf) return nil;
     u32 guestValue = 0;
-    guest_object_getInstanceVariable([self guest_self], binding.name.c_str(),
+    guest_object_getInstanceVariable(guestSelf, binding.name.c_str(),
                                      &guestValue);
     if(!guestValue) return nil;
     /* Resolve the guest object to its native peer (creating one if needed). */
@@ -5967,7 +6948,9 @@ id LC32GetGuestNSObjectIvar(id self, SEL _cmd) {
 u64 LC32GetGuestScalarIvar(id self, SEL _cmd) {
     LC32GuestIvarBinding binding;
     if(!LC32GuestIvarBindingForReceiver(self, _cmd, &binding)) return 0;
-    return LC32ReadGuestScalarIvar([self guest_self], binding);
+    const u32 guestSelf = [self guest_self];
+    if(!guestSelf) return 0;
+    return LC32ReadGuestScalarIvar(guestSelf, binding);
 }
 
 // Native KVC uses FP registers for these accessors, unlike the integer IMPs.
@@ -6754,7 +7737,8 @@ extern "C" u32 LC32ScheduleGuestAutorelease(
 
 static void LC32PinGuestObjectToHost(id hostObject, u32 guestObject,
                                      bool retainGuestObject) {
-    if(!hostObject || !guestObject || LC32IsObjCTaggedPointer(hostObject)) {
+    if(!hostObject || !guestObject ||
+       LC32HostObjectIsTaggedPointer(hostObject)) {
         return;
     }
 
@@ -6846,13 +7830,14 @@ static u32 LC32ReleaseNativeProxyOwnership(
         &entry->weakHostObject, (id)(uintptr_t)hostAddress);
     if(!hostObject) return reject();
     LC32HostInvocationReceiverGuard nativeGuard;
-    (void)nativeGuard.adoptRetained(hostObject);
+    nativeGuard.adoptRetained(hostObject);
 
-    /* Synthesized guest classes retain their existing coordinated teardown
-     * contract. This path is only for ordinary native framework objects. */
-    if(LC32GuestMirrorRetiringState(hostObject)) {
-        return LC32NativeProxyReleaseNotApplicable;
-    }
+    /* The pin belongs to the native peer regardless of which side defined
+     * its class. A native archive decoder can allocate a synthesized guest
+     * class and invoke an initializer which autoreleases its original self.
+     * That receiver has only the pin's guest +1: consuming its native
+     * allocation must not also consume the pin here. The final native
+     * release still runs the mirror's coordinated teardown below. */
 
     static std::atomic<u32> releasePrimitive{0};
     const u32 guestRelease = LC32CachedGuestSymbol(
@@ -6889,6 +7874,8 @@ static u32 LC32ReleaseNativeProxyOwnership(
         (void)pinGuard.adoptRetained(LC32RetainOwnedHostObject(pin));
     }
 
+    const uint64_t metalMappingSeq = LC32MetalBufferMappingSeq(hostObject);
+    u64 guestReleaseStatus = 0;
     {
         std::lock_guard<std::mutex> lock(entry->nativeProxyReleaseMutex);
         if(!mappingIsCurrent() || pin->guestObject != guestObject ||
@@ -6898,7 +7885,8 @@ static u32 LC32ReleaseNativeProxyOwnership(
          * unrelated releases, whose callbacks could reenter this private gate.
          * No peer monitor or registry lock spans this bounded guest call. */
         u32 args[] = {guestObject};
-        if(!LC32InvokeGuestC(guestRelease, false, 1, args)) return reject();
+        guestReleaseStatus = LC32InvokeGuestC(guestRelease, false, 1, args);
+        if(!guestReleaseStatus) return reject();
     }
 
     /* A +0 native result can have owners invisible to the guest root count.
@@ -6911,6 +7899,16 @@ static u32 LC32ReleaseNativeProxyOwnership(
         LC32GuestHostCallQuiescence quiescence;
         LC32ReleaseOwnedHostObject(hostObject);
         quiescence.finish();
+    }
+
+    /* Retire a Metal buffer's guest mapping into the VM epoch queue only when
+     * nativeGuard is the sole remaining reference on the host. If a native
+     * owner still retains the buffer, leave its guest mapping intact; the
+     * pinned proxy stays alive until native deallocation. */
+    if(guestReleaseStatus == 2 && metalMappingSeq != 0 &&
+       CFGetRetainCount((CFTypeRef)hostObject) == 1) {
+        LC32MetalRetireBufferGuestMappingIfSeqMatches(
+            hostObject, metalMappingSeq);
     }
     return LC32NativeProxyReleaseHandled;
 }
@@ -6964,6 +7962,7 @@ static bool LC32DetachGuestMirrorPin(
 
 static void LC32ClearGuestSelfIfEqualWhileSynchronized(
         id hostObject, u32 expectedGuestObject) {
+    if(!hostObject || LC32HostObjectIsTaggedPointer(hostObject)) return;
     NSNumber *mappedGuestSelf =
         objc_getAssociatedObject(hostObject, kGuestSelf);
     if(mappedGuestSelf.unsignedLongLongValue != expectedGuestObject) {
@@ -6977,10 +7976,238 @@ static void LC32ClearGuestSelfIfEqualWhileSynchronized(
 
 static void LC32ClearGuestSelfIfEqual(id hostObject,
                                       u32 expectedGuestObject) {
+    if(!hostObject || LC32HostObjectIsTaggedPointer(hostObject)) return;
     @synchronized(hostObject) {
         LC32ClearGuestSelfIfEqualWhileSynchronized(
             hostObject, expectedGuestObject);
     }
+}
+
+/* Guest code may send -dealloc directly instead of releasing its last
+ * reference (e.g. RAGE HD's -[CobaltAppDelegate MovieFinished]). Root -dealloc
+ * then runs while the pair is still Live. Forget the pair before the ARM32
+ * allocation is freed so the native lifetime pin never releases whatever
+ * object reuses that address, and publishing a new peer there succeeds. */
+static void LC32ForgetDirectlyDeallocatedGuest(u32 guestObject) {
+    if(!guestObject) return;
+
+    const auto isLiveDetachable =
+            [guestObject](const std::shared_ptr<LC32HostWeakMappingEntry> &
+                              candidate) {
+        LC32HostWeakRegistry &registry = LC32HostWeakMappings();
+        auto iterator = registry.entries.find(guestObject);
+        return iterator != registry.entries.end() &&
+            (!candidate || (iterator->second.get() == candidate.get() &&
+                            iterator->second->generation ==
+                                candidate->generation)) &&
+            iterator->second->state == LC32HostWeakMappingState::Live &&
+            iterator->second->lifetime !=
+                LC32HostMappingLifetime::Permanent &&
+            iterator->second->weakCompatible &&
+            iterator->second->invocationRetainCompatible;
+    };
+
+    std::shared_ptr<LC32HostWeakMappingEntry> entry;
+    {
+        LC32HostWeakRegistry &registry = LC32HostWeakMappings();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        if(!isLiveDetachable(nullptr)) return;
+        entry = registry.entries.find(guestObject)->second;
+    }
+
+    LC32HostInvocationReceiverGuard nativeGuard;
+    id __unsafe_unretained hostObject = LC32LoadWeakRetainedHostObject(
+        &entry->weakHostObject, (id)(uintptr_t)entry->expectedHostAddress);
+    if(!hostObject) {
+        LC32DeferHostWeakEntryRelease(std::move(entry));
+        return;
+    }
+    (void)nativeGuard.adoptRetained(hostObject);
+    if((u64)hostObject != entry->expectedHostAddress) {
+        LC32DeferHostWeakEntryRelease(std::move(entry));
+        return;
+    }
+
+    const bool mirror = LC32GuestMirrorRetiringState(hostObject) != nullptr;
+    bool retiredMirror = false;
+    if(mirror) {
+        std::lock_guard<std::mutex> lock(LC32GuestMirrorReleaseMutex());
+        bool stillLive;
+        {
+            LC32HostWeakRegistry &registry = LC32HostWeakMappings();
+            std::lock_guard<std::mutex> registryLock(registry.mutex);
+            stillLive = isLiveDetachable(entry);
+        }
+        if(stillLive && !LC32GuestMirrorIsRetiring(hostObject)) {
+            LC32SetGuestMirrorRetiring(hostObject, true);
+            retiredMirror = true;
+        }
+    }
+    if(mirror && !retiredMirror) {
+        LC32DeferHostWeakEntryRelease(std::move(entry));
+        return;
+    }
+
+    std::shared_ptr<LC32HostWeakMappingEntry> removed;
+    const char *className = entry->hostClassName;
+    bool detachedPin = false;
+    @synchronized(hostObject) {
+        {
+            LC32HostWeakRegistry &registry = LC32HostWeakMappings();
+            std::lock_guard<std::mutex> lock(registry.mutex);
+            if(isLiveDetachable(entry)) {
+                auto iterator = registry.entries.find(guestObject);
+                iterator->second->state =
+                    LC32HostWeakMappingState::Superseded;
+                LC32UnindexHostMappingLocked(registry, iterator->second);
+                removed = std::move(iterator->second);
+                registry.entries.erase(iterator);
+            }
+        }
+        if(removed) {
+            LC32GuestLifetimePin *pin = objc_getAssociatedObject(
+                hostObject, LC32GuestLifetimePinKey);
+            if(pin && pin->guestObject == guestObject &&
+               pin->weakRegistryGeneration == removed->generation) {
+                pin->guestObject = 0;
+                pin->weakRegistryGeneration = 0;
+                pin->tracedHostObject = 0;
+                pin->tracedClassName = nullptr;
+                objc_setAssociatedObject(hostObject,
+                    LC32GuestLifetimePinKey, nil,
+                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                detachedPin = true;
+            }
+            LC32ClearGuestSelfIfEqualWhileSynchronized(
+                hostObject, guestObject);
+        }
+    }
+    if(retiredMirror && !removed) {
+        std::lock_guard<std::mutex> lock(LC32GuestMirrorReleaseMutex());
+        LC32SetGuestMirrorRetiring(hostObject, false);
+    }
+    if(removed) {
+        std::lock_guard<std::mutex> releaseGate(
+            removed->nativeProxyReleaseMutex);
+        fprintf(stderr,
+            "LC32: guest 0x%x was sent -dealloc while still owned; "
+            "detached its %s peer 0x%llx%s\n",
+            guestObject, className ?: "?",
+            (unsigned long long)removed->expectedHostAddress,
+            detachedPin ? " and lifetime pin" : "");
+    }
+    LC32DeferHostWeakEntryRelease(std::move(removed));
+    LC32DeferHostWeakEntryRelease(std::move(entry));
+}
+
+@interface LC32TaggedGuestOwnership : NSObject {
+@public
+    std::mutex mutex;
+    std::unordered_map<u64, u32> members;
+    u64 mutationGeneration;
+    size_t mutationsSinceReconcile;
+}
+@end
+
+@implementation LC32TaggedGuestOwnership
+- (void)dealloc {
+    std::vector<u32> toRelease;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        toRelease.reserve(members.size());
+        for(const auto &entry : members) {
+            if(entry.second) toRelease.push_back(entry.second);
+        }
+        members.clear();
+    }
+    for(u32 guestObject : toRelease) {
+        LC32ReleaseGuestOrdinaryOwnership(guestObject);
+    }
+#if !__has_feature(objc_arc)
+    [super dealloc];
+#endif
+}
+@end
+
+@interface LC32WeakHostOwnerBox : NSObject {
+@public
+    LC32NativeWeakSlot weakOwner;
+    bool forKeys;
+}
+@end
+
+@implementation LC32WeakHostOwnerBox
+- (void)dealloc {
+#if !__has_feature(objc_arc)
+    objc_destroyWeak(&weakOwner);
+    [super dealloc];
+#endif
+}
+@end
+
+static const void *LC32TaggedGuestOwnershipKey = &LC32TaggedGuestOwnershipKey;
+static const void *LC32CollectionRetainingPolicyKey =
+    &LC32CollectionRetainingPolicyKey;
+static const void *LC32EnumeratorOwnerKey = &LC32EnumeratorOwnerKey;
+static const void *LC32CollectionViewOwnerKey = &LC32CollectionViewOwnerKey;
+
+static void LC32AssociateWeakOwnerForKey(
+        id target, const void *key, id owner, bool forKeys) {
+    if(!target || !owner || object_isClass(target) ||
+       LC32HostObjectIsTaggedPointer(target) ||
+       object_isClass(owner) || LC32HostObjectIsTaggedPointer(owner)) {
+        return;
+    }
+    LC32WeakHostOwnerBox *box = [LC32WeakHostOwnerBox new];
+    box->forKeys = forKeys;
+#if __has_feature(objc_arc)
+    box->weakOwner = owner;
+#else
+    if(objc_initWeakOrNil(&box->weakOwner, owner) != owner) {
+        [box release];
+        return;
+    }
+#endif
+    objc_setAssociatedObject(target, key, box, OBJC_ASSOCIATION_RETAIN);
+#if !__has_feature(objc_arc)
+    [box release];
+#endif
+}
+
+static id LC32RetainWeakOwnerForKey(
+        id target, const void *key, bool *outForKeys) {
+    if(!target || object_isClass(target) ||
+       LC32HostObjectIsTaggedPointer(target)) {
+        return nil;
+    }
+    LC32WeakHostOwnerBox *box = objc_getAssociatedObject(target, key);
+    if(!box) return nil;
+    if(outForKeys) *outForKeys = box->forKeys;
+#if __has_feature(objc_arc)
+    return box->weakOwner;
+#else
+    return objc_loadWeakRetained(&box->weakOwner);
+#endif
+}
+
+static void LC32AssociateEnumeratorOwner(
+        id enumerator, id owner, bool forKeys) {
+    LC32AssociateWeakOwnerForKey(
+        enumerator, LC32EnumeratorOwnerKey, owner, forKeys);
+}
+
+static id LC32RetainEnumeratorOwner(id enumerator, bool *outForKeys) {
+    return LC32RetainWeakOwnerForKey(
+        enumerator, LC32EnumeratorOwnerKey, outForKeys);
+}
+
+static void LC32AssociateCollectionViewOwner(id view, id owner) {
+    LC32AssociateWeakOwnerForKey(
+        view, LC32CollectionViewOwnerKey, owner, false);
+}
+
+static id LC32RetainCollectionViewOwner(id view) {
+    return LC32RetainWeakOwnerForKey(view, LC32CollectionViewOwnerKey, nullptr);
 }
 
 class LC32TransferredRootReference {
@@ -7275,6 +8502,144 @@ static bool LC32HostObjectIsOpaqueCF(id object) {
     return object_getClass(object) == objc_getClass("__NSCFType");
 }
 
+// Caller holds @synchronized(hostObject) on a tagged pointer hostObject.
+// Tagged pointers never deallocate natively, so they do not carry a host
+// lifetime pin or kGuestSelf association. Reuse any still-live guest proxy
+// atomically via LC32TryRetainGuestObject, returning a +1 guest reference or 0.
+static u32 LC32TryRetainExistingTaggedGuestProxy(id hostObject) {
+    if(!hostObject || !LC32HostObjectIsTaggedPointer(hostObject)) return 0;
+    const u64 hostAddress = (u64)hostObject;
+
+    struct Candidate {
+        u32 guestObject;
+        u64 generation;
+    };
+    std::vector<Candidate> candidates;
+    {
+        LC32HostWeakRegistry &registry = LC32HostWeakMappings();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        const auto consider = [&](u32 guestObject) {
+            auto iterator = registry.entries.find(guestObject);
+            if(iterator == registry.entries.end()) return;
+            const auto &entry = iterator->second;
+            if(entry->expectedHostAddress != hostAddress ||
+               entry->state != LC32HostWeakMappingState::Live ||
+               entry->lifetime != LC32HostMappingLifetime::Provisional) {
+                return;
+            }
+            candidates.push_back({guestObject, entry->generation});
+        };
+        if(registry.hostAddressIndexUsable) {
+            auto range = registry.guestObjectsByHostAddress.equal_range(
+                hostAddress);
+            for(auto it = range.first; it != range.second; ++it) {
+                consider(it->second);
+            }
+        } else {
+            for(const auto &mapping : registry.entries) {
+                consider(mapping.first);
+            }
+        }
+    }
+    if(candidates.empty()) return 0;
+
+    if(candidates.size() > 1) {
+        std::sort(candidates.begin(), candidates.end(),
+            [](const Candidate &a, const Candidate &b) {
+                return a.generation > b.generation;
+            });
+    }
+
+    static std::atomic<u32> tryRetainPrimitive{0};
+    const u32 guestTryRetain = LC32CachedGuestSymbol(
+        tryRetainPrimitive, "LC32TryRetainGuestObject");
+    if(!guestTryRetain) return 0;
+
+    for(const Candidate &candidate : candidates) {
+        u32 args[] = {candidate.guestObject};
+        bool retained = false;
+        for(int attempt = 0; attempt < 5; ++attempt) {
+            if(LC32InvokeGuestC(guestTryRetain, false, 1, args) != 0) {
+                retained = true;
+                break;
+            }
+            bool stillLive = false;
+            {
+                LC32HostWeakRegistry &registry = LC32HostWeakMappings();
+                std::lock_guard<std::mutex> lock(registry.mutex);
+                auto iterator = registry.entries.find(candidate.guestObject);
+                stillLive = iterator != registry.entries.end() &&
+                    iterator->second->generation == candidate.generation &&
+                    iterator->second->expectedHostAddress == hostAddress &&
+                    iterator->second->state == LC32HostWeakMappingState::Live;
+            }
+            if(!stillLive) break;
+            sched_yield();
+        }
+        if(!retained) continue;
+
+        bool stillMatches = false;
+        {
+            LC32HostWeakRegistry &registry = LC32HostWeakMappings();
+            std::lock_guard<std::mutex> lock(registry.mutex);
+            auto iterator = registry.entries.find(candidate.guestObject);
+            stillMatches = iterator != registry.entries.end() &&
+                iterator->second->generation == candidate.generation &&
+                iterator->second->expectedHostAddress == hostAddress &&
+                iterator->second->state == LC32HostWeakMappingState::Live;
+        }
+        if(stillMatches) {
+            return candidate.guestObject;
+        }
+        static std::atomic<u32> rootReleasePrimitive{0};
+        const u32 guestRootRelease = LC32CachedGuestSymbol(
+            rootReleasePrimitive, "_objc_rootRelease");
+        if(guestRootRelease) {
+            (void)LC32InvokeGuestC(guestRootRelease, false, 1, args);
+        }
+    }
+    return 0;
+}
+
+static u32 LC32ResolveGuestClassForHostObject(id hostObject,
+                                              Class *outProxyClass = nullptr) {
+    /* NSProxy may forward -class to its target. Bridge bookkeeping must pair
+     * the proxy itself, without invoking its application forwarding path. */
+    Class proxyClass = LC32NativeProxyPhysicalClass(hostObject);
+    if(outProxyClass) *outProxyClass = proxyClass;
+    Class hostClass = proxyClass ?: [hostObject class];
+    const char *className = class_getName(hostClass);
+    Class matchedHostClass = hostClass;
+    u32 ptr = 0;
+    if(LC32HostObjectIsDispatchData(hostObject)) {
+        matchedHostClass = [NSData class];
+        ptr = guest_objc_getClass("NSData");
+    } else {
+        while(matchedHostClass != Nil) {
+            ptr = guest_objc_getClass(class_getName(matchedHostClass));
+            if(ptr) break;
+            matchedHostClass = class_getSuperclass(matchedHostClass);
+        }
+        /* Native Metal objects have private classes; give them the guest
+         * proxy class of the Metal protocol they implement. */
+        if(ptr && matchedHostClass == [NSObject class] &&
+                !object_isClass(hostObject)) {
+            if(const u32 metalClass = LC32MetalGuestProxyClass(hostObject)) {
+                ptr = metalClass;
+            }
+        }
+    }
+    if(!ptr) {
+        printf("LC32: Error: Host required missing guest class %s\n", className);
+        return 0;
+    }
+    if(matchedHostClass != hostClass) {
+        LC32_DEBUG_PRINTF("LC32: mapping host class %s through guest superclass %s\n",
+            className, class_getName(matchedHostClass));
+    }
+    return ptr;
+}
+
 // Caller holds the peer's monitor and guarantees its native lifetime.
 // Publication remains provisional unless a lifetime pin is installed.
 static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass) {
@@ -7285,9 +8650,35 @@ static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass) {
     if(!ptr) return 0;
     u32 args[] = {ptr, selector, (u32)(u64)hostObject,
         (u32)((u64)hostObject >> 32)};
-    ptr = guest_objc_msgSend(sizeof(args) / sizeof(*args), args);
-    if(ptr) [hostObject setGuest_self:ptr];
+    const bool isTagged = LC32HostObjectIsTaggedPointer(hostObject);
+    ptr = isTagged
+        ? (u32)LC32GuestObjCMsgSendWithoutDeferredReleases(
+              sizeof(args) / sizeof(*args), args)
+        : (u32)guest_objc_msgSend(sizeof(args) / sizeof(*args), args);
+    if(ptr && !isTagged) {
+        [hostObject setGuest_self:ptr];
+    }
     return ptr;
+}
+
+static u32 LC32AcquireTaggedGuestProxy(id hostObject) {
+    if(!hostObject || !LC32HostObjectIsTaggedPointer(hostObject)) return 0;
+    LC32DrainDeferredGuestPinReleases();
+    @synchronized(hostObject) {
+        u32 ptr = LC32TryRetainExistingTaggedGuestProxy(hostObject);
+        if(ptr) {
+            LC32OperationTraceLiveObject(
+                "guest-self-existing-tagged", hostObject, ptr);
+            return ptr;
+        }
+        const u32 guestClass = LC32ResolveGuestClassForHostObject(hostObject);
+        if(!guestClass) return 0;
+        ptr = LC32CreateGuestProxy(hostObject, guestClass);
+        if(ptr) {
+            LC32OperationTraceLiveObject("guest-self-created", hostObject, ptr);
+        }
+        return ptr;
+    }
 }
 
 @implementation NSObject(LC32)
@@ -7324,7 +8715,7 @@ static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass) {
 // Called from guest_self if the object has not been known by guest before (eg passing UIApplication object to guest)
 // Called from guest's setHost_self if the object is created by guest code (eg creating AppDelegate, UIWindow, etc)
 - (void)setGuest_self:(u32)ptr {
-    if(LC32IsObjCTaggedPointer(self)) return;
+    if(LC32HostObjectIsTaggedPointer(self)) return;
     //assert(!self.guest_selfOrNull);
     @synchronized(self) {
         objc_setAssociatedObject(self, kGuestSelf, @(ptr),
@@ -7334,12 +8725,25 @@ static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass) {
 }
 
 - (u32)guest_selfOrNull {
-    if(LC32IsObjCTaggedPointer(self)) return 0;
+    if(LC32HostObjectIsTaggedPointer(self)) return 0;
     return ((NSNumber *)objc_getAssociatedObject(self, kGuestSelf)).unsignedLongValue;
 }
 
 - (u32)LC32_bindGuestSelfIfAbsent:(u32)ptr {
-    if(LC32IsObjCTaggedPointer(self)) return ptr;
+    if(LC32HostObjectIsTaggedPointer(self)) {
+        @synchronized(self) {
+            const u32 existing = LC32TryRetainExistingTaggedGuestProxy(self);
+            if(existing) {
+                LC32ScheduleGuestAutoreleaseNow(nil, existing);
+                return existing;
+            }
+            if(ptr) {
+                (void)LC32PublishHostMapping(
+                    self, ptr, LC32HostMappingLifetime::Provisional);
+            }
+            return ptr;
+        }
+    }
     u32 boundGuestObject;
     @synchronized(self) {
         const u32 existing = self.guest_selfOrNull;
@@ -7373,6 +8777,13 @@ static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass) {
 }
 
 - (u32)guest_self {
+    if(LC32HostObjectIsTaggedPointer(self)) {
+        const u32 ptr = LC32AcquireTaggedGuestProxy(self);
+        if(!ptr) return 0;
+        LC32ScheduleGuestAutoreleaseNow(nil, ptr);
+        return ptr;
+    }
+
     u32 ptr = self.guest_selfOrNull;
     if(ptr) {
         LC32OperationTraceLiveObject("guest-self-existing", self, ptr);
@@ -7389,45 +8800,9 @@ static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass) {
     }
     if(LC32GuestMirrorIsRetiring(self)) return 0;
 
-    /* NSProxy may forward -class to its target. Bridge bookkeeping must pair
-     * the proxy itself, without invoking its application forwarding path. */
-    Class proxyClass = LC32NativeProxyPhysicalClass(self);
-    Class hostClass = proxyClass ?: self.class;
-    const char *className = class_getName(hostClass);
-    Class matchedHostClass = hostClass;
-    if(LC32HostObjectIsDispatchData(self)) {
-        /*
-         * OS_dispatch_data stores its state in a private allocation made by
-         * libdispatch's +allocWithZone:.  A normal bridge proxy created with
-         * class_createInstance has none of that state, so guest -length and
-         * -bytes read beyond the object.  Treat native dispatch data as an
-         * immutable NSData peer; LC32CopyHostDataBytes flattens it natively.
-         */
-        matchedHostClass = [NSData class];
-        ptr = guest_objc_getClass("NSData");
-    } else {
-        while(matchedHostClass != Nil) {
-            ptr = guest_objc_getClass(class_getName(matchedHostClass));
-            if(ptr) break;
-            matchedHostClass = class_getSuperclass(matchedHostClass);
-        }
-        /* Native Metal objects have private classes; give them the guest
-         * proxy class of the Metal protocol they implement. */
-        if(ptr && matchedHostClass == [NSObject class] &&
-                !object_isClass(self)) {
-            if(const u32 metalClass = LC32MetalGuestProxyClass(self)) {
-                ptr = metalClass;
-            }
-        }
-    }
-    if(!ptr) {
-        printf("LC32: Error: Host required missing guest class %s\n", className);
-        return 0;
-    }
-    if(matchedHostClass != hostClass) {
-        LC32_DEBUG_PRINTF("LC32: mapping host class %s through guest superclass %s\n",
-            className, class_getName(matchedHostClass));
-    }
+    Class proxyClass = Nil;
+    ptr = LC32ResolveGuestClassForHostObject(self, &proxyClass);
+    if(!ptr) return 0;
     if(object_isClass(self)) {
         if(proxyClass && class_isMetaClass(proxyClass)) {
             ptr = guest_object_getClass(ptr);
@@ -7477,6 +8852,9 @@ extern "C" u32 LC32GuestObjectForOwnedHostObject(CFTypeRef object) {
     if(!object) return 0;
 
     id hostObject = (id)object;
+    if(LC32HostObjectIsTaggedPointer(hostObject)) {
+        return LC32AcquireTaggedGuestProxy(hostObject);
+    }
     u32 guestObject = 0;
     @synchronized(hostObject) {
         if(LC32HostObjectIsOpaqueCF(hostObject) &&
@@ -7512,17 +8890,434 @@ extern "C" u32 LC32GuestObjectForOwnedHostObject(CFTypeRef object) {
 u32 LC32GuestObjectForBorrowedHostResult(id hostObject) {
     if(!hostObject) return 0;
 
-    /*
-     * The native method already supplies the autorelease lifetime required by
-     * a +0 return.  The reverse-mapping lifetime pin owns the proxy's initial
-     * guest reference until that native object dies.  Adding another paired
-     * autorelease here duplicates the native +0 lifetime and can leave the
-     * method's original autorelease-pool entry pointing at a freed object.
-     */
     const u32 guestObject = [hostObject guest_self];
     LC32OperationTraceLiveObject(
         "borrowed-result", hostObject, guestObject);
     return guestObject;
+}
+
+static bool LC32OwnerSupportsTaggedAnchors(id owner) {
+    if(!owner || object_isClass(owner) ||
+       LC32HostObjectIsTaggedPointer(owner)) {
+        return false;
+    }
+    return true;
+}
+
+static u8 LC32CollectionRetainingPolicyMask(id hostCollection) {
+    if(!LC32OwnerSupportsTaggedAnchors(hostCollection)) return 0;
+    id viewOwner = LC32RetainCollectionViewOwner(hostCollection);
+    id effectiveCollection = viewOwner ?: hostCollection;
+    NSNumber *policy = objc_getAssociatedObject(
+        effectiveCollection, LC32CollectionRetainingPolicyKey);
+    const u8 mask = policy ? static_cast<u8>(policy.unsignedCharValue) : 0x3u;
+#if !__has_feature(objc_arc)
+    [viewOwner release];
+#endif
+    return mask;
+}
+
+void LC32MarkHostCollectionRetainingPolicy(id hostCollection,
+                                          bool retainsKeys,
+                                          bool retainsValues) {
+    if(!LC32OwnerSupportsTaggedAnchors(hostCollection)) return;
+    if(retainsKeys && retainsValues) return;
+    const u8 mask = (retainsKeys ? 0x1u : 0u) | (retainsValues ? 0x2u : 0u);
+    objc_setAssociatedObject(hostCollection, LC32CollectionRetainingPolicyKey,
+        @(mask), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+void LC32CopyHostCollectionRetainingPolicy(id sourceCollection,
+                                          id destinationCollection) {
+    if(!LC32OwnerSupportsTaggedAnchors(sourceCollection) ||
+       !LC32OwnerSupportsTaggedAnchors(destinationCollection) ||
+       sourceCollection == destinationCollection) {
+        return;
+    }
+    NSNumber *policy = objc_getAssociatedObject(
+        sourceCollection, LC32CollectionRetainingPolicyKey);
+    if(policy) {
+        objc_setAssociatedObject(destinationCollection,
+            LC32CollectionRetainingPolicyKey, policy,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+bool LC32HostCollectionRetainsKeys(id hostCollection) {
+    return (LC32CollectionRetainingPolicyMask(hostCollection) & 0x1u) != 0;
+}
+
+bool LC32HostCollectionRetainsValues(id hostCollection) {
+    return (LC32CollectionRetainingPolicyMask(hostCollection) & 0x2u) != 0;
+}
+
+static LC32TaggedGuestOwnership *LC32RetainTaggedOwnershipTable(
+        id owner, bool createIfMissing) {
+    if(!LC32OwnerSupportsTaggedAnchors(owner)) return nil;
+    id viewOwner = LC32RetainCollectionViewOwner(owner);
+    id effectiveOwner = viewOwner ?: owner;
+    LC32TaggedGuestOwnership *table = nil;
+    @synchronized(effectiveOwner) {
+        table = objc_getAssociatedObject(
+            effectiveOwner, LC32TaggedGuestOwnershipKey);
+        if(!table && createIfMissing) {
+            table = [LC32TaggedGuestOwnership new];
+            objc_setAssociatedObject(effectiveOwner,
+                LC32TaggedGuestOwnershipKey, table,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        } else {
+#if !__has_feature(objc_arc)
+            [table retain];
+#endif
+        }
+    }
+#if !__has_feature(objc_arc)
+    [viewOwner release];
+#endif
+    return table;
+}
+
+u32 LC32GuestObjectForBorrowedTaggedMember(id hostOwner, id hostObject) {
+    if(!hostObject) return 0;
+    if(!LC32HostObjectIsTaggedPointer(hostObject) ||
+       !LC32OwnerSupportsTaggedAnchors(hostOwner)) {
+        return LC32GuestObjectForBorrowedHostResult(hostObject);
+    }
+
+    const u32 guestObject = LC32AcquireTaggedGuestProxy(hostObject);
+    if(!guestObject) return 0;
+
+    LC32TaggedGuestOwnership *table =
+        LC32RetainTaggedOwnershipTable(hostOwner, true);
+    if(table) {
+        const u64 bits = (u64)hostObject;
+        bool alreadyAnchored = false;
+        {
+            std::lock_guard<std::mutex> lock(table->mutex);
+            auto it = table->members.find(bits);
+            alreadyAnchored =
+                it != table->members.end() && it->second == guestObject;
+        }
+        if(!alreadyAnchored) {
+            LC32AdjustGuestReferenceNow(guestObject, true);
+            u32 toRelease = 0;
+            {
+                std::lock_guard<std::mutex> lock(table->mutex);
+                auto [it, inserted] = table->members.emplace(bits, guestObject);
+                if(inserted) {
+                    ++table->mutationGeneration;
+                } else {
+                    if(it->second == guestObject) {
+                        toRelease = guestObject;
+                    } else {
+                        toRelease = it->second;
+                        it->second = guestObject;
+                        ++table->mutationGeneration;
+                    }
+                }
+            }
+            if(toRelease) {
+                LC32ReleaseGuestOrdinaryOwnership(toRelease);
+            }
+        }
+#if !__has_feature(objc_arc)
+        [table release];
+#endif
+    }
+
+    LC32ScheduleGuestAutoreleaseNow(nil, guestObject);
+    LC32OperationTraceLiveObject(
+        "borrowed-tagged-member", hostObject, guestObject);
+    return guestObject;
+}
+
+void LC32AnchorExistingTaggedMemberToOwner(id hostOwner, id hostObject) {
+    if(!hostObject || !LC32HostObjectIsTaggedPointer(hostObject) ||
+       !LC32OwnerSupportsTaggedAnchors(hostOwner)) {
+        return;
+    }
+    if(LC32HostWeakMappings().liveTaggedProxyCount.load(
+           std::memory_order_acquire) == 0) {
+        return;
+    }
+
+    const u64 bits = (u64)hostObject;
+    if(LC32TaggedGuestOwnership *existingTable =
+           LC32RetainTaggedOwnershipTable(hostOwner, false)) {
+        bool alreadyAnchored = false;
+        {
+            std::lock_guard<std::mutex> lock(existingTable->mutex);
+            alreadyAnchored =
+                existingTable->members.find(bits) != existingTable->members.end();
+        }
+#if !__has_feature(objc_arc)
+        [existingTable release];
+#endif
+        if(alreadyAnchored) return;
+    }
+
+    u32 guestObject = 0;
+    @synchronized(hostObject) {
+        guestObject = LC32TryRetainExistingTaggedGuestProxy(hostObject);
+    }
+    if(!guestObject) return;
+
+    LC32TaggedGuestOwnership *table =
+        LC32RetainTaggedOwnershipTable(hostOwner, true);
+    u32 toRelease = 0;
+    if(table) {
+        {
+            std::lock_guard<std::mutex> lock(table->mutex);
+            auto [it, inserted] = table->members.emplace(bits, guestObject);
+            if(inserted) {
+                ++table->mutationGeneration;
+            } else {
+                if(it->second == guestObject) {
+                    toRelease = guestObject;
+                } else {
+                    toRelease = it->second;
+                    it->second = guestObject;
+                    ++table->mutationGeneration;
+                }
+            }
+        }
+#if !__has_feature(objc_arc)
+        [table release];
+#endif
+    } else {
+        toRelease = guestObject;
+    }
+    if(toRelease) {
+        LC32ReleaseGuestOrdinaryOwnership(toRelease);
+    }
+}
+
+static bool LC32CollectLiveTaggedBitsFromCollection(
+        id hostCollection, std::unordered_set<u64> &outBits,
+        size_t *outElementCount = nullptr) {
+    if(!LC32OwnerSupportsTaggedAnchors(hostCollection)) return false;
+    Class cls = object_getClass(hostCollection);
+    if(!cls || [(id)cls isGuestClass]) return false;
+
+    const u8 policy = LC32CollectionRetainingPolicyMask(hostCollection);
+    const bool retainsKeys = (policy & 0x1u) != 0;
+    const bool retainsValues = (policy & 0x2u) != 0;
+    constexpr CFIndex kMaxScanElements = 1 << 20;
+
+    const CFTypeID typeID = CFGetTypeID((CFTypeRef)hostCollection);
+    if(typeID == CFDictionaryGetTypeID()) {
+        CFDictionaryRef dict = (CFDictionaryRef)hostCollection;
+        const CFIndex count = CFDictionaryGetCount(dict);
+        if(outElementCount) *outElementCount = count > 0 ? (size_t)count : 0;
+        if(count <= 0 || count > kMaxScanElements ||
+           (!retainsKeys && !retainsValues)) {
+            return count >= 0 && count <= kMaxScanElements;
+        }
+        std::vector<const void *> keys(retainsKeys ? (size_t)count : 0);
+        std::vector<const void *> values(retainsValues ? (size_t)count : 0);
+        CFDictionaryGetKeysAndValues(dict,
+            retainsKeys ? keys.data() : nullptr,
+            retainsValues ? values.data() : nullptr);
+        for(const void *k : keys) {
+            if(LC32HostObjectIsTaggedPointer((id)k)) outBits.insert((u64)k);
+        }
+        for(const void *v : values) {
+            if(LC32HostObjectIsTaggedPointer((id)v)) outBits.insert((u64)v);
+        }
+        return true;
+    }
+    if(typeID == CFArrayGetTypeID()) {
+        CFArrayRef array = (CFArrayRef)hostCollection;
+        const CFIndex count = CFArrayGetCount(array);
+        if(outElementCount) *outElementCount = count > 0 ? (size_t)count : 0;
+        if(count <= 0 || count > kMaxScanElements || !retainsValues) {
+            return count >= 0 && count <= kMaxScanElements;
+        }
+        std::vector<const void *> values((size_t)count);
+        CFArrayGetValues(array, CFRangeMake(0, count), values.data());
+        for(const void *v : values) {
+            if(LC32HostObjectIsTaggedPointer((id)v)) outBits.insert((u64)v);
+        }
+        return true;
+    }
+    if(typeID == CFSetGetTypeID()) {
+        CFSetRef set = (CFSetRef)hostCollection;
+        const CFIndex count = CFSetGetCount(set);
+        if(outElementCount) *outElementCount = count > 0 ? (size_t)count : 0;
+        if(count <= 0 || count > kMaxScanElements || !retainsValues) {
+            return count >= 0 && count <= kMaxScanElements;
+        }
+        std::vector<const void *> values((size_t)count);
+        CFSetGetValues(set, values.data());
+        for(const void *v : values) {
+            if(LC32HostObjectIsTaggedPointer((id)v)) outBits.insert((u64)v);
+        }
+        return true;
+    }
+    if([hostCollection isKindOfClass:[NSOrderedSet class]]) {
+        NSOrderedSet *orderedSet = (NSOrderedSet *)hostCollection;
+        const NSUInteger count = orderedSet.count;
+        if(outElementCount) *outElementCount = (size_t)count;
+        if(count == 0 || count > (NSUInteger)kMaxScanElements || !retainsValues) {
+            return count <= (NSUInteger)kMaxScanElements;
+        }
+        std::vector<id> values((size_t)count);
+        [orderedSet getObjects:values.data() range:NSMakeRange(0, count)];
+        for(id v : values) {
+            if(LC32HostObjectIsTaggedPointer(v)) outBits.insert((u64)v);
+        }
+        return true;
+    }
+    return false;
+}
+
+void LC32AnchorExistingTaggedMembersOfCollection(id hostCollection) {
+    if(!LC32OwnerSupportsTaggedAnchors(hostCollection)) return;
+    if(LC32HostWeakMappings().liveTaggedProxyCount.load(
+           std::memory_order_acquire) == 0) {
+        return;
+    }
+
+    std::unordered_set<u64> taggedBits;
+    if(!LC32CollectLiveTaggedBitsFromCollection(hostCollection, taggedBits) ||
+       taggedBits.empty()) {
+        return;
+    }
+
+    std::vector<u64> matchingBits;
+    {
+        LC32HostWeakRegistry &registry = LC32HostWeakMappings();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        if(registry.hostAddressIndexUsable) {
+            for(u64 bits : taggedBits) {
+                auto range =
+                    registry.guestObjectsByHostAddress.equal_range(bits);
+                for(auto it = range.first; it != range.second; ++it) {
+                    auto entryIt = registry.entries.find(it->second);
+                    if(entryIt != registry.entries.end() &&
+                       entryIt->second->state ==
+                           LC32HostWeakMappingState::Live &&
+                       entryIt->second->lifetime ==
+                           LC32HostMappingLifetime::Provisional) {
+                        matchingBits.push_back(bits);
+                        break;
+                    }
+                }
+            }
+        } else {
+            for(const auto &mapping : registry.entries) {
+                if(mapping.second->state == LC32HostWeakMappingState::Live &&
+                   mapping.second->lifetime ==
+                       LC32HostMappingLifetime::Provisional &&
+                   taggedBits.count(mapping.second->expectedHostAddress)) {
+                    matchingBits.push_back(
+                        mapping.second->expectedHostAddress);
+                }
+            }
+        }
+    }
+
+    for(u64 bits : matchingBits) {
+        LC32AnchorExistingTaggedMemberToOwner(
+            hostCollection, (id)(uintptr_t)bits);
+    }
+}
+
+void LC32ReconcileTaggedCollectionOwnership(id hostCollection, bool clearAll) {
+    LC32TaggedGuestOwnership *table =
+        LC32RetainTaggedOwnershipTable(hostCollection, false);
+    if(!table) return;
+
+    std::vector<u32> toRelease;
+    if(clearAll) {
+        {
+            std::lock_guard<std::mutex> lock(table->mutex);
+            toRelease.reserve(table->members.size());
+            for(const auto &entry : table->members) {
+                if(entry.second) toRelease.push_back(entry.second);
+            }
+            table->members.clear();
+            table->mutationsSinceReconcile = 0;
+            ++table->mutationGeneration;
+        }
+    } else {
+        size_t elementCount = 0;
+        Class cls = object_getClass(hostCollection);
+        const CFTypeID typeID = cls && ![(id)cls isGuestClass]
+            ? CFGetTypeID((CFTypeRef)hostCollection) : 0;
+        bool knownCollection = true;
+        if(typeID == CFDictionaryGetTypeID()) {
+            const CFIndex c = CFDictionaryGetCount((CFDictionaryRef)hostCollection);
+            elementCount = c > 0 ? (size_t)c : 0;
+        } else if(typeID == CFArrayGetTypeID()) {
+            const CFIndex c = CFArrayGetCount((CFArrayRef)hostCollection);
+            elementCount = c > 0 ? (size_t)c : 0;
+        } else if(typeID == CFSetGetTypeID()) {
+            const CFIndex c = CFSetGetCount((CFSetRef)hostCollection);
+            elementCount = c > 0 ? (size_t)c : 0;
+        } else if(cls && ![(id)cls isGuestClass] &&
+                  [hostCollection isKindOfClass:[NSOrderedSet class]]) {
+            elementCount = [(NSOrderedSet *)hostCollection count];
+        } else {
+            knownCollection = false;
+        }
+
+        if(knownCollection) {
+            bool shouldReconcile = false;
+            u64 genBefore = 0;
+            {
+                std::lock_guard<std::mutex> lock(table->mutex);
+                if(!table->members.empty()) {
+                    ++table->mutationGeneration;
+                    if(elementCount == 0) {
+                        toRelease.reserve(table->members.size());
+                        for(const auto &entry : table->members) {
+                            if(entry.second) toRelease.push_back(entry.second);
+                        }
+                        table->members.clear();
+                        table->mutationsSinceReconcile = 0;
+                    } else {
+                        ++table->mutationsSinceReconcile;
+                        const size_t memberCount = table->members.size();
+                        const size_t expectedMax =
+                            typeID == CFDictionaryGetTypeID()
+                                ? elementCount * 2 : elementCount;
+                        shouldReconcile =
+                            elementCount <= 256 ||
+                            memberCount > expectedMax + 16 ||
+                            table->mutationsSinceReconcile >= elementCount;
+                        genBefore = table->mutationGeneration;
+                    }
+                }
+            }
+            if(shouldReconcile) {
+                std::unordered_set<u64> liveBits;
+                if(LC32CollectLiveTaggedBitsFromCollection(
+                       hostCollection, liveBits)) {
+                    std::lock_guard<std::mutex> lock(table->mutex);
+                    if(table->mutationGeneration == genBefore) {
+                        for(auto it = table->members.begin();
+                            it != table->members.end();) {
+                            if(liveBits.find(it->first) == liveBits.end()) {
+                                if(it->second) toRelease.push_back(it->second);
+                                it = table->members.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        table->mutationsSinceReconcile = 0;
+                    }
+                }
+            }
+        }
+    }
+
+#if !__has_feature(objc_arc)
+    [table release];
+#endif
+    for(u32 guestObject : toRelease) {
+        LC32ReleaseGuestOrdinaryOwnership(guestObject);
+    }
 }
 
 extern "C" u32 LC32GuestObjectForOwnedHostObjectAddress(u64 object) {

@@ -64,29 +64,31 @@ bool ReadCall(uint32_t guestAddress, LC32MetalCall &call) {
     static_assert(slotsOffset == 8, "unexpected LC32MetalCall header size");
     if(!guestAddress) return false;
 
-    // Fast path: lock-free single-page table lookup; falls back to
-    // Dynarmic_mem_1read when spanning a page boundary or non-direct page.
-    const uint32_t pageOffset = guestAddress & DYN_PAGE_MASK;
-    const size_t spanBytes = DYN_PAGE_SIZE - pageOffset;
-    if(spanBytes >= slotsOffset) {
-        if(const char *page = get_memory_page(guestAddress)) {
-            const char *span = page + pageOffset;
-            uint32_t version = 0;
-            uint32_t slotCount = 0;
-            memcpy(&version, span, sizeof(version));
-            memcpy(&slotCount, span + sizeof(version), sizeof(slotCount));
-            if(version != LC32MetalABIVersion || slotCount > LC32MetalMaxSlots) {
-                return false;
-            }
-            const size_t bytes = slotCount * sizeof(call.slots[0]);
-            if(spanBytes >= slotsOffset + bytes) {
-                call.version = version;
-                call.slotCount = slotCount;
-                if(bytes) {
-                    memcpy(call.slots, span + slotsOffset, bytes);
-                }
-                return true;
-            }
+    // Fast path: epoch-protected contiguous span lookup; falls back to
+    // Dynarmic_read_guest_memory_checked when outside an epoch or non-direct.
+    const uint8_t *hdrSpan = nullptr;
+    if(Dynarmic_direct_read_page_span(guestAddress, slotsOffset, &hdrSpan) &&
+       hdrSpan != nullptr) {
+        uint32_t version = 0;
+        uint32_t slotCount = 0;
+        memcpy(&version, hdrSpan, sizeof(version));
+        memcpy(&slotCount, hdrSpan + sizeof(version), sizeof(slotCount));
+        if(version != LC32MetalABIVersion || slotCount > LC32MetalMaxSlots) {
+            return false;
+        }
+        const size_t bytes = slotCount * sizeof(call.slots[0]);
+        if(bytes == 0) {
+            call.version = version;
+            call.slotCount = 0;
+            return true;
+        }
+        const uint8_t *fullSpan = nullptr;
+        if(Dynarmic_direct_read_page_span(guestAddress, slotsOffset + bytes,
+                                          &fullSpan) && fullSpan != nullptr) {
+            call.version = version;
+            call.slotCount = slotCount;
+            memcpy(call.slots, fullSpan + slotsOffset, bytes);
+            return true;
         }
     }
 
@@ -95,8 +97,8 @@ bool ReadCall(uint32_t guestAddress, LC32MetalCall &call) {
         uint32_t slotCount;
     } header = {};
     if(!GuestRangeValid(guestAddress, sizeof(header)) ||
-       Dynarmic_mem_1read(guestAddress, sizeof(header),
-                          reinterpret_cast<char *>(&header)) != 0 ||
+       !Dynarmic_read_guest_memory_checked(guestAddress, sizeof(header),
+                                           &header) ||
        header.version != LC32MetalABIVersion ||
        header.slotCount > LC32MetalMaxSlots) {
         return false;
@@ -105,9 +107,8 @@ bool ReadCall(uint32_t guestAddress, LC32MetalCall &call) {
     call.slotCount = header.slotCount;
     const size_t bytes = header.slotCount * sizeof(call.slots[0]);
     return !bytes || (GuestRangeValid(guestAddress, slotsOffset + bytes) &&
-        Dynarmic_mem_1read(
-            static_cast<uint64_t>(guestAddress) + slotsOffset,
-            bytes, reinterpret_cast<char *>(call.slots)) == 0);
+        Dynarmic_read_guest_memory_checked(
+            guestAddress + slotsOffset, bytes, call.slots));
 }
 
 id HostObject(uint64_t guestObject) {
@@ -253,21 +254,6 @@ void AsyncCFReleaseHostObject(void *context) {
     CFRelease(context);
 }
 
-/* Unmap only pages that still point to hostBase so we never tear down memory
- * the guest already replaced with its own mmap. */
-void UnmapMatchingHostPages(uint32_t guestBase, uint64_t size,
-                            const void *hostBase) {
-    if(!guestBase || !size || !hostBase) return;
-    const char *expected = static_cast<const char *>(hostBase);
-    for(uint64_t offset = 0; offset < size; offset += DYN_PAGE_SIZE) {
-        const uint64_t page = static_cast<uint64_t>(guestBase) + offset;
-        if(page >= (UINT64_C(1) << 32)) break;
-        if(get_memory_page(page) == expected + offset) {
-            (void)Dynarmic_munmap(page, DYN_PAGE_SIZE);
-        }
-    }
-}
-
 }  // namespace
 
 @interface LC32MetalGuestMapping : NSObject {
@@ -275,8 +261,7 @@ void UnmapMatchingHostPages(uint32_t guestBase, uint64_t size,
     uint32_t guestBase;
     uint64_t size;
     const void *hostBase;
-    uint64_t vmInstanceId;
-    uint64_t generation;
+    uint64_t mappingToken;
     uint64_t acquireSeq;
     BOOL counted;
 }
@@ -289,10 +274,11 @@ void UnmapMatchingHostPages(uint32_t guestBase, uint64_t size,
     }
     /* Fallback when the buffer dies outside guest proxy retirement (e.g. VM
      * teardown, native container release, or an older guest Metal framework).
-     * Do not resurrect the deallocating buffer; per-page generation checks
-     * keep remapped guest pages safe. */
+     * Per-page token checks keep remapped guest pages safe. */
     if(guestBase) {
-        UnmapMatchingHostPages(guestBase, size, hostBase);
+        (void)Dynarmic_munmap_direct_tracked(
+            guestBase, static_cast<size_t>(size),
+            const_cast<void *>(hostBase), mappingToken);
     }
 }
 @end
@@ -310,8 +296,7 @@ void RetireBufferGuestMappingInternal(id object, uint64_t expectedSeq,
     uint32_t guestBase = 0;
     uint64_t size = 0;
     const void *hostBase = nullptr;
-    uint64_t vmInstanceId = 0;
-    uint64_t generation = 0;
+    uint64_t mappingToken = 0;
     void *retainedBuffer = nullptr;
     @synchronized(object) {
         LC32MetalGuestMapping *mapping =
@@ -321,31 +306,29 @@ void RetireBufferGuestMappingInternal(id object, uint64_t expectedSeq,
         guestBase = mapping->guestBase;
         size = mapping->size;
         hostBase = mapping->hostBase;
-        vmInstanceId = mapping->vmInstanceId;
-        generation = mapping->generation;
+        mappingToken = mapping->mappingToken;
         mapping->guestBase = 0;
         objc_setAssociatedObject(object, kGuestMappingKey, nil,
             OBJC_ASSOCIATION_RETAIN);
         retainedBuffer = (__bridge_retained void *)object;
     }
-    (void)vmInstanceId;
-    (void)generation;
-    UnmapMatchingHostPages(guestBase, size, hostBase);
+    (void)Dynarmic_munmap_direct_tracked(
+        guestBase, static_cast<size_t>(size),
+        const_cast<void *>(hostBase), mappingToken);
     AsyncCFReleaseHostObject(retainedBuffer);
 }
 
 /*
  * -[MTLBuffer contents] is a host pointer. Map the pages holding it into the
- * guest address space (Dynarmic_direct_mmap keeps direct JIT PTEs),
+ * guest address space (Dynarmic_direct_mmap_tracked keeps direct JIT PTEs),
  * so the game writes vertex and uniform data straight into the buffer the GPU
- * reads. Cached mappings are revalidated against ContiguousHostRange so guest
- * remaps never return stale guest addresses.
+ * reads. Cached mappings are revalidated against the per-page token so guest
+ * remaps or VM restarts never return stale guest addresses.
  */
 uint32_t GuestContents(id<MTLBuffer> buffer, uint32_t guestEpochAddr) {
-    /* dynarmic_core does not yet expose direct-mapping epoch invalidation;
-     * the guest keeps gLC32DirectMappingEpoch == 0 so every lookup revalidates
-     * here against ContiguousHostRange. */
-    (void)guestEpochAddr;
+    if(guestEpochAddr) {
+        Dynarmic_register_direct_mapping_epoch_addr(guestEpochAddr);
+    }
     @synchronized(buffer) {
         LC32MetalGuestMapping *mapping =
             objc_getAssociatedObject(buffer, kGuestMappingKey);
@@ -354,34 +337,39 @@ uint32_t GuestContents(id<MTLBuffer> buffer, uint32_t guestEpochAddr) {
         const uint64_t base = host & ~DYN_PAGE_MASK;
         if(mapping && mapping->guestBase) {
             if(mapping->hostBase == reinterpret_cast<const void *>(base) &&
-               ContiguousHostRange(mapping->guestBase, mapping->size) ==
-                   mapping->hostBase) {
+               Dynarmic_validate_direct_mmap(
+                   mapping->guestBase, static_cast<size_t>(mapping->size),
+                   const_cast<void *>(mapping->hostBase),
+                   mapping->mappingToken)) {
                 mapping->acquireSeq = gNextMetalBufferMappingSeq.fetch_add(
                     1, std::memory_order_relaxed);
                 return mapping->guestBase + (uint32_t)(host - base);
             }
-            /* Stale or partially guest-replaced mapping: unmap only pages
-             * that still point to oldHost. */
+            /* Stale or partially guest-replaced mapping: tracked munmap only
+             * tears down pages whose token still matches oldToken. */
             const uint32_t oldGuest = mapping->guestBase;
             const uint64_t oldSize = mapping->size;
             const void *oldHost = mapping->hostBase;
+            const uint64_t oldToken = mapping->mappingToken;
             mapping->guestBase = 0;
             objc_setAssociatedObject(buffer, kGuestMappingKey, nil,
                 OBJC_ASSOCIATION_RETAIN);
             if(oldGuest) {
                 void *retainedOld = (__bridge_retained void *)buffer;
-                UnmapMatchingHostPages(oldGuest, oldSize, oldHost);
+                (void)Dynarmic_munmap_direct_tracked(
+                    oldGuest, static_cast<size_t>(oldSize),
+                    const_cast<void *>(oldHost), oldToken);
                 AsyncCFReleaseHostObject(retainedOld);
             }
         }
 
         const uint64_t length = std::max<NSUInteger>(buffer.length, 1);
         const uint64_t end = (host + length + DYN_PAGE_MASK) & ~DYN_PAGE_MASK;
-        uint64_t vmInstanceId = 0;
-        uint64_t generation = 0;
-        const uint32_t guest = Dynarmic_direct_mmap(0, end - base,
+        uint64_t mappingToken = 0;
+        const uint32_t guest = Dynarmic_direct_mmap_tracked(
+            0, static_cast<size_t>(end - base),
             PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
-            reinterpret_cast<void *>(base), 0);
+            reinterpret_cast<void *>(base), 0, &mappingToken);
         if(guest == UINT32_MAX || guest == 0) {
             fprintf(stderr, "LC32 Metal: could not map %llu-byte buffer "
                 "contents into the guest\n", (unsigned long long)length);
@@ -391,8 +379,7 @@ uint32_t GuestContents(id<MTLBuffer> buffer, uint32_t guestEpochAddr) {
         mapping->guestBase = guest;
         mapping->size = end - base;
         mapping->hostBase = reinterpret_cast<const void *>(base);
-        mapping->vmInstanceId = vmInstanceId;
-        mapping->generation = generation;
+        mapping->mappingToken = mappingToken;
         mapping->acquireSeq = gNextMetalBufferMappingSeq.fetch_add(
             1, std::memory_order_relaxed);
         mapping->counted = YES;

@@ -82,7 +82,8 @@ static BOOL LC32ParseGuestIOSVersion(const char *raw,
 
 - (unsigned long long)physicalMemory {
     static const unsigned long long kDefaultMemoryBytes = 0x40000000ULL;
-    static const long kMaxMemoryLimitMB = 4096L;
+    // Cap at 2047 MiB to avoid 32-bit signed/unsigned wraparound (4096 -> 0, 2048 -> negative).
+    static const long kMaxMemoryLimitMB = 2047L;
     const char *env = getenv("LC32_MEMORY_LIMIT_MB");
     if(env && env[0]) {
         errno = 0;

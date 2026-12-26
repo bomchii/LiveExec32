@@ -120,6 +120,14 @@ static NSArray<LC32SettingSpec *> *LC32SwitchSpecs(void) {
                                      label:@"Enable Metal Bridge"],
             [LC32SettingSpec switchWithKey:@"LC32_GKSESSION_LAN"
                                      label:@"LAN Wi-Fi GKSession"],
+            [LC32SettingSpec switchWithKey:@"LC32_FORCE_POSIX_LOCALE"
+                                     label:@"Force POSIX Decimal Locale (.)"],
+            [LC32SettingSpec switchWithKey:@"LC32_DEFER_SYSTEM_GESTURES"
+                                     label:@"Defer Home Indicator & Edges"],
+            [LC32SettingSpec switchWithKey:@"LC32_FILTER_STATIONARY_TOUCHES"
+                                     label:@"Filter Stationary Touches"],
+            [LC32SettingSpec switchWithKey:@"LC32_TILT_FROM_GAMEPAD"
+                                     label:@"Map Gamepad Stick to Tilt"],
         ];
     });
     return specs;
@@ -147,10 +155,16 @@ static NSArray<LC32SettingSpec *> *LC32PickerSpecs(void) {
                                    options:@[@"default", @"10.3.3", @"9.3.5", @"8.4.1", @"7.1.2", @"6.1.3"]],
             [LC32SettingSpec pickerWithKey:@"LC32_REMOTEIO_LATENCY_MS"
                                      label:@"RemoteIO Latency (ms)"
-                                   options:@[@"auto", @"32", @"64", @"96"]],
+                                   options:@[@"auto", @"adaptive", @"32", @"64", @"96"]],
             [LC32SettingSpec pickerWithKey:@"LC32_GL_RENDERER"
                                      label:@"GL Renderer String"
                                    options:@[@"default", @"host", @"PowerVR SGX 554", @"PowerVR SGX 543", @"Apple A7 GPU"]],
+            [LC32SettingSpec pickerWithKey:@"LC32_MAX_GL_TEXTURE_SIZE"
+                                     label:@"Max GL Texture Size"
+                                   options:@[@"auto", @"2048", @"4096", @"8192", @"host"]],
+            [LC32SettingSpec pickerWithKey:@"LC32_ACCEL_ROTATION"
+                                     label:@"Accelerometer Rotation"
+                                   options:@[@"auto", @"0", @"90", @"180", @"270"]],
             [LC32SettingSpec pickerWithKey:@"LC32_JIT_TRANSLATIONS"
                                      label:@"JIT Translation Cache"
                                    options:@[@"shared", @"disk", @"off"]],

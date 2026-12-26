@@ -6,9 +6,169 @@
 #include "jit_translations.h"
 #include "lc32_profile.h"
 
+#include <setjmp.h>
+
+extern bool LC32CurrentThreadInGuestVmEpoch();
+
+namespace {
+
+std::atomic<uint64_t> guestVmMappingSeq{0};
+std::atomic<uint64_t> guestVmInstanceId{0};
+std::atomic<u32> guestDirectMappingEpochAddr{0};
+uint64_t nextGuestDirectMappingGeneration = 1;
+
+constexpr uint64_t kDirectMappingGenerationBits = 48;
+constexpr uint64_t kDirectMappingGenerationMask =
+    (uint64_t{1} << kDirectMappingGenerationBits) - 1;
+
+uint64_t EncodeDirectMappingToken(uint64_t vmId, uint64_t generation) {
+    return (vmId << kDirectMappingGenerationBits) |
+        (generation & kDirectMappingGenerationMask);
+}
+
+void DecodeDirectMappingToken(
+        uint64_t token, uint64_t *outVmId, uint64_t *outGeneration) {
+    if (outVmId != nullptr) {
+        *outVmId = token >> kDirectMappingGenerationBits;
+    }
+    if (outGeneration != nullptr) {
+        *outGeneration = token & kDirectMappingGenerationMask;
+    }
+}
+
+class GuestVmMappingSeqWriter {
+public:
+    GuestVmMappingSeqWriter() {
+        const uint64_t seq = guestVmMappingSeq.load(std::memory_order_relaxed);
+        assert((seq & 1u) == 0);
+        guestVmMappingSeq.store(seq + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+    }
+
+    ~GuestVmMappingSeqWriter() {
+        const uint64_t seq = guestVmMappingSeq.load(std::memory_order_relaxed);
+        assert((seq & 1u) == 1);
+        guestVmMappingSeq.store(seq + 1, std::memory_order_release);
+    }
+
+    GuestVmMappingSeqWriter(const GuestVmMappingSeqWriter &) = delete;
+    GuestVmMappingSeqWriter &operator=(const GuestVmMappingSeqWriter &) = delete;
+};
+
+/*
+ * Advance the guest-visible monotonic direct-mapping epoch while guestVmMutex
+ * is held. Serializing under guestVmMutex ensures concurrent MAP_FIXED /
+ * munmap / direct-unmap callers cannot lose an invalidation and every guest
+ * reader observing a subsequent page-table mutation sees the new epoch.
+ */
+void BumpGuestDirectMappingEpochLocked() {
+    const u32 epochAddr =
+        guestDirectMappingEpochAddr.load(std::memory_order_acquire);
+    if (epochAddr == 0) {
+        return;
+    }
+    khash_t(memory) *memory = sharedHandle.memory;
+    if (memory == nullptr) {
+        return;
+    }
+    const khiter_t k = kh_get(memory, memory, epochAddr & ~u64(DYN_PAGE_MASK));
+    if (k == kh_end(memory)) {
+        return;
+    }
+    const t_memory_page page = kh_value(memory, k);
+    if (page == nullptr || page->addr == nullptr ||
+            (page->perms & PROT_WRITE) == 0 ||
+            (page->backing != nullptr &&
+             (page->backing->hostProtection & PROT_WRITE) == 0)) {
+        return;
+    }
+    auto *slot = reinterpret_cast<uint32_t *>(
+        static_cast<uint8_t *>(page->addr) + (epochAddr & DYN_PAGE_MASK));
+    uint32_t next = __atomic_load_n(slot, __ATOMIC_RELAXED) + 1u;
+    if (next == 0) {
+        next = 1u;
+    }
+    __atomic_store_n(slot, next, __ATOMIC_RELEASE);
+}
+
+thread_local sigjmp_buf gJitCtorTrapBuf;
+thread_local volatile sig_atomic_t gJitCtorTrapActive = 0;
+struct sigaction gPrevSigtrapAction = {};
+
+void JitCtorSigtrapHandler(int sig, siginfo_t *info, void *ucontext) {
+    if (gJitCtorTrapActive) {
+        gJitCtorTrapActive = 0;
+        siglongjmp(gJitCtorTrapBuf, 1);
+    }
+    if ((gPrevSigtrapAction.sa_flags & SA_SIGINFO) != 0 &&
+            gPrevSigtrapAction.sa_sigaction != nullptr) {
+        gPrevSigtrapAction.sa_sigaction(sig, info, ucontext);
+        return;
+    }
+    if (gPrevSigtrapAction.sa_handler != SIG_DFL &&
+            gPrevSigtrapAction.sa_handler != SIG_IGN &&
+            gPrevSigtrapAction.sa_handler != nullptr) {
+        gPrevSigtrapAction.sa_handler(sig);
+        return;
+    }
+    struct sigaction dfl = {};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(SIGTRAP, &dfl, nullptr);
+    raise(SIGTRAP);
+}
+
+Dynarmic::A32::Jit *ConstructJitWithSigtrapGuard(
+        const Dynarmic::A32::UserConfig &config, bool *outTrapped) {
+    if (outTrapped != nullptr) {
+        *outTrapped = false;
+    }
+    struct sigaction act = {};
+    act.sa_sigaction = JitCtorSigtrapHandler;
+    act.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&act.sa_mask);
+
+    struct sigaction prev = {};
+    const bool installed = sigaction(SIGTRAP, &act, &prev) == 0;
+    if (installed) {
+        gPrevSigtrapAction = prev;
+    }
+
+    Dynarmic::A32::Jit *jit = nullptr;
+    if (installed && sigsetjmp(gJitCtorTrapBuf, 1) != 0) {
+        gJitCtorTrapActive = 0;
+        sigaction(SIGTRAP, &prev, nullptr);
+        if (outTrapped != nullptr) {
+            *outTrapped = true;
+        }
+        return nullptr;
+    }
+
+    if (installed) {
+        gJitCtorTrapActive = 1;
+    }
+    jit = new Dynarmic::A32::Jit(config);
+    if (installed) {
+        gJitCtorTrapActive = 0;
+        sigaction(SIGTRAP, &prev, nullptr);
+    }
+    return jit;
+}
+
+} // namespace
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+void Dynarmic_register_direct_mapping_epoch_addr(u32 guestAddr) {
+    if (guestAddr == 0 || (guestAddr & 3u) != 0) {
+        return;
+    }
+    if (guestDirectMappingEpochAddr.load(std::memory_order_relaxed) != guestAddr) {
+        guestDirectMappingEpochAddr.store(guestAddr, std::memory_order_release);
+    }
+}
 
 static GuestVmEpochParticipant *
 CurrentGuestVmEpochParticipant() {
@@ -152,6 +312,21 @@ bool Dynarmic_nativeInitialize() {
 #ifdef LC32_GUEST_MEMORY_WATCH_ADDRESS
     ConfigureGuestMemoryWatch();
 #endif
+    if (!LC32IsJitAvailable()) {
+        fprintf(stderr,
+            "LC32: WARNING: JIT entitlement/debug state unavailable "
+            "(CS_DEBUGGED / P_TRACED not set). On iOS 26+ TXM devices, "
+            "enable JIT via StikDebug before launching.\n");
+    }
+    {
+        uint64_t nextInstance =
+            guestVmInstanceId.load(std::memory_order_relaxed) + 1u;
+        if (nextInstance == 0) {
+            nextInstance = 1u;
+        }
+        guestVmInstanceId.store(nextInstance, std::memory_order_release);
+        nextGuestDirectMappingGeneration = 1u;
+    }
     ResetGuestCallbackExecutor();
     ResetNativeThreadStateSlot(mainNativeThreadState);
 
@@ -233,7 +408,31 @@ bool Dynarmic_nativeInitialize() {
         config.skip_constant_memory_reads = (config.translation_cache != nullptr);
         LC32Launch::Mark("main-jit-start");
         ApplyMainGuestJitCacheSize(config);
-        threadHandle.jit = new Dynarmic::A32::Jit(config);
+        bool jitTrapped = false;
+        threadHandle.jit = ConstructJitWithSigtrapGuard(config, &jitTrapped);
+        if (jitTrapped || threadHandle.jit == nullptr) {
+            fprintf(stderr,
+                "LC32: FATAL: Dynarmic JIT initialization trapped on SIGTRAP "
+                "(likely brk #0xf00d on iOS 26+ TXM without StikDebug JIT enabled).\n"
+                "LC32: Please attach StikDebug or enable JIT and relaunch.\n");
+            SetPendingGuestCrashMessage(
+                "JIT unavailable: SIGTRAP during Dynarmic initialization (enable JIT via StikDebug)");
+            if (sharedHandle.page_table != nullptr) {
+                (void)munmap(
+                    sharedHandle.page_table,
+                    sharedHandle.num_page_table_entries * sizeof(void *));
+                sharedHandle.page_table = nullptr;
+                sharedHandle.num_page_table_entries = 0;
+            }
+            sharedHandle.cb = nullptr;
+            DestroyDynarmicCallbacks32(callbacks);
+            delete sharedHandle.monitor;
+            sharedHandle.monitor = nullptr;
+            kh_destroy(memory, sharedHandle.memory);
+            sharedHandle.memory = nullptr;
+            nativeLifecycleState = NativeLifecycleState::Uninitialized;
+            return false;
+        }
         LC32Launch::Mark("main-jit-ready");
         threadHandle.cpsr = new DynarmicCpsr(threadHandle.jit);
         threadHandle.cb = callbacks;
@@ -603,29 +802,39 @@ int Dynarmic_munmap(u64 address, u64 size) {
     }
 #endif
 
-    InvalidateGuestMemoryLookupCaches();
-    for(u64 vaddr = address; vaddr < end;
-            vaddr += DYN_PAGE_SIZE) {
-        u64 idx = vaddr >> DYN_PAGE_BITS;
-        khiter_t k = kh_get(memory, memory, vaddr);
-        if(sharedHandle.page_table && idx < sharedHandle.num_page_table_entries) {
-            __atomic_store_n(
-                &sharedHandle.page_table[idx], nullptr,
-                __ATOMIC_RELEASE);
+    bool touchedDirectPage = false;
+    {
+        GuestVmMappingSeqWriter mappingSeq;
+        InvalidateGuestMemoryLookupCaches();
+        for(u64 vaddr = address; vaddr < end;
+                vaddr += DYN_PAGE_SIZE) {
+            u64 idx = vaddr >> DYN_PAGE_BITS;
+            khiter_t k = kh_get(memory, memory, vaddr);
+            if(sharedHandle.page_table && idx < sharedHandle.num_page_table_entries) {
+                __atomic_store_n(
+                    &sharedHandle.page_table[idx], nullptr,
+                    __ATOMIC_RELEASE);
+            }
+            t_memory_page page = kh_value(memory, k);
+            if (page != nullptr && page->generation != 0) {
+                touchedDirectPage = true;
+            }
+            /*
+             * Guest pages are 4 KiB while Apple Silicon host VM pages are
+             * 16 KiB. Anonymous guest mappings therefore share one host mmap
+             * backing object and release it only after every guest slice has
+             * gone away. Per-slice munmap would also remove adjacent live guest
+             * pages (notably the pthread structure beside a retired stack).
+             */
+            ClearGuestPageMaxProtLocked(vaddr);
+            SetGuestPageImmutableTextLocked(vaddr, false);
+            ReleaseMemoryPageBacking(page);
+            free(page);
+            kh_del(memory, memory, k);
         }
-        t_memory_page page = kh_value(memory, k);
-        /*
-         * Guest pages are 4 KiB while Apple Silicon host VM pages are
-         * 16 KiB. Anonymous guest mappings therefore share one host mmap
-         * backing object and release it only after every guest slice has
-         * gone away. Per-slice munmap would also remove adjacent live guest
-         * pages (notably the pthread structure beside a retired stack).
-         */
-        ClearGuestPageMaxProtLocked(vaddr);
-        SetGuestPageImmutableTextLocked(vaddr, false);
-        ReleaseMemoryPageBacking(page);
-        free(page);
-        kh_del(memory, memory, k);
+        if (touchedDirectPage) {
+            BumpGuestDirectMappingEpochLocked();
+        }
     }
     const bool anyEverExecutable =
         TakeGuestPageRangeEverExecutableLocked(address, end);
@@ -857,9 +1066,131 @@ static u64 Dynarmic_mem_reserve(
     return address;
 }
 
-u32 Dynarmic_direct_mmap(
-        u32 address, u64 size, int protection,
-        int flags, void *src, u64 off) {
+bool Dynarmic_validate_direct_mmap(
+        u32 guestAddr, size_t size, void *hostAddr, uint64_t token) {
+    if (hostAddr == nullptr || size == 0 || (guestAddr & DYN_PAGE_MASK) != 0 ||
+            (size & DYN_PAGE_MASK) != 0 ||
+            !GuestAddressRangeIsValid32(guestAddr, size)) {
+        return false;
+    }
+    uint64_t expectedVmId = 0;
+    uint64_t expectedGeneration = 0;
+    DecodeDirectMappingToken(token, &expectedVmId, &expectedGeneration);
+    std::lock_guard<std::recursive_mutex> lock(guestVmMutex);
+    khash_t(memory) *memory = sharedHandle.memory;
+    if (memory == nullptr) {
+        return false;
+    }
+    if (expectedVmId != 0 &&
+            guestVmInstanceId.load(std::memory_order_acquire) != expectedVmId) {
+        return false;
+    }
+    const auto *hostBytes = static_cast<const uint8_t *>(hostAddr);
+    const u64 end = static_cast<u64>(guestAddr) + size;
+    for (u64 vaddr = guestAddr; vaddr < end; vaddr += DYN_PAGE_SIZE) {
+        const khiter_t k = kh_get(memory, memory, vaddr);
+        if (k == kh_end(memory)) {
+            return false;
+        }
+        const t_memory_page page = kh_value(memory, k);
+        if (page == nullptr ||
+                page->backing != nullptr ||
+                page->addr != hostBytes + (vaddr - guestAddr) ||
+                (expectedGeneration != 0 &&
+                 page->generation != expectedGeneration)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int Dynarmic_munmap_direct_tracked(
+        u32 address, size_t size, void *hostAddr, uint64_t token) {
+    if (hostAddr == nullptr || size == 0 || (address & DYN_PAGE_MASK) != 0 ||
+            (size & DYN_PAGE_MASK) != 0 ||
+            !GuestAddressRangeIsValid32(address, size)) {
+        return -1;
+    }
+    uint64_t expectedVmId = 0;
+    uint64_t expectedGeneration = 0;
+    DecodeDirectMappingToken(token, &expectedVmId, &expectedGeneration);
+
+    u32 minUnmapped = 0;
+    u64 maxUnmappedEnd = 0;
+    size_t unmappedBytes = 0;
+    bool anyEverExecutable = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(guestVmMutex);
+        khash_t(memory) *memory = sharedHandle.memory;
+        if (memory == nullptr ||
+                (expectedVmId != 0 &&
+                 guestVmInstanceId.load(std::memory_order_acquire) !=
+                     expectedVmId)) {
+            return -1;
+        }
+        const auto *hostBytes = static_cast<const uint8_t *>(hostAddr);
+        const u64 end = static_cast<u64>(address) + size;
+        std::vector<u64> matchingPages;
+        for (u64 vaddr = address; vaddr < end; vaddr += DYN_PAGE_SIZE) {
+            const khiter_t k = kh_get(memory, memory, vaddr);
+            if (k == kh_end(memory)) {
+                continue;
+            }
+            const t_memory_page page = kh_value(memory, k);
+            if (page != nullptr &&
+                    page->backing == nullptr &&
+                    page->addr == hostBytes + (vaddr - address) &&
+                    (expectedGeneration == 0 ||
+                     page->generation == expectedGeneration)) {
+                matchingPages.push_back(vaddr);
+            }
+        }
+        if (!matchingPages.empty()) {
+            GuestVmMappingSeqWriter mappingSeq;
+            InvalidateGuestMemoryLookupCaches();
+            for (u64 vaddr : matchingPages) {
+                const khiter_t k = kh_get(memory, memory, vaddr);
+                if (k == kh_end(memory)) {
+                    continue;
+                }
+                const u64 idx = vaddr >> DYN_PAGE_BITS;
+                if (sharedHandle.page_table != nullptr &&
+                        idx < sharedHandle.num_page_table_entries) {
+                    __atomic_store_n(
+                        &sharedHandle.page_table[idx], nullptr,
+                        __ATOMIC_RELEASE);
+                }
+                ClearGuestPageMaxProtLocked(vaddr);
+                SetGuestPageImmutableTextLocked(vaddr, false);
+                if (TakeGuestPageRangeEverExecutableLocked(
+                        vaddr, vaddr + DYN_PAGE_SIZE)) {
+                    anyEverExecutable = true;
+                }
+                t_memory_page page = kh_value(memory, k);
+                free(page);
+                kh_del(memory, memory, k);
+                if (unmappedBytes == 0) {
+                    minUnmapped = static_cast<u32>(vaddr);
+                }
+                maxUnmappedEnd = vaddr + DYN_PAGE_SIZE;
+                unmappedBytes += DYN_PAGE_SIZE;
+            }
+            BumpGuestDirectMappingEpochLocked();
+        }
+    }
+    if (unmappedBytes != 0 && anyEverExecutable) {
+        InvalidateAllGuestJits(
+            minUnmapped, static_cast<size_t>(maxUnmappedEnd - minUnmapped));
+    }
+    return unmappedBytes != 0 ? 0 : -1;
+}
+
+u32 Dynarmic_direct_mmap_tracked(
+        u32 address, size_t size, int prot, int flags,
+        void *hostAddr, off_t offset, uint64_t *outToken) {
+    if (outToken != nullptr) {
+        *outToken = 0;
+    }
     std::unique_lock<std::recursive_mutex> lock(
         guestVmMutex);
     if(address & DYN_PAGE_MASK) {
@@ -870,7 +1201,7 @@ u32 Dynarmic_direct_mmap(
         errno = EINVAL;
         return -1;
     }
-    if (!GuestProtectionIsValid(protection) ||
+    if (!GuestProtectionIsValid(prot) ||
             !GuestAddressRangeIsValid32(
                 address, size)) {
         errno = EINVAL;
@@ -889,48 +1220,73 @@ u32 Dynarmic_direct_mmap(
         return UINT32_MAX;
     }
     address = static_cast<u32>(reservedAddress);
-    InvalidateGuestMemoryLookupCaches();
+    {
+        GuestVmMappingSeqWriter mappingSeq;
+        InvalidateGuestMemoryLookupCaches();
+        bool touchedDirectPage = false;
 
-    const u64 end = reservedAddress + size;
-    for(u64 vaddr = reservedAddress; vaddr < end;
-            vaddr += DYN_PAGE_SIZE) {
-        u64 idx = vaddr >> DYN_PAGE_BITS;
+        const uint64_t vmId = guestVmInstanceId.load(std::memory_order_acquire);
+        const uint64_t generation =
+            nextGuestDirectMappingGeneration++ & kDirectMappingGenerationMask;
+        const uint64_t effectiveGeneration = generation != 0 ? generation : 1u;
 
-        void *addr = reinterpret_cast<void *>(
-            reinterpret_cast<u64>(src) + off +
-                vaddr - reservedAddress);
-        t_memory_page page = kh_value(memory, kh_get(memory, memory, vaddr));
-        t_memory_backing oldBacking =
-            page->backing;
-        page->addr = addr;
-        page->perms = protection;
-        page->enforceDataPermissions =
-            (protection & PROT_READ) == 0;
-        page->backing = nullptr;
-        SetGuestPageMaxProtLocked(vaddr, VM_PROT_ALL);
-        if ((protection & PROT_EXEC) != 0) {
-            MarkGuestPageEverExecutableLocked(vaddr);
+        const u64 end = reservedAddress + size;
+        for(u64 vaddr = reservedAddress; vaddr < end;
+                vaddr += DYN_PAGE_SIZE) {
+            u64 idx = vaddr >> DYN_PAGE_BITS;
+
+            void *addr = reinterpret_cast<void *>(
+                reinterpret_cast<u64>(hostAddr) + static_cast<u64>(offset) +
+                    vaddr - reservedAddress);
+            t_memory_page page = kh_value(memory, kh_get(memory, memory, vaddr));
+            t_memory_backing oldBacking =
+                page->backing;
+            if (page->generation != 0) {
+                touchedDirectPage = true;
+            }
+            page->addr = addr;
+            page->perms = prot;
+            page->enforceDataPermissions =
+                (prot & PROT_READ) == 0;
+            page->backing = nullptr;
+            page->generation = effectiveGeneration;
+            SetGuestPageMaxProtLocked(vaddr, VM_PROT_ALL);
+            if ((prot & PROT_EXEC) != 0) {
+                MarkGuestPageEverExecutableLocked(vaddr);
+            }
+            SetGuestPageImmutableTextLocked(
+                vaddr,
+                (prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) ==
+                    (PROT_READ | PROT_EXEC));
+            if(sharedHandle.page_table && idx < sharedHandle.num_page_table_entries) {
+                __atomic_store_n(
+                    &sharedHandle.page_table[idx],
+                    GuestPageTablePointer(vaddr, page),
+                    __ATOMIC_RELEASE);
+            }
+            ReleaseMemoryBackingReference(
+                oldBacking);
         }
-        SetGuestPageImmutableTextLocked(
-            vaddr,
-            (protection & (PROT_READ | PROT_WRITE | PROT_EXEC)) ==
-                (PROT_READ | PROT_EXEC));
-        if(sharedHandle.page_table && idx < sharedHandle.num_page_table_entries) {
-            __atomic_store_n(
-                &sharedHandle.page_table[idx],
-                GuestPageTablePointer(vaddr, page),
-                __ATOMIC_RELEASE);
-        } else {
-            // 0xffffff80001f0000ULL: 0x10000
+        if (touchedDirectPage) {
+            BumpGuestDirectMappingEpochLocked();
         }
-        ReleaseMemoryBackingReference(
-            oldBacking);
+        if (outToken != nullptr) {
+            *outToken = EncodeDirectMappingToken(vmId, effectiveGeneration);
+        }
     }
     reservations.clear();
     lock.unlock();
     InvalidateAllGuestJits(
         address, static_cast<size_t>(size));
     return address;
+}
+
+u32 Dynarmic_direct_mmap(
+        u32 address, u64 size, int protection,
+        int flags, void *src, u64 off) {
+    return Dynarmic_direct_mmap_tracked(
+        address, static_cast<size_t>(size), protection, flags,
+        src, static_cast<off_t>(off), nullptr);
 }
 
 u32 Dynarmic_mmap(
@@ -1068,45 +1424,56 @@ u32 Dynarmic_mmap(
 #endif
 
     const u64 end = reservedAddress + size;
-    InvalidateGuestMemoryLookupCaches();
-    for(u64 vaddr = reservedAddress; vaddr < end;
-            vaddr += DYN_PAGE_SIZE) {
-        u64 idx = vaddr >> DYN_PAGE_BITS;
+    {
+        GuestVmMappingSeqWriter mappingSeq;
+        bool touchedDirectPage = false;
+        InvalidateGuestMemoryLookupCaches();
+        for(u64 vaddr = reservedAddress; vaddr < end;
+                vaddr += DYN_PAGE_SIZE) {
+            u64 idx = vaddr >> DYN_PAGE_BITS;
 
-        t_memory_page page = kh_value(memory, kh_get(memory, memory, vaddr));
-        t_memory_backing oldBacking =
-            page->backing;
-        page->addr = (void *)addr;
-        page->perms = guestProtection;
-        /*
-         * Read-only shared-cache ranges are performance-critical and were
-         * historically direct-mapped. Keep that initial compatibility path;
-         * PROT_NONE/write-only pages and every explicit mprotect transition
-         * use callbacks for strict per-4K data permissions.
-         */
-        page->enforceDataPermissions =
-            (guestProtection & PROT_READ) == 0;
-        page->backing = backing;
-        SetGuestPageMaxProtLocked(vaddr, VM_PROT_ALL);
-        if ((guestProtection & PROT_EXEC) != 0) {
-            MarkGuestPageEverExecutableLocked(vaddr);
-        }
-        SetGuestPageImmutableTextLocked(
-            vaddr,
-            (guestProtection & (PROT_READ | PROT_WRITE | PROT_EXEC)) ==
-                (PROT_READ | PROT_EXEC));
-        if(sharedHandle.page_table && idx < sharedHandle.num_page_table_entries) {
-            __atomic_store_n(
-                &sharedHandle.page_table[idx],
-                GuestPageTablePointer(vaddr, page),
-                __ATOMIC_RELEASE);
-        } else {
-            // 0xffffff80001f0000ULL: 0x10000
-        }
-        ReleaseMemoryBackingReference(
-            oldBacking);
+            t_memory_page page = kh_value(memory, kh_get(memory, memory, vaddr));
+            t_memory_backing oldBacking =
+                page->backing;
+            if (page->generation != 0) {
+                touchedDirectPage = true;
+            }
+            page->addr = (void *)addr;
+            page->perms = guestProtection;
+            /*
+             * Read-only shared-cache ranges are performance-critical and were
+             * historically direct-mapped. Keep that initial compatibility path;
+             * PROT_NONE/write-only pages and every explicit mprotect transition
+             * use callbacks for strict per-4K data permissions.
+             */
+            page->enforceDataPermissions =
+                (guestProtection & PROT_READ) == 0;
+            page->backing = backing;
+            page->generation = 0;
+            SetGuestPageMaxProtLocked(vaddr, VM_PROT_ALL);
+            if ((guestProtection & PROT_EXEC) != 0) {
+                MarkGuestPageEverExecutableLocked(vaddr);
+            }
+            SetGuestPageImmutableTextLocked(
+                vaddr,
+                (guestProtection & (PROT_READ | PROT_WRITE | PROT_EXEC)) ==
+                    (PROT_READ | PROT_EXEC));
+            if(sharedHandle.page_table && idx < sharedHandle.num_page_table_entries) {
+                __atomic_store_n(
+                    &sharedHandle.page_table[idx],
+                    GuestPageTablePointer(vaddr, page),
+                    __ATOMIC_RELEASE);
+            } else {
+                // 0xffffff80001f0000ULL: 0x10000
+            }
+            ReleaseMemoryBackingReference(
+                oldBacking);
 
-        addr += DYN_PAGE_SIZE;
+            addr += DYN_PAGE_SIZE;
+        }
+        if (touchedDirectPage) {
+            BumpGuestDirectMappingEpochLocked();
+        }
     }
     reservations.clear();
 #ifdef LC32_GUEST_MEMORY_WATCH_ADDRESS
@@ -1171,25 +1538,36 @@ kern_return_t Dynarmic_vm_remap(u32 *address, u32 size, u32 mask,
     // Retain every source first: an overlapping overwrite may release the
     // original mappings while later pages still refer to those same backings.
     for(const auto &page : pages) ++page.backing->references;
-    InvalidateGuestMemoryLookupCaches();
-    for(size_t index = 0; index < pages.size(); ++index) {
-        const u64 guestAddress = mapped + index * DYN_PAGE_SIZE;
-        const u64 sourceAddress = sourcePageBase + index * DYN_PAGE_SIZE;
-        t_memory_page page = kh_value(memory, kh_get(memory, memory, guestAddress));
-        t_memory_backing previous = page->backing;
-        *page = pages[index];
-        page->enforceDataPermissions = true;
-        SetGuestPageMaxProtLocked(
-            guestAddress, GetGuestPageMaxProtLocked(sourceAddress));
-        if ((page->perms & PROT_EXEC) != 0) {
-            MarkGuestPageEverExecutableLocked(guestAddress);
+    {
+        GuestVmMappingSeqWriter mappingSeq;
+        bool touchedDirectPage = false;
+        InvalidateGuestMemoryLookupCaches();
+        for(size_t index = 0; index < pages.size(); ++index) {
+            const u64 guestAddress = mapped + index * DYN_PAGE_SIZE;
+            const u64 sourceAddress = sourcePageBase + index * DYN_PAGE_SIZE;
+            t_memory_page page = kh_value(memory, kh_get(memory, memory, guestAddress));
+            if (page->generation != 0) {
+                touchedDirectPage = true;
+            }
+            t_memory_backing previous = page->backing;
+            *page = pages[index];
+            page->enforceDataPermissions = true;
+            page->generation = 0;
+            SetGuestPageMaxProtLocked(
+                guestAddress, GetGuestPageMaxProtLocked(sourceAddress));
+            if ((page->perms & PROT_EXEC) != 0) {
+                MarkGuestPageEverExecutableLocked(guestAddress);
+            }
+            SetGuestPageImmutableTextLocked(guestAddress, false);
+            const u64 tableIndex = guestAddress >> DYN_PAGE_BITS;
+            if(sharedHandle.page_table && tableIndex < sharedHandle.num_page_table_entries)
+                __atomic_store_n(&sharedHandle.page_table[tableIndex],
+                    GuestPageTablePointer(guestAddress, page), __ATOMIC_RELEASE);
+            ReleaseMemoryBackingReference(previous);
         }
-        SetGuestPageImmutableTextLocked(guestAddress, false);
-        const u64 tableIndex = guestAddress >> DYN_PAGE_BITS;
-        if(sharedHandle.page_table && tableIndex < sharedHandle.num_page_table_entries)
-            __atomic_store_n(&sharedHandle.page_table[tableIndex],
-                GuestPageTablePointer(guestAddress, page), __ATOMIC_RELEASE);
-        ReleaseMemoryBackingReference(previous);
+        if (touchedDirectPage) {
+            BumpGuestDirectMappingEpochLocked();
+        }
     }
     reservations.clear();
     *address = static_cast<u32>(mapped);
@@ -1291,6 +1669,7 @@ int Dynarmic_mprotect(u64 address, u64 size, int perms) {
      * then enters a callback and waits on guestVmMutex until the operation is
      * committed or rolled back.
      */
+    GuestVmMappingSeqWriter mappingSeq;
     InvalidateGuestMemoryLookupCaches();
     for (const ProtectedPage &protectedPage :
             pages) {
@@ -2061,38 +2440,129 @@ int ReplaceGuestMemoryRangeWithPrivateCopy(
     /* Every replacement page is complete before it becomes visible. Old
      * owned backings use the guest-VM epoch retirement path, so a JIT that
      * already loaded an old direct pointer cannot observe freed memory. */
-    InvalidateGuestMemoryLookupCaches();
-    for(const ReplacedPage &entry : pages) {
-        const u64 pageTableIndex =
-            entry.address >> DYN_PAGE_BITS;
-        if(sharedHandle.page_table != nullptr &&
-                pageTableIndex <
-                    sharedHandle.num_page_table_entries) {
-            __atomic_store_n(
-                &sharedHandle.page_table[pageTableIndex],
-                nullptr, __ATOMIC_RELEASE);
+    {
+        GuestVmMappingSeqWriter mappingSeq;
+        bool touchedDirectPage = false;
+        InvalidateGuestMemoryLookupCaches();
+        for(const ReplacedPage &entry : pages) {
+            const u64 pageTableIndex =
+                entry.address >> DYN_PAGE_BITS;
+            if(sharedHandle.page_table != nullptr &&
+                    pageTableIndex <
+                        sharedHandle.num_page_table_entries) {
+                __atomic_store_n(
+                    &sharedHandle.page_table[pageTableIndex],
+                    nullptr, __ATOMIC_RELEASE);
+            }
         }
-    }
-    for(size_t index = 0; index < pages.size(); ++index) {
-        const ReplacedPage &entry = pages[index];
-        t_memory_backing oldBacking = entry.page->backing;
-        entry.page->addr = privateBytes + index * DYN_PAGE_SIZE;
-        entry.page->backing = privateBacking;
-        ReleaseMemoryBackingReference(oldBacking);
-    }
-    for(const ReplacedPage &entry : pages) {
-        const u64 pageTableIndex =
-            entry.address >> DYN_PAGE_BITS;
-        if(sharedHandle.page_table != nullptr &&
-                pageTableIndex <
-                    sharedHandle.num_page_table_entries) {
-            __atomic_store_n(
-                &sharedHandle.page_table[pageTableIndex],
-                GuestPageTablePointer(entry.address, entry.page),
-                __ATOMIC_RELEASE);
+        for(size_t index = 0; index < pages.size(); ++index) {
+            const ReplacedPage &entry = pages[index];
+            t_memory_backing oldBacking = entry.page->backing;
+            if (entry.page->generation != 0) {
+                touchedDirectPage = true;
+            }
+            entry.page->addr = privateBytes + index * DYN_PAGE_SIZE;
+            entry.page->backing = privateBacking;
+            entry.page->generation = 0;
+            ReleaseMemoryBackingReference(oldBacking);
+        }
+        for(const ReplacedPage &entry : pages) {
+            const u64 pageTableIndex =
+                entry.address >> DYN_PAGE_BITS;
+            if(sharedHandle.page_table != nullptr &&
+                    pageTableIndex <
+                        sharedHandle.num_page_table_entries) {
+                __atomic_store_n(
+                    &sharedHandle.page_table[pageTableIndex],
+                    GuestPageTablePointer(entry.address, entry.page),
+                    __ATOMIC_RELEASE);
+            }
+        }
+        if (touchedDirectPage) {
+            BumpGuestDirectMappingEpochLocked();
         }
     }
     return 0;
+}
+
+bool Dynarmic_direct_read_page_span(
+        u32 guestAddr, size_t size, const uint8_t **outHostPtr) {
+    if (outHostPtr != nullptr) {
+        *outHostPtr = nullptr;
+    }
+    if (guestAddr == 0 || size == 0 || outHostPtr == nullptr ||
+            !GuestAddressRangeIsValid32(guestAddr, size) ||
+            !LC32CurrentThreadInGuestVmEpoch() ||
+            sharedHandle.page_table == nullptr) {
+        return false;
+    }
+    const u64 firstIdx = static_cast<u64>(guestAddr) >> DYN_PAGE_BITS;
+    const u64 lastIdx =
+        (static_cast<u64>(guestAddr) + size - 1) >> DYN_PAGE_BITS;
+    if (lastIdx >= sharedHandle.num_page_table_entries) {
+        return false;
+    }
+    const size_t pageOffset = guestAddr & DYN_PAGE_MASK;
+    if (firstIdx == lastIdx) {
+        const uintptr_t entry = reinterpret_cast<uintptr_t>(
+            __atomic_load_n(
+                &sharedHandle.page_table[firstIdx],
+                __ATOMIC_ACQUIRE));
+        if (entry == 0) {
+            return false;
+        }
+        *outHostPtr = reinterpret_cast<const uint8_t *>(entry + pageOffset);
+        return true;
+    }
+    const uint64_t seq0 = guestVmMappingSeq.load(std::memory_order_acquire);
+    if ((seq0 & 1u) != 0) {
+        return false;
+    }
+    const uintptr_t baseEntry = reinterpret_cast<uintptr_t>(
+        __atomic_load_n(
+            &sharedHandle.page_table[firstIdx],
+            __ATOMIC_RELAXED));
+    if (baseEntry == 0) {
+        return false;
+    }
+    for (u64 idx = firstIdx + 1; idx <= lastIdx; ++idx) {
+        const uintptr_t expectedEntry =
+            baseEntry + static_cast<uintptr_t>((idx - firstIdx) * DYN_PAGE_SIZE);
+        const uintptr_t entry = reinterpret_cast<uintptr_t>(
+            __atomic_load_n(
+                &sharedHandle.page_table[idx],
+                __ATOMIC_RELAXED));
+        if (entry != expectedEntry) {
+            return false;
+        }
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (guestVmMappingSeq.load(std::memory_order_relaxed) != seq0) {
+        return false;
+    }
+    *outHostPtr = reinterpret_cast<const uint8_t *>(baseEntry + pageOffset);
+    return true;
+}
+
+bool Dynarmic_read_guest_memory_checked(
+        u32 guestAddr, size_t size, void *dst) {
+    if (!GuestAddressRangeIsValid32(guestAddr, size)) {
+        return false;
+    }
+    if (size == 0) {
+        return true;
+    }
+    if (dst == nullptr) {
+        return false;
+    }
+    const uint8_t *hostPtr = nullptr;
+    if (Dynarmic_direct_read_page_span(guestAddr, size, &hostPtr) &&
+            hostPtr != nullptr) {
+        memcpy(dst, hostPtr, size);
+        return true;
+    }
+    return read_guest_memory_with_permissions(
+        guestAddr, dst, size, PROT_READ);
 }
 
 /*

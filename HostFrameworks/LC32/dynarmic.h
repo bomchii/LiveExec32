@@ -113,6 +113,7 @@ typedef struct memory_page {
     int perms;
     bool enforceDataPermissions;
     struct memory_backing *backing;
+    uint64_t generation;
 } *t_memory_page;
 
 typedef struct memory_backing {
@@ -283,7 +284,17 @@ bool Dynarmic_nativeInitialize();
 void Dynarmic_finishStartup();
 void Dynarmic_nativeDestroy();
 int Dynarmic_munmap(u64 address, u64 size);
+void Dynarmic_register_direct_mapping_epoch_addr(u32 guestAddr);
+u32 Dynarmic_direct_mmap_tracked(u32 address, size_t size, int prot, int flags,
+                                 void *hostAddr, off_t offset, uint64_t *outToken);
+bool Dynarmic_validate_direct_mmap(u32 guestAddr, size_t size, void *hostAddr, uint64_t token);
+int Dynarmic_munmap_direct_tracked(u32 address, size_t size, void *hostAddr, uint64_t token);
+bool Dynarmic_direct_read_page_span(u32 guestAddr, size_t size, const uint8_t **outHostPtr);
+bool Dynarmic_read_guest_memory_checked(u32 guestAddr, size_t size, void *dst);
 u32 Dynarmic_direct_mmap(u32 address, u64 size, int protection, int flags, void *src, u64 off);
+bool LC32IsJitAvailable(void);
+int64_t LC32FakeDateOffsetSeconds(void);
+uint64_t LC32TransformMonotonicTicks(uint64_t rawTicks);
 u32 Dynarmic_mmap(u32 address, u64 size, int protection, int flags,
                  int fildes, u64 off, u64 mask = DYN_PAGE_MASK,
                  bool purgable = false);

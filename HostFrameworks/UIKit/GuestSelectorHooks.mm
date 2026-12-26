@@ -399,10 +399,150 @@ static NSInteger LC32AVAudioSessionCurrentHardwareOutputChannels(
 static BOOL LC32AVAudioSessionSetActiveWithFlags(
         id self, SEL _cmd, BOOL active, NSInteger flags, NSError **outError) {
     (void)_cmd;
+    if(!active && LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation) {
+        LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
+    }
     SEL modern = @selector(setActive:withOptions:error:);
     if(![self respondsToSelector:modern]) return NO;
     return ((BOOL (*)(id, SEL, BOOL, NSUInteger, NSError **))objc_msgSend)(
         self, modern, active, static_cast<NSUInteger>(flags), outError);
+}
+
+// Weak-imported: W12-5 defines this symbol in AudioToolbox / AVAudioPlayer hooks.
+extern "C" void LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation(void)
+    __attribute__((weak_import));
+
+static void LC32GuestAudioSessionRequestRecordPermission(
+        id self, SEL _cmd, void (^response)(BOOL granted)) {
+    (void)_cmd;
+    if(!LC32HostHasInfoUsageDescription(@"NSMicrophoneUsageDescription")) {
+        if(response) response(NO);
+        return;
+    }
+    const SEL original = sel_registerName("requestRecordPermission:");
+    using Req = void (*)(id, SEL, void (^)(BOOL));
+    ((Req)LC32NativeHostMethod(self, original))(self, original, response);
+}
+
+static NSUInteger LC32GuestAudioSessionRecordPermission(id self, SEL _cmd) {
+    (void)_cmd;
+    if(!LC32HostHasInfoUsageDescription(@"NSMicrophoneUsageDescription")) {
+        // AVAudioSessionRecordPermissionDenied == 'deny' (0x64656e79 / 1684369017)
+        return (NSUInteger)0x64656e79U;
+    }
+    const SEL original = sel_registerName("recordPermission");
+    using Getter = NSUInteger (*)(id, SEL);
+    return ((Getter)LC32NativeHostMethod(self, original))(self, original);
+}
+
+static BOOL LC32GuestAudioSessionSetActive(
+        id self, SEL _cmd, BOOL active, NSError * __autoreleasing *error) {
+    (void)_cmd;
+    if(!active && LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation) {
+        LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
+    }
+    const SEL original = sel_registerName("setActive:error:");
+    using Setter = BOOL (*)(id, SEL, BOOL, NSError * __autoreleasing *);
+    return ((Setter)LC32NativeHostMethod(self, original))(
+        self, original, active, error);
+}
+
+static BOOL LC32GuestAudioSessionSetActiveWithOptions(
+        id self, SEL _cmd, BOOL active, NSUInteger options,
+        NSError * __autoreleasing *error) {
+    (void)_cmd;
+    if(!active && LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation) {
+        LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
+    }
+    const SEL original = sel_registerName("setActive:withOptions:error:");
+    using Setter = BOOL (*)(id, SEL, BOOL, NSUInteger,
+        NSError * __autoreleasing *);
+    return ((Setter)LC32NativeHostMethod(self, original))(
+        self, original, active, options, error);
+}
+
+static BOOL LC32GuestAudioSessionSetActiveWithFlagsHook(
+        id self, SEL _cmd, BOOL active, NSInteger flags,
+        NSError * __autoreleasing *error) {
+    (void)_cmd;
+    if(!active && LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation) {
+        LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
+    }
+    const SEL original = sel_registerName("setActive:withFlags:error:");
+    using Setter = BOOL (*)(id, SEL, BOOL, NSInteger,
+        NSError * __autoreleasing *);
+    return ((Setter)LC32NativeHostMethod(self, original))(
+        self, original, active, flags, error);
+}
+
+static BOOL LC32GuestAudioRecorderPrepareToRecord(id self, SEL _cmd) {
+    (void)_cmd;
+    if(!LC32HostHasInfoUsageDescription(@"NSMicrophoneUsageDescription")) {
+        return NO;
+    }
+    const SEL original = sel_registerName("prepareToRecord");
+    using Fn = BOOL (*)(id, SEL);
+    return ((Fn)LC32NativeHostMethod(self, original))(self, original);
+}
+
+static BOOL LC32GuestAudioRecorderRecord(id self, SEL _cmd) {
+    (void)_cmd;
+    if(!LC32HostHasInfoUsageDescription(@"NSMicrophoneUsageDescription")) {
+        return NO;
+    }
+    const SEL original = sel_registerName("record");
+    using Fn = BOOL (*)(id, SEL);
+    return ((Fn)LC32NativeHostMethod(self, original))(self, original);
+}
+
+static BOOL LC32IsBiometricLAPolicy(NSInteger policy) {
+    // LAPolicyDeviceOwnerAuthenticationWithBiometrics == 1
+    // LAPolicyDeviceOwnerAuthentication == 2 (may prompt Face ID)
+    return policy == 1 || policy == 2;
+}
+
+static BOOL LC32GuestLAContextCanEvaluatePolicy(
+        id self, SEL _cmd, NSInteger policy, NSError * __autoreleasing *error) {
+    (void)_cmd;
+    if(LC32IsBiometricLAPolicy(policy) &&
+       !LC32HostHasInfoUsageDescription(@"NSFaceIDUsageDescription")) {
+        if(error) {
+            *error = [NSError errorWithDomain:@"com.apple.LocalAuthentication"
+                                         code:-6 /* LAErrorBiometryNotAvailable */
+                                     userInfo:@{
+                NSLocalizedDescriptionKey:
+                    @"Biometric authentication unavailable without NSFaceIDUsageDescription."
+            }];
+        }
+        return NO;
+    }
+    const SEL original = sel_registerName("canEvaluatePolicy:error:");
+    using Fn = BOOL (*)(id, SEL, NSInteger, NSError * __autoreleasing *);
+    return ((Fn)LC32NativeHostMethod(self, original))(self, original, policy, error);
+}
+
+static void LC32GuestLAContextEvaluatePolicy(
+        id self, SEL _cmd, NSInteger policy, NSString *localizedReason,
+        void (^reply)(BOOL success, NSError *error)) {
+    (void)_cmd;
+    if(LC32IsBiometricLAPolicy(policy) &&
+       !LC32HostHasInfoUsageDescription(@"NSFaceIDUsageDescription")) {
+        if(reply) {
+            NSError *err = [NSError errorWithDomain:@"com.apple.LocalAuthentication"
+                                               code:-6 /* LAErrorBiometryNotAvailable */
+                                           userInfo:@{
+                NSLocalizedDescriptionKey:
+                    @"Biometric authentication unavailable without NSFaceIDUsageDescription."
+            }];
+            reply(NO, err);
+        }
+        return;
+    }
+    const SEL original = sel_registerName("evaluatePolicy:localizedReason:reply:");
+    using Fn = void (*)(id, SEL, NSInteger, NSString *,
+        void (^)(BOOL, NSError *));
+    ((Fn)LC32NativeHostMethod(self, original))(
+        self, original, policy, localizedReason, reply);
 }
 
 static void LC32AddLegacyMethodIfAbsent(Class cls, SEL sel, IMP imp,
@@ -469,6 +609,78 @@ static void LC32AddLegacyMethodIfAbsent(Class cls, SEL sel, IMP imp,
         avClass, sel_registerName("setActive:withFlags:error:"),
         reinterpret_cast<IMP>(LC32AVAudioSessionSetActiveWithFlags),
         setActiveTypes);
+
+    // Guard TCC microphone permission queries and stop active guest
+    // AVAudioPlayers before AVAudioSession deactivation (kingfisher 4508b63).
+    const struct { SEL original; const char *name; IMP imp; } avHooks[] = {
+        {sel_registerName("requestRecordPermission:"),
+            "lc32_guestRequestRecordPermission:",
+            (IMP)LC32GuestAudioSessionRequestRecordPermission},
+        {sel_registerName("recordPermission"),
+            "lc32_guestRecordPermission",
+            (IMP)LC32GuestAudioSessionRecordPermission},
+        {sel_registerName("setActive:error:"),
+            "lc32_guestSetActive:error:",
+            (IMP)LC32GuestAudioSessionSetActive},
+        {sel_registerName("setActive:withOptions:error:"),
+            "lc32_guestSetActive:withOptions:error:",
+            (IMP)LC32GuestAudioSessionSetActiveWithOptions},
+        {sel_registerName("setActive:withFlags:error:"),
+            "lc32_guestSetActive:withFlags:error:",
+            (IMP)LC32GuestAudioSessionSetActiveWithFlagsHook},
+    };
+    for(const auto &hook : avHooks) {
+        Method m = class_getInstanceMethod(avClass, hook.original);
+        if(!m) continue;
+        SEL replacement = sel_registerName(hook.name);
+        class_addMethod(avClass, replacement, hook.imp,
+            method_getTypeEncoding(m));
+        LC32RegisterHostSelectorHook(avClass, hook.original,
+            {replacement, nullptr});
+    }
+
+    if(Class recorderClass = objc_getClass("AVAudioRecorder")) {
+        const struct { SEL original; const char *name; IMP imp; } recHooks[] = {
+            {sel_registerName("prepareToRecord"),
+                "lc32_guestPrepareToRecord",
+                (IMP)LC32GuestAudioRecorderPrepareToRecord},
+            {sel_registerName("record"),
+                "lc32_guestRecord",
+                (IMP)LC32GuestAudioRecorderRecord},
+        };
+        for(const auto &hook : recHooks) {
+            Method m = class_getInstanceMethod(recorderClass, hook.original);
+            if(!m) continue;
+            SEL replacement = sel_registerName(hook.name);
+            class_addMethod(recorderClass, replacement, hook.imp,
+                method_getTypeEncoding(m));
+            LC32RegisterHostSelectorHook(recorderClass, hook.original,
+                {replacement, nullptr});
+        }
+    }
+
+    (void)dlopen(
+        "/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication",
+        RTLD_LAZY);
+    if(Class laClass = objc_getClass("LAContext")) {
+        const struct { SEL original; const char *name; IMP imp; } laHooks[] = {
+            {sel_registerName("canEvaluatePolicy:error:"),
+                "lc32_guestCanEvaluatePolicy:error:",
+                (IMP)LC32GuestLAContextCanEvaluatePolicy},
+            {sel_registerName("evaluatePolicy:localizedReason:reply:"),
+                "lc32_guestEvaluatePolicy:localizedReason:reply:",
+                (IMP)LC32GuestLAContextEvaluatePolicy},
+        };
+        for(const auto &hook : laHooks) {
+            Method m = class_getInstanceMethod(laClass, hook.original);
+            if(!m) continue;
+            SEL replacement = sel_registerName(hook.name);
+            class_addMethod(laClass, replacement, hook.imp,
+                method_getTypeEncoding(m));
+            LC32RegisterHostSelectorHook(laClass, hook.original,
+                {replacement, nullptr});
+        }
+    }
 }
 @end
 
@@ -477,7 +689,8 @@ static void LC32AddLegacyMethodIfAbsent(Class cls, SEL sel, IMP imp,
 #endif
 
 static NSInteger LC32DisplayLinkFPSCap(void) {
-    const char *env = getenv("LC32_LIMIT_FPS");
+    const char *env = getenv("LC32_MAX_FPS");
+    if(!env || env[0] == '\0') env = getenv("LC32_LIMIT_FPS");
     if(env && env[0] != '\0') {
         char *end = nullptr;
         long parsed = strtol(env, &end, 10);
@@ -501,8 +714,6 @@ static NSInteger LC32ClampDisplayLinkFPS(NSInteger desiredFPS) {
 + (void)load {
     LC32RegisterHostSelectorHook(object_getClass(self), @selector(displayLinkWithTarget:selector:),
         {@selector(lc32_guestDisplayLinkWithTarget:selector:), nullptr});
-    LC32RegisterHostSelectorHook(self, @selector(setFrameInterval:),
-        {@selector(lc32_guestSetFrameInterval:), nullptr});
 }
 + (CADisplayLink *)lc32_guestDisplayLinkWithTarget:(id)target selector:(SEL)action {
 #if LC32_UIKIT_COMPATIBILITY
@@ -515,26 +726,132 @@ static NSInteger LC32ClampDisplayLinkFPS(NSInteger desiredFPS) {
     if(link) {
         NSInteger fps = LC32ClampDisplayLinkFPS(60);
         if(fps > 0) {
-            link.preferredFramesPerSecond = fps;
+            if(@available(iOS 15.0, *)) {
+                link.preferredFrameRateRange =
+                    CAFrameRateRangeMake((float)fps, (float)fps, (float)fps);
+            } else {
+                link.preferredFramesPerSecond = fps;
+            }
         }
     }
     return link;
 }
-- (void)lc32_guestSetFrameInterval:(NSInteger)frameInterval {
-    NSInteger cap = LC32DisplayLinkFPSCap();
-    if(cap == 0) {
-        const SEL original = @selector(setFrameInterval:);
-        using Setter = void (*)(id, SEL, NSInteger);
-        ((Setter)LC32NativeHostMethod(self, original))(self, original, frameInterval);
-        return;
-    }
-    NSInteger safeInterval = frameInterval > 1 ? frameInterval : 1;
-    NSInteger desired = 60 / safeInterval;
-    if(desired < 1) desired = 1;
-    self.preferredFramesPerSecond = LC32ClampDisplayLinkFPS(desired);
-}
 @end
 #pragma clang diagnostic pop
+
+#pragma mark - UIView negative insertSubview index clamp (MRC)
+
+@interface UIView (LC32InsertSubviewClamp)
+- (void)lc32_guestInsertSubview:(UIView *)view atIndex:(NSInteger)index;
+@end
+
+@implementation UIView (LC32InsertSubviewClamp)
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(insertSubview:atIndex:),
+        {@selector(lc32_guestInsertSubview:atIndex:), nullptr});
+}
+- (void)lc32_guestInsertSubview:(UIView *)view atIndex:(NSInteger)index {
+    const NSInteger clamped = index < 0 ? 0 : index;
+    const SEL original = @selector(insertSubview:atIndex:);
+    using InsertFn = void (*)(id, SEL, UIView *, NSInteger);
+    ((InsertFn)LC32NativeHostMethod(self, original))(self, original, view, clamped);
+}
+@end
+
+#pragma mark - UIApplication canOpenURL / openURL guards (MRC)
+
+static BOOL LC32OfflineModeEnabled(void) {
+    const char *env = getenv("LC32_OFFLINE_MODE");
+    return env && env[0] != '\0' && strcmp(env, "0") != 0;
+}
+
+static BOOL LC32IsJailbreakURLScheme(NSString *lowerScheme) {
+    if(!lowerScheme || lowerScheme.length == 0) return NO;
+    static NSSet<NSString *> *sSchemes = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sSchemes = [[NSSet alloc] initWithObjects:
+            @"cydia", @"sileo", @"zebra", @"filza",
+            @"undecimus", @"activator", @"ssh", nil];
+    });
+    return [sSchemes containsObject:lowerScheme];
+}
+
+static BOOL LC32IsDeadSocialOrAdURLScheme(NSString *lowerScheme) {
+    if(!lowerScheme || lowerScheme.length == 0) return NO;
+    static NSSet<NSString *> *sSchemes = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sSchemes = [[NSSet alloc] initWithObjects:
+            @"fb", @"fbapi", @"fbauth", @"fbauth2", @"fbshareextension",
+            @"fb-messenger", @"fb-messenger-api",
+            @"twitter", @"tweetie", @"twitterrific",
+            @"sinaweibo", @"weibosdk", @"weixin", @"wechat", @"instagram",
+            @"openfeint", @"scoreloop", @"tapjoy", @"flurry", @"adcolony",
+            @"vungle", @"chartboost", @"inmobi", @"kiip", @"heyzap",
+            @"gamecenter", nil];
+    });
+    return [sSchemes containsObject:lowerScheme];
+}
+
+static BOOL LC32ShouldBlockGuestURL(NSURL *url) {
+    if(!url || ![url isKindOfClass:NSURL.class]) return NO;
+    NSString *scheme = url.scheme.lowercaseString;
+    if(LC32IsJailbreakURLScheme(scheme)) return YES;
+    if(LC32OfflineModeEnabled() && LC32IsDeadSocialOrAdURLScheme(scheme)) {
+        return YES;
+    }
+    return NO;
+}
+
+@interface UIApplication (LC32URLSchemeGuards)
+- (BOOL)lc32_guestCanOpenURL:(NSURL *)url;
+- (BOOL)lc32_guestOpenURL:(NSURL *)url;
+- (void)lc32_guestOpenURL:(NSURL *)url
+                  options:(NSDictionary<UIApplicationOpenExternalURLOptionsKey, id> *)options
+        completionHandler:(void (^)(BOOL success))completion;
+@end
+
+@implementation UIApplication (LC32URLSchemeGuards)
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(canOpenURL:),
+        {@selector(lc32_guestCanOpenURL:), nullptr});
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    LC32RegisterHostSelectorHook(self, @selector(openURL:),
+        {@selector(lc32_guestOpenURL:), nullptr});
+#pragma clang diagnostic pop
+    LC32RegisterHostSelectorHook(self,
+        @selector(openURL:options:completionHandler:),
+        {@selector(lc32_guestOpenURL:options:completionHandler:), nullptr});
+}
+- (BOOL)lc32_guestCanOpenURL:(NSURL *)url {
+    if(LC32ShouldBlockGuestURL(url)) return NO;
+    const SEL original = @selector(canOpenURL:);
+    using Fn = BOOL (*)(id, SEL, NSURL *);
+    return ((Fn)LC32NativeHostMethod(self, original))(self, original, url);
+}
+- (BOOL)lc32_guestOpenURL:(NSURL *)url {
+    if(LC32ShouldBlockGuestURL(url)) return NO;
+    const SEL original = @selector(openURL:);
+    using Fn = BOOL (*)(id, SEL, NSURL *);
+    return ((Fn)LC32NativeHostMethod(self, original))(self, original, url);
+}
+- (void)lc32_guestOpenURL:(NSURL *)url
+                  options:(NSDictionary<UIApplicationOpenExternalURLOptionsKey, id> *)options
+        completionHandler:(void (^)(BOOL success))completion {
+    if(LC32ShouldBlockGuestURL(url)) {
+        if(completion) completion(NO);
+        return;
+    }
+    const SEL original = @selector(openURL:options:completionHandler:);
+    using Fn = void (*)(id, SEL, NSURL *,
+        NSDictionary<UIApplicationOpenExternalURLOptionsKey, id> *,
+        void (^)(BOOL));
+    ((Fn)LC32NativeHostMethod(self, original))(
+        self, original, url, options, completion);
+}
+@end
 
 #if LC32_UIKIT_COMPATIBILITY
 @interface LC32GuestViewMutationHooks : NSObject

@@ -1449,4 +1449,84 @@ void LC32MusicPlayerSetVolume(id self, SEL _cmd, float volume) {
 
 @end
 
+// Rootless classic iPad movie tap-skip (kingfisher5656/liveexec32 58562c3,
+// N.O.V.A. HD). When a presented MPMoviePlayerViewController runs inline inside
+// a legacy iPad window with hidden AVKit controls, taps pause instead of
+// skipping. Disable AVKit's hidden controls and install a tap-to-stop gesture.
+@interface LC32RootlessMovieSkipTarget : NSObject <UIGestureRecognizerDelegate>
+@property(nonatomic, weak) id lc32_player;
+- (void)lc32_skip:(UITapGestureRecognizer *)gesture;
+@end
+
+@implementation LC32RootlessMovieSkipTarget
+- (void)lc32_skip:(UITapGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateEnded) return;
+    id player = self.lc32_player;
+    if (player && [player respondsToSelector:@selector(stop)]) {
+        ((VoidMethodIMP)objc_msgSend)(player, @selector(stop));
+    }
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+       shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    (void)gestureRecognizer;
+    (void)other;
+    return YES;
+}
+@end
+
+static const void *const kLC32RootlessMovieSkipTargetKey =
+    &kLC32RootlessMovieSkipTargetKey;
+
+extern "C" void LC32UIKitAttachRootlessIPadMovieTapSkip(UIView *view) {
+    if (!view || objc_getAssociatedObject(view, kLC32RootlessMovieSkipTargetKey)) {
+        return;
+    }
+    if (LC32GetGuestExecutableSDKVersion() >= 0x00080000) return;
+    UIResponder *next = view.nextResponder;
+    Class movieController = NSClassFromString(@"MPMoviePlayerViewController");
+    if (!movieController || ![next isKindOfClass:movieController]) return;
+    UIViewController *controller = (UIViewController *)next;
+    if (!controller.presentingViewController) return;
+    id player = nil;
+    @try {
+        player = [controller valueForKey:@"moviePlayer"];
+    } @catch (NSException *) {
+        player = nil;
+    }
+    if (!player) return;
+    SEL controlStyleSel = @selector(controlStyle);
+    NSInteger controlStyle = 0;
+    if ([player respondsToSelector:controlStyleSel]) {
+        controlStyle = ((IntegerMethodIMP)objc_msgSend)(player, controlStyleSel);
+    }
+    if (controlStyle == 0 /* None */) return;
+    SEL setControlStyleSel = @selector(setControlStyle:);
+    if ([player respondsToSelector:setControlStyleSel]) {
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(
+            player, setControlStyleSel, 0 /* None */);
+    }
+    LC32RootlessMovieSkipTarget *target = [LC32RootlessMovieSkipTarget new];
+    target.lc32_player = player;
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+        initWithTarget:target action:@selector(lc32_skip:)];
+    tap.delegate = target;
+    tap.cancelsTouchesInView = NO;
+    view.userInteractionEnabled = YES;
+    [view addGestureRecognizer:tap];
+    objc_setAssociatedObject(view, kLC32RootlessMovieSkipTargetKey, target,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    SEL playerVCSel = sel_registerName("playerViewController");
+    if ([player respondsToSelector:playerVCSel]) {
+        UIViewController *playback =
+            ((ObjectMethodIMP)objc_msgSend)(player, playerVCSel);
+        UIView *playbackView = playback.viewIfLoaded;
+        if (playbackView && [playbackView isDescendantOfView:view] &&
+            playbackView.userInteractionEnabled) {
+            playbackView.userInteractionEnabled = NO;
+        }
+    }
+    fprintf(stderr, "LC32: presented %s in rootless iPad window, tap skips\n",
+        object_getClassName(controller));
+}
+
 #pragma clang diagnostic pop

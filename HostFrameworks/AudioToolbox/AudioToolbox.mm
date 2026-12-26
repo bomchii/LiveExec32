@@ -199,6 +199,10 @@ struct RemoteIOOutputEntry {
     bool autoLatency = true;
     bool nonInterleaved = false;
     RemoteIOOutputBufferEntry buffers[kRemoteIOOutputMaxBufferCount];
+    std::chrono::steady_clock::time_point started;
+    std::chrono::steady_clock::time_point lastCallback;
+    std::chrono::steady_clock::time_point lastLongStall;
+    std::chrono::steady_clock::time_point lastGrowth;
     std::mutex mutex;
     std::condition_variable condition;
     u32 activeUsers = 0;
@@ -1303,7 +1307,7 @@ void DispatchAudioSessionInterruptionNotification(NSNotification *notification) 
         sizeof(arguments) / sizeof(arguments[0]));
 }
 
-void DispatchAudioSessionRouteChangeNotification(NSNotification *) {
+void DispatchAudioSessionRouteChangeNotification(NSNotification *notification) {
     std::vector<AudioSessionPropertyListenerEntry> snapshot;
     {
         std::lock_guard<std::mutex> lock(audioSessionListenersMutex);
@@ -1314,11 +1318,31 @@ void DispatchAudioSessionRouteChangeNotification(NSNotification *) {
             }
         }
     }
+    if(snapshot.empty()) return;
+    u32 reason = 0;
+    NSDictionary *info = notification ? notification.userInfo : nil;
+    if(info) {
+        static NSString *reasonKey = nil;
+        static dispatch_once_t keyOnce;
+        dispatch_once(&keyOnce, ^{
+            id *sym = reinterpret_cast<id *>(
+                dlsym(RTLD_DEFAULT, "AVAudioSessionRouteChangeReasonKey"));
+            reasonKey = (sym && *sym) ? (NSString *)*sym
+                                      : @"AVAudioSessionRouteChangeReasonKey";
+        });
+        id value = info[reasonKey];
+        if([value respondsToSelector:@selector(unsignedIntegerValue)]) {
+            reason = static_cast<u32>(
+                reinterpret_cast<NSUInteger (*)(id, SEL)>(objc_msgSend)(
+                    value, @selector(unsignedIntegerValue)));
+        }
+    }
     for(const auto &entry : snapshot) {
         const u32 arguments[] = {
             entry.guestCallback,
             entry.guestClientData,
             kAudioSessionProperty_AudioRouteChange,
+            reason,
         };
         (void)InvokeGuestAudioQueueFunction(
             entry.guestThunk, arguments,
@@ -1499,6 +1523,11 @@ void StopActiveGuestAudioPlayers() {
             }
         }
     }
+}
+
+extern "C" __attribute__((visibility("default")))
+void LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation(void) {
+    StopActiveGuestAudioPlayers();
 }
 
 NSString *AVCategoryForLegacyCategory(uint32_t category, bool *needsMic) {
@@ -2192,18 +2221,20 @@ bool IsAsciiCaseInsensitiveEqual(const char *a, const char *b) {
 
 u32 ParseRemoteIOLatencyMs(bool *outAuto) {
     const char *env = getenv("LC32_REMOTEIO_LATENCY_MS");
-    if(!env || env[0] == '\0' || IsAsciiCaseInsensitiveEqual(env, "auto")) {
+    if(!env || env[0] == '\0' ||
+       IsAsciiCaseInsensitiveEqual(env, "auto") ||
+       IsAsciiCaseInsensitiveEqual(env, "adaptive")) {
         if(outAuto) *outAuto = true;
-        return 32;
+        return 80;
     }
     char *end = nullptr;
     const long parsed = strtol(env, &end, 10);
     if(end == env || *end != '\0') {
         if(outAuto) *outAuto = true;
-        return 32;
+        return 80;
     }
     if(outAuto) *outAuto = false;
-    return static_cast<u32>(std::clamp<long>(parsed, 16, 200));
+    return static_cast<u32>(std::clamp<long>(parsed, 10, 1000));
 }
 
 void RemoteIOOutputCallback(void *rawEntry, AudioQueueRef queue,
@@ -2216,6 +2247,15 @@ void RemoteIOOutputCallback(void *rawEntry, AudioQueueRef queue,
         std::lock_guard<std::mutex> lock(entry->mutex);
         ++entry->activeCallbacks;
         if(!entry->disposing && queue == entry->queue) {
+            const auto now = std::chrono::steady_clock::now();
+            constexpr auto kLongStall = std::chrono::milliseconds(250);
+            constexpr auto kLongStallQuiet = std::chrono::seconds(3);
+            constexpr auto kGrowthSpacing = std::chrono::milliseconds(500);
+            if(entry->lastCallback.time_since_epoch().count() &&
+               now - entry->lastCallback > kLongStall) {
+                entry->lastLongStall = now;
+            }
+            entry->lastCallback = now;
             for(u32 index = 0; index < entry->bufferCount; ++index) {
                 auto &candidate = entry->buffers[index];
                 if(candidate.buffer != nativeBuffer) continue;
@@ -2227,8 +2267,17 @@ void RemoteIOOutputCallback(void *rawEntry, AudioQueueRef queue,
                     }
                     if(entry->autoLatency &&
                        entry->enqueuedBufferCount == 0 &&
-                       entry->activeBufferCount < entry->maxAutoBufferCount) {
-                        ++entry->activeBufferCount;
+                       entry->activeBufferCount < entry->maxAutoBufferCount &&
+                       entry->started.time_since_epoch().count() &&
+                       now - entry->started > std::chrono::seconds(1) &&
+                       (!entry->lastLongStall.time_since_epoch().count() ||
+                        now - entry->lastLongStall >= kLongStallQuiet) &&
+                       (!entry->lastGrowth.time_since_epoch().count() ||
+                        now - entry->lastGrowth >= kGrowthSpacing)) {
+                        entry->lastGrowth = now;
+                        entry->activeBufferCount = std::min<u32>(
+                            entry->activeBufferCount + 2u,
+                            entry->maxAutoBufferCount);
                     }
                 }
                 break;
@@ -2357,14 +2406,14 @@ OSStatus ConfigureRemoteIOOutputEntry(
     };
     entry.autoLatency = autoLatency;
     if(autoLatency) {
-        entry.activeBufferCount = buffersForMs(32.0);
+        entry.activeBufferCount = kRemoteIOOutputBufferCount;
         entry.maxAutoBufferCount = std::max(
-            entry.activeBufferCount, buffersForMs(96.0));
+            entry.activeBufferCount,
+            buffersForMs(static_cast<double>(targetLatencyMs)));
         entry.bufferCount = entry.maxAutoBufferCount;
         entry.primeBufferCount = std::min(
             entry.activeBufferCount - 1u,
-            std::max<u32>(kRemoteIOOutputPrimeBufferCount,
-                entry.activeBufferCount / 2u));
+            kRemoteIOOutputPrimeBufferCount);
     } else {
         const u32 targetBuffers = buffersForMs(static_cast<double>(targetLatencyMs));
         entry.bufferCount = targetBuffers;
@@ -2508,6 +2557,7 @@ OSStatus DispatchRemoteIOOutputStart(
         return status;
     }
 
+    entry->started = std::chrono::steady_clock::now();
     if(!PublishRemoteIOOutput(entry)) {
         OSStatus disposeStatus;
         {

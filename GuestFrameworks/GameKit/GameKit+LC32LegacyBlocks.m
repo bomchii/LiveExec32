@@ -45,12 +45,43 @@ static void LC32GameKitInvokeCompletion(
     });
 }
 
+static void LC32GameKitInvokeArrayCompletion(
+        void (^completionHandler)(NSArray *items, NSError *error),
+        NSArray *items, NSError *error) {
+    if(!completionHandler) return;
+#if __has_feature(objc_arc)
+    void (^copied)(NSArray *, NSError *) = [completionHandler copy];
+    NSArray *retainedItems = items;
+    NSError *retainedError = error;
+#else
+    void (^copied)(NSArray *, NSError *) = Block_copy(completionHandler);
+    NSArray *retainedItems = [items retain];
+    NSError *retainedError = [error retain];
+#endif
+    dispatch_async(dispatch_get_main_queue(), ^{
+        copied(retainedItems, retainedError);
+#if !__has_feature(objc_arc)
+        [retainedItems release];
+        [retainedError release];
+        Block_release(copied);
+#endif
+    });
+}
+
 static void LC32GameKitInvokeNotAuthenticated(
         void (^completionHandler)(NSError *error)) {
     NSError *error = [NSError errorWithDomain:@"GKErrorDomain"
                                          code:6 /* GKErrorNotAuthenticated */
                                      userInfo:nil];
     LC32GameKitInvokeCompletion(completionHandler, error);
+}
+
+static void LC32GameKitInvokeNotAuthenticatedArray(
+        void (^completionHandler)(NSArray *items, NSError *error)) {
+    NSError *error = [NSError errorWithDomain:@"GKErrorDomain"
+                                         code:6 /* GKErrorNotAuthenticated */
+                                     userInfo:nil];
+    LC32GameKitInvokeArrayCompletion(completionHandler, nil, error);
 }
 
 static void LC32GameKitPersistAchievements(NSArray *achievements) {
@@ -106,6 +137,49 @@ static void LC32GameKitPersistScores(NSArray *scores) {
 }
 
 @implementation GKAchievement (LC32LegacyBlockCompatibility)
+
++ (void)loadAchievementsWithCompletionHandler:
+        (void (^)(NSArray<GKAchievement *> *achievements,
+                  NSError *error))completionHandler {
+    if(LC32GameKitLocalAuthEnabled()) {
+        NSDictionary *stored = [[NSUserDefaults standardUserDefaults]
+            dictionaryForKey:kLC32AchievementsDefaultsKey];
+        NSMutableArray *result = [[NSMutableArray alloc] init];
+        for(NSString *identifier in stored) {
+            NSNumber *percent = [stored objectForKey:identifier];
+            if(![percent isKindOfClass:[NSNumber class]]) continue;
+            GKAchievement *achievement =
+                [[GKAchievement alloc] initWithIdentifier:identifier];
+            if(!achievement) continue;
+            achievement.percentComplete = percent.doubleValue;
+            [result addObject:achievement];
+#if !__has_feature(objc_arc)
+            [achievement release];
+#endif
+        }
+        LC32GameKitInvokeArrayCompletion(completionHandler, result, nil);
+#if !__has_feature(objc_arc)
+        [result release];
+#endif
+        return;
+    }
+    if(![GKLocalPlayer localPlayer].isAuthenticated) {
+        LC32GameKitInvokeNotAuthenticatedArray(completionHandler);
+        return;
+    }
+
+    void (^typedHandler)(NSArray *, NSError *) = nil;
+    if(completionHandler) {
+        typedHandler = ^(NSArray *achievements, NSError *error) {
+            completionHandler(achievements, error);
+        };
+    }
+
+    static uint64_t hostCommand __attribute__((aligned(8)));
+    LC32InvokeHostSelector(
+        self.host_self, LC32CachedHostSelector(&hostCommand, _cmd, NO),
+        [typedHandler host_self], (uint64_t)0);
+}
 
 + (void)reportAchievements:(NSArray<GKAchievement *> *)achievements
      withCompletionHandler:(void (^)(NSError *error))completionHandler {
@@ -195,6 +269,66 @@ static void LC32GameKitPersistScores(NSArray *scores) {
 
 - (void)setCategory:(NSString *)category {
     self.identifier = category;
+}
+
+- (void)loadScoresWithCompletionHandler:
+        (void (^)(NSArray<GKScore *> *scores,
+                  NSError *error))completionHandler {
+    if(LC32GameKitLocalAuthEnabled()) {
+        NSString *identifier = self.identifier;
+        NSDictionary *stored = [[NSUserDefaults standardUserDefaults]
+            dictionaryForKey:kLC32ScoresDefaultsKey];
+        NSMutableArray *result = [[NSMutableArray alloc] init];
+        if(identifier.length) {
+            NSNumber *val = [stored objectForKey:identifier];
+            if([val isKindOfClass:[NSNumber class]]) {
+                GKScore *score =
+                    [[GKScore alloc] initWithLeaderboardIdentifier:identifier];
+                if(score) {
+                    score.value = val.longLongValue;
+                    [result addObject:score];
+#if !__has_feature(objc_arc)
+                    [score release];
+#endif
+                }
+            }
+        } else {
+            for(NSString *key in stored) {
+                NSNumber *val = [stored objectForKey:key];
+                if(![val isKindOfClass:[NSNumber class]]) continue;
+                GKScore *score =
+                    [[GKScore alloc] initWithLeaderboardIdentifier:key];
+                if(score) {
+                    score.value = val.longLongValue;
+                    [result addObject:score];
+#if !__has_feature(objc_arc)
+                    [score release];
+#endif
+                }
+            }
+        }
+        LC32GameKitInvokeArrayCompletion(completionHandler, result, nil);
+#if !__has_feature(objc_arc)
+        [result release];
+#endif
+        return;
+    }
+    if(![GKLocalPlayer localPlayer].isAuthenticated) {
+        LC32GameKitInvokeNotAuthenticatedArray(completionHandler);
+        return;
+    }
+
+    void (^typedHandler)(NSArray *, NSError *) = nil;
+    if(completionHandler) {
+        typedHandler = ^(NSArray *scores, NSError *error) {
+            completionHandler(scores, error);
+        };
+    }
+
+    static uint64_t hostCommand __attribute__((aligned(8)));
+    LC32InvokeHostSelector(
+        self.host_self, LC32CachedHostSelector(&hostCommand, _cmd, NO),
+        [typedHandler host_self], (uint64_t)0);
 }
 
 @end

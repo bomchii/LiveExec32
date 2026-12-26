@@ -290,70 +290,41 @@ void CFRunLoopWakeUp(CFRunLoopRef runLoop) {
 }
 
 /*
- * Guest-side CFRunLoopObserver support (compiled under MRC).
- * Backed by an Objective-C object (NSObject from libobjc) and a C linked list
- * so CFRetain/CFRelease/CFEqual/CFHash work without linking Foundation.
+ * Host-bridged CFRunLoopObserver support (compiled under MRC).
+ * Matches the CFRunLoopSourceCreate / CFRunLoopTimerCreate bridge pattern so
+ * observer callouts and handler blocks execute on the run loop's real thread.
  */
+enum {
+    LC32CFRunLoopOpObserverCreate = 630,
+    LC32CFRunLoopOpAddObserver = 631,
+    LC32CFRunLoopOpRemoveObserver = 632,
+    LC32CFRunLoopOpContainsObserver = 633,
+    LC32CFRunLoopOpObserverInvalidate = 634,
+    LC32CFRunLoopOpObserverGetActivities = 635,
+    LC32CFRunLoopOpObserverDoesRepeat = 636,
+    LC32CFRunLoopOpObserverGetOrder = 637,
+    LC32CFRunLoopOpObserverIsValid = 638,
+    LC32CFRunLoopOpObserverGetContext = 639,
+    LC32CFRunLoopTypeObserver = 22,
+};
 
-@interface LC32CFRunLoopObserver : NSObject {
-@public
-    CFOptionFlags _activities;
-    Boolean _repeats;
-    CFIndex _order;
-    Boolean _valid;
-    CFRunLoopObserverCallBack _callout;
-    void *_info;
-    CFAllocatorReleaseCallBack _releaseCallback;
-    CFAllocatorCopyDescriptionCallBack _copyDescriptionCallback;
-    void (^_block)(CFRunLoopObserverRef observer, CFRunLoopActivity activity);
-}
-- (void)lc32_releaseContext;
-@end
-
-@implementation LC32CFRunLoopObserver
-- (void)lc32_releaseContext {
-    void *info = _info;
-    CFAllocatorReleaseCallBack releaseCb = _releaseCallback;
-    void (^block)(CFRunLoopObserverRef, CFRunLoopActivity) = _block;
-    _info = NULL;
-    _releaseCallback = NULL;
-    _copyDescriptionCallback = NULL;
-    _callout = NULL;
-    _block = NULL;
-    if(block) {
-        Block_release(block);
-    }
-    if(releaseCb) {
-        releaseCb(info);
+static void LC32CFRunLoopReleaseBlockContext(const void *info) {
+    if(info) {
+        Block_release(info);
     }
 }
 
-- (void)dealloc {
-    _valid = false;
-    [self lc32_releaseContext];
-    [super dealloc];
+static void LC32CFRunLoopHandlerObserverCallout(
+        CFRunLoopObserverRef observer, CFRunLoopActivity activity, void *info) {
+    void (^block)(CFRunLoopObserverRef, CFRunLoopActivity) =
+        (void (^)(CFRunLoopObserverRef, CFRunLoopActivity))info;
+    if(block) block(observer, activity);
 }
-@end
 
-typedef struct LC32CFRunLoopObserverEntry {
-    CFRunLoopRef runLoop;
-    CFStringRef mode;
-    LC32CFRunLoopObserver *observer;
-    struct LC32CFRunLoopObserverEntry *next;
-} LC32CFRunLoopObserverEntry;
-
-static pthread_mutex_t LC32CFRunLoopObserverLock = PTHREAD_MUTEX_INITIALIZER;
-static LC32CFRunLoopObserverEntry *LC32CFRunLoopObserverHead = NULL;
-
-static void LC32CFRunLoopObserverFreeEntries(
-        LC32CFRunLoopObserverEntry *head) {
-    while(head) {
-        LC32CFRunLoopObserverEntry *next = head->next;
-        if(head->mode) CFRelease(head->mode);
-        if(head->observer) [head->observer release];
-        free(head);
-        head = next;
-    }
+CFTypeID CFRunLoopObserverGetTypeID(void) {
+    return (CFTypeID)LC32_CF_CALL(
+        LC32CoreFoundationOpGetKnownTypeID,
+        LC32_CF_U32(LC32CFRunLoopTypeObserver));
 }
 
 CFRunLoopObserverRef CFRunLoopObserverCreate(
@@ -367,23 +338,19 @@ CFRunLoopObserverRef CFRunLoopObserverCreate(
         snapshot = *context;
         if(snapshot.version != 0) return NULL;
     }
-    void *retainedInfo = (void *)(snapshot.retain
+    const void *retainedInfo = snapshot.retain
         ? snapshot.retain(snapshot.info)
-        : snapshot.info);
-    LC32CFRunLoopObserver *observer = [[LC32CFRunLoopObserver alloc] init];
-    if(!observer) {
-        if(snapshot.release) snapshot.release(retainedInfo);
-        return NULL;
-    }
-    observer->_activities = activities;
-    observer->_repeats = repeats != false;
-    observer->_order = order;
-    observer->_valid = true;
-    observer->_callout = callout;
-    observer->_info = retainedInfo;
-    observer->_releaseCallback = snapshot.release;
-    observer->_copyDescriptionCallback = snapshot.copyDescription;
-    return (CFRunLoopObserverRef)observer;
+        : snapshot.info;
+    return (CFRunLoopObserverRef)LC32_CF_CALL(
+        (LC32CoreFoundationOpcode)LC32CFRunLoopOpObserverCreate,
+        LC32_CF_U32(activities),
+        LC32_CF_U32(repeats != false),
+        LC32_CF_U32(order),
+        LC32_CF_U32((uintptr_t)callout),
+        LC32_CF_U32((uintptr_t)retainedInfo),
+        LC32_CF_U32((uintptr_t)snapshot.retain),
+        LC32_CF_U32((uintptr_t)snapshot.release),
+        LC32_CF_U32((uintptr_t)snapshot.copyDescription));
 }
 
 CFRunLoopObserverRef CFRunLoopObserverCreateWithHandler(
@@ -391,129 +358,81 @@ CFRunLoopObserverRef CFRunLoopObserverCreateWithHandler(
         Boolean repeats, CFIndex order,
         void (^block)(CFRunLoopObserverRef observer,
                       CFRunLoopActivity activity)) {
-    (void)allocator;
     if(!block) return NULL;
-    LC32CFRunLoopObserver *observer = [[LC32CFRunLoopObserver alloc] init];
-    if(!observer) return NULL;
-    observer->_activities = activities;
-    observer->_repeats = repeats != false;
-    observer->_order = order;
-    observer->_valid = true;
-    observer->_block = Block_copy(block);
-    return (CFRunLoopObserverRef)observer;
+    void (^copied)(CFRunLoopObserverRef, CFRunLoopActivity) = Block_copy(block);
+    CFRunLoopObserverContext context = {
+        .version = 0,
+        .info = (void *)copied,
+        .retain = NULL,
+        .release = LC32CFRunLoopReleaseBlockContext,
+        .copyDescription = NULL,
+    };
+    return CFRunLoopObserverCreate(
+        allocator, activities, repeats, order,
+        LC32CFRunLoopHandlerObserverCallout, &context);
 }
 
 void CFRunLoopAddObserver(CFRunLoopRef runLoop,
                           CFRunLoopObserverRef observer,
                           CFRunLoopMode mode) {
     if(!runLoop || !observer || !mode) return;
-    LC32CFRunLoopObserver *obs = (LC32CFRunLoopObserver *)observer;
-    CFStringRef modeCopy = CFStringCreateCopy(kCFAllocatorDefault, mode);
-    if(!modeCopy) return;
-    LC32CFRunLoopObserverEntry *newEntry =
-        (LC32CFRunLoopObserverEntry *)malloc(sizeof(*newEntry));
-    if(!newEntry) {
-        CFRelease(modeCopy);
-        return;
-    }
-    Boolean inserted = false;
-    pthread_mutex_lock(&LC32CFRunLoopObserverLock);
-    if(obs->_valid) {
-        Boolean exists = false;
-        for(LC32CFRunLoopObserverEntry *entry = LC32CFRunLoopObserverHead;
-                entry; entry = entry->next) {
-            if(entry->runLoop == runLoop && entry->observer == obs &&
-               entry->mode && CFEqual(entry->mode, modeCopy)) {
-                exists = true;
-                break;
-            }
-        }
-        if(!exists) {
-            newEntry->runLoop = runLoop;
-            newEntry->mode = modeCopy;
-            newEntry->observer = [obs retain];
-            newEntry->next = LC32CFRunLoopObserverHead;
-            LC32CFRunLoopObserverHead = newEntry;
-            inserted = true;
-        }
-    }
-    pthread_mutex_unlock(&LC32CFRunLoopObserverLock);
-    if(!inserted) {
-        CFRelease(modeCopy);
-        free(newEntry);
-    }
+    LC32_CF_CALL((LC32CoreFoundationOpcode)LC32CFRunLoopOpAddObserver,
+        LC32_CF_HOST(runLoop), LC32_CF_HOST(observer), LC32_CF_HOST(mode));
 }
 
 void CFRunLoopRemoveObserver(CFRunLoopRef runLoop,
                              CFRunLoopObserverRef observer,
                              CFRunLoopMode mode) {
     if(!runLoop || !observer || !mode) return;
-    LC32CFRunLoopObserver *obs = (LC32CFRunLoopObserver *)observer;
-    LC32CFRunLoopObserverEntry *removed = NULL;
-    pthread_mutex_lock(&LC32CFRunLoopObserverLock);
-    LC32CFRunLoopObserverEntry **link = &LC32CFRunLoopObserverHead;
-    while(*link) {
-        LC32CFRunLoopObserverEntry *entry = *link;
-        if(entry->runLoop == runLoop && entry->observer == obs &&
-           entry->mode && CFEqual(entry->mode, mode)) {
-            *link = entry->next;
-            entry->next = removed;
-            removed = entry;
-        } else {
-            link = &entry->next;
-        }
-    }
-    pthread_mutex_unlock(&LC32CFRunLoopObserverLock);
-    LC32CFRunLoopObserverFreeEntries(removed);
+    LC32_CF_CALL((LC32CoreFoundationOpcode)LC32CFRunLoopOpRemoveObserver,
+        LC32_CF_HOST(runLoop), LC32_CF_HOST(observer), LC32_CF_HOST(mode));
 }
 
 Boolean CFRunLoopContainsObserver(CFRunLoopRef runLoop,
                                   CFRunLoopObserverRef observer,
                                   CFRunLoopMode mode) {
-    if(!runLoop || !observer || !mode) return false;
-    LC32CFRunLoopObserver *obs = (LC32CFRunLoopObserver *)observer;
-    Boolean found = false;
-    pthread_mutex_lock(&LC32CFRunLoopObserverLock);
-    for(LC32CFRunLoopObserverEntry *entry = LC32CFRunLoopObserverHead;
-            entry; entry = entry->next) {
-        if(entry->runLoop == runLoop && entry->observer == obs &&
-           entry->mode && CFEqual(entry->mode, mode)) {
-            found = true;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&LC32CFRunLoopObserverLock);
-    return found;
+    return runLoop && observer && mode && LC32_CF_CALL(
+        (LC32CoreFoundationOpcode)LC32CFRunLoopOpContainsObserver,
+        LC32_CF_HOST(runLoop), LC32_CF_HOST(observer), LC32_CF_HOST(mode));
 }
 
 void CFRunLoopObserverInvalidate(CFRunLoopObserverRef observer) {
     if(!observer) return;
-    LC32CFRunLoopObserver *obs = (LC32CFRunLoopObserver *)observer;
-    [obs retain];
-    LC32CFRunLoopObserverEntry *removed = NULL;
-    pthread_mutex_lock(&LC32CFRunLoopObserverLock);
-    obs->_valid = false;
-    LC32CFRunLoopObserverEntry **link = &LC32CFRunLoopObserverHead;
-    while(*link) {
-        LC32CFRunLoopObserverEntry *entry = *link;
-        if(entry->observer == obs) {
-            *link = entry->next;
-            entry->next = removed;
-            removed = entry;
-        } else {
-            link = &entry->next;
-        }
-    }
-    pthread_mutex_unlock(&LC32CFRunLoopObserverLock);
-    LC32CFRunLoopObserverFreeEntries(removed);
-    [obs lc32_releaseContext];
-    [obs release];
+    LC32_CF_CALL((LC32CoreFoundationOpcode)LC32CFRunLoopOpObserverInvalidate,
+        LC32_CF_HOST(observer));
 }
 
-static void LC32CFRunLoopReleaseBlockContext(const void *info) {
-    if(info) {
-        Block_release(info);
-    }
+CFOptionFlags CFRunLoopObserverGetActivities(CFRunLoopObserverRef observer) {
+    return observer ? (CFOptionFlags)LC32_CF_CALL(
+        (LC32CoreFoundationOpcode)LC32CFRunLoopOpObserverGetActivities,
+        LC32_CF_HOST(observer)) : 0;
+}
+
+Boolean CFRunLoopObserverDoesRepeat(CFRunLoopObserverRef observer) {
+    return observer && LC32_CF_CALL(
+        (LC32CoreFoundationOpcode)LC32CFRunLoopOpObserverDoesRepeat,
+        LC32_CF_HOST(observer));
+}
+
+CFIndex CFRunLoopObserverGetOrder(CFRunLoopObserverRef observer) {
+    return observer ? (CFIndex)(int32_t)LC32_CF_CALL(
+        (LC32CoreFoundationOpcode)LC32CFRunLoopOpObserverGetOrder,
+        LC32_CF_HOST(observer)) : 0;
+}
+
+Boolean CFRunLoopObserverIsValid(CFRunLoopObserverRef observer) {
+    return observer && LC32_CF_CALL(
+        (LC32CoreFoundationOpcode)LC32CFRunLoopOpObserverIsValid,
+        LC32_CF_HOST(observer));
+}
+
+void CFRunLoopObserverGetContext(CFRunLoopObserverRef observer,
+                                 CFRunLoopObserverContext *context) {
+    if(!context) return;
+    memset(context, 0, sizeof(*context));
+    if(!observer) return;
+    LC32_CF_CALL((LC32CoreFoundationOpcode)LC32CFRunLoopOpObserverGetContext,
+        LC32_CF_HOST(observer), LC32_CF_U32((uintptr_t)context));
 }
 
 static void LC32CFRunLoopBlockTimerCallout(CFRunLoopTimerRef timer, void *info) {

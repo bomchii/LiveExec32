@@ -41,10 +41,11 @@ CVReturn Layout(CVPixelBufferRef buffer, LC32CoreVideoLayout &layout) {
     if(count > LC32CoreVideoMaxPlanes) return kCVReturnUnsupported;
     size_t left = 0, right = 0, top = 0, bottom = 0;
     CVPixelBufferGetExtendedPixels(buffer, &left, &right, &top, &bottom);
-    // Extended pixels precede the public base address. Until these margins
-    // have their own guest layout, reject CPU mapping rather than overread
-    // native storage or expose an allocation with inaccessible negative rows.
-    if(left || right || top || bottom) return kCVReturnUnsupported;
+    // Left/top extended pixels precede the public base address and would expose
+    // negative rows without a dedicated guest layout. Right/bottom padding
+    // (e.g. hardware-decoded 1080p H.264 padded 1080->1088 macroblocks) sits
+    // safely past the visible region within each plane's rowBytes * height.
+    if(left || top) return kCVReturnUnsupported;
     layout.planeCount = u32(count);
     uint64_t offset = count ? 64 : 0;
     for(size_t i = 0; i < std::max(count, size_t(1)); ++i) {

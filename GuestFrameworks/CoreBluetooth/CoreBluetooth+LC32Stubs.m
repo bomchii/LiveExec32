@@ -8,10 +8,36 @@
 
 enum {
     LC32CBManagerStatePoweredOff = 4,
+    LC32CBManagerAuthorizationDenied = 2,
     LC32CBPeripheralManagerAuthorizationStatusDenied = 2,
 };
 
-@interface CBCentralManager : NSObject {
+@interface CBManager : NSObject
+
+@property(nonatomic, readonly) NSInteger state;
+@property(nonatomic, readonly) NSInteger authorization;
+
++ (NSInteger)authorization;
+
+@end
+
+@implementation CBManager
+
++ (NSInteger)authorization {
+    return LC32CBManagerAuthorizationDenied;
+}
+
+- (NSInteger)authorization {
+    return LC32CBManagerAuthorizationDenied;
+}
+
+- (NSInteger)state {
+    return LC32CBManagerStatePoweredOff;
+}
+
+@end
+
+@interface CBCentralManager : CBManager {
 @private
     id _delegate;
     dispatch_queue_t _queue;
@@ -143,7 +169,7 @@ enum {
 
 @end
 
-@interface CBPeripheralManager : NSObject {
+@interface CBPeripheralManager : CBManager {
 @private
     id _delegate;
     dispatch_queue_t _queue;

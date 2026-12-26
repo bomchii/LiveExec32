@@ -92,21 +92,21 @@ enum class BlockValueKind : uint32_t {
     Unsigned64 = LC32GuestBlockValueUnsigned64,
     Range = LC32GuestBlockValueRange,
     CharPointer = LC32GuestBlockValueCharPointer,
+    ObjectPointer = LC32GuestBlockValueObjectPointer,
+    Float = LC32GuestBlockValueFloat,
+    Double = LC32GuestBlockValueDouble,
+    CMTime = LC32GuestBlockValueCMTime,
+    CGPoint = LC32GuestBlockValueCGPoint,
+    CGSize = LC32GuestBlockValueCGSize,
+    CGRect = LC32GuestBlockValueCGRect,
+    CGAffineTransform = LC32GuestBlockValueCGAffineTransform,
+    UIEdgeInsets = LC32GuestBlockValueUIEdgeInsets,
     // Host-direct-only encodings. These are not part of the fixed
     // LC32GuestBlockCallbackDescriptor guest-executor ABI.
-    ObjectPointer = 100,
     Signed32Pointer = 101,
     Unsigned32Pointer = 102,
     Signed64Pointer = 103,
     Unsigned64Pointer = 104,
-    Float = 105,
-    Double = 106,
-    CMTime = 107,
-    CGPoint = 108,
-    CGSize = 109,
-    CGRect = 110,
-    CGAffineTransform = 111,
-    UIEdgeInsets = 112,
 };
 
 static bool IsPointerValueKind(BlockValueKind kind) {
@@ -277,94 +277,174 @@ static bool ConsumeObjectType(const char *&cursor, bool requireBlock) {
     return true;
 }
 
-static bool ConsumeRangeType(const char *&cursor) {
-    static constexpr const char *Encodings[] = {
-        "{_NSRange=II}",
-        "{NSRange=II}",
-        "{_CFRange=ll}",
-        "{CFRange=ll}",
+static bool ConsumeOpaqueCFObjectPointer(const char *&cursor) {
+    if(*cursor != '{') return false;
+    const char *nameStart = cursor + 1;
+    const char *nameEnd = nameStart;
+    while(*nameEnd && *nameEnd != '=' && *nameEnd != '}') nameEnd++;
+    const size_t nameLength = static_cast<size_t>(nameEnd - nameStart);
+    if(nameLength == 0 || *nameEnd == '\0') return false;
+
+    bool known = false;
+    static constexpr const char *ExactNames[] = {
+        "CGColor",
+        "CGContext",
+        "CGImage",
+        "opaqueCMSampleBuffer",
+        "opaqueCMFormatDescription",
     };
-    for(const char *encoding : Encodings) {
-        const size_t length = strlen(encoding);
-        if(strncmp(cursor, encoding, length) == 0) {
-            cursor += length;
-            return true;
+    for(const char *exact : ExactNames) {
+        if(strlen(exact) == nameLength &&
+           strncmp(nameStart, exact, nameLength) == 0) {
+            known = true;
+            break;
         }
     }
-    return false;
+    if(!known) {
+        static constexpr const char *Prefixes[] = {
+            "__C3D", "__CF", "__CLClient", "__CN", "__CT", "__CV",
+            "__IOHID", "__IOSurface", "__SC", "__Sec",
+        };
+        for(const char *prefix : Prefixes) {
+            const size_t prefixLength = strlen(prefix);
+            if(nameLength >= prefixLength &&
+               strncmp(nameStart, prefix, prefixLength) == 0) {
+                known = true;
+                break;
+            }
+        }
+    }
+    if(!known) return false;
+
+    int depth = 0;
+    const char *scan = cursor;
+    do {
+        if(*scan == '{') {
+            depth++;
+            scan++;
+        } else if(*scan == '}') {
+            depth--;
+            scan++;
+        } else if(*scan == '"') {
+            scan++;
+            while(*scan && *scan != '"') {
+                if(*scan == '\\' && scan[1]) scan++;
+                scan++;
+            }
+            if(*scan != '"') return false;
+            scan++;
+        } else if(!*scan) {
+            return false;
+        } else {
+            scan++;
+        }
+    } while(depth > 0);
+    cursor = scan;
+    return true;
 }
 
-static bool ConsumeMatchingEncoding(const char *&cursor,
-                                    const char *const *encodings,
-                                    size_t count) {
-    for(size_t i = 0; i < count; ++i) {
-        const size_t length = strlen(encodings[i]);
-        if(strncmp(cursor, encodings[i], length) == 0) {
-            cursor += length;
-            return true;
+static bool ConsumeStructWithNameAndFields(const char *&cursor,
+                                           const char *const *names,
+                                           size_t nameCount,
+                                           const char *expectedFieldTypes) {
+    if(*cursor != '{') return false;
+    const char *nameStart = cursor + 1;
+    const char *nameEnd = nameStart;
+    while(*nameEnd && *nameEnd != '=' && *nameEnd != '}') nameEnd++;
+    if(*nameEnd != '=') return false;
+    const size_t nameLength = static_cast<size_t>(nameEnd - nameStart);
+    bool nameMatched = false;
+    for(size_t i = 0; i < nameCount; ++i) {
+        if(strlen(names[i]) == nameLength &&
+           strncmp(nameStart, names[i], nameLength) == 0) {
+            nameMatched = true;
+            break;
         }
     }
-    return false;
+    if(!nameMatched) return false;
+
+    // Walk balanced braces while collecting flat primitive field type codes,
+    // skipping quoted field names ("origin", "value", ...).
+    char collected[16] = {};
+    size_t fieldCount = 0;
+    int depth = 0;
+    const char *scan = nameEnd + 1;
+    depth = 1;
+    while(*scan && depth > 0) {
+        if(*scan == '"') {
+            scan++;
+            while(*scan && *scan != '"') {
+                if(*scan == '\\' && scan[1]) scan++;
+                scan++;
+            }
+            if(*scan != '"') return false;
+            scan++;
+        } else if(*scan == '{') {
+            depth++;
+            scan++;
+            while(*scan && *scan != '=' && *scan != '}') scan++;
+            if(*scan == '=') scan++;
+        } else if(*scan == '}') {
+            depth--;
+            scan++;
+        } else if(strchr("fdqiIQ", *scan)) {
+            if(fieldCount >= sizeof(collected) - 1) return false;
+            collected[fieldCount++] = *scan++;
+        } else {
+            return false;
+        }
+    }
+    if(depth != 0) return false;
+    collected[fieldCount] = '\0';
+    if(strcmp(collected, expectedFieldTypes) != 0) return false;
+    cursor = scan;
+    return true;
+}
+
+static bool ConsumeRangeType(const char *&cursor) {
+    static constexpr const char *NSNames[] = {"_NSRange", "NSRange"};
+    static constexpr const char *CFNames[] = {"_CFRange", "CFRange"};
+    return ConsumeStructWithNameAndFields(cursor, NSNames, 2, "II") ||
+           ConsumeStructWithNameAndFields(cursor, NSNames, 2, "QQ") ||
+           ConsumeStructWithNameAndFields(cursor, CFNames, 2, "ll") ||
+           ConsumeStructWithNameAndFields(cursor, CFNames, 2, "qq");
 }
 
 static bool ConsumeCGPointType(const char *&cursor) {
-    static constexpr const char *Encodings[] = {
-        "{CGPoint=dd}",
-        "{CGPoint=ff}",
-    };
-    return ConsumeMatchingEncoding(cursor, Encodings,
-        sizeof(Encodings) / sizeof(Encodings[0]));
+    static constexpr const char *Names[] = {"CGPoint", "_CGPoint"};
+    return ConsumeStructWithNameAndFields(cursor, Names, 2, "dd") ||
+           ConsumeStructWithNameAndFields(cursor, Names, 2, "ff");
 }
 
 static bool ConsumeCGSizeType(const char *&cursor) {
-    static constexpr const char *Encodings[] = {
-        "{CGSize=dd}",
-        "{CGSize=ff}",
-    };
-    return ConsumeMatchingEncoding(cursor, Encodings,
-        sizeof(Encodings) / sizeof(Encodings[0]));
+    static constexpr const char *Names[] = {"CGSize", "_CGSize"};
+    return ConsumeStructWithNameAndFields(cursor, Names, 2, "dd") ||
+           ConsumeStructWithNameAndFields(cursor, Names, 2, "ff");
 }
 
 static bool ConsumeCGRectType(const char *&cursor) {
-    static constexpr const char *Encodings[] = {
-        "{CGRect={CGPoint=dd}{CGSize=dd}}",
-        "{CGRect={CGPoint=ff}{CGSize=ff}}",
-    };
-    return ConsumeMatchingEncoding(cursor, Encodings,
-        sizeof(Encodings) / sizeof(Encodings[0]));
+    static constexpr const char *Names[] = {"CGRect", "_CGRect"};
+    return ConsumeStructWithNameAndFields(cursor, Names, 2, "dddd") ||
+           ConsumeStructWithNameAndFields(cursor, Names, 2, "ffff");
 }
 
 static bool ConsumeCGAffineTransformType(const char *&cursor) {
-    static constexpr const char *Encodings[] = {
-        "{CGAffineTransform=dddddd}",
-        "{CGAffineTransform=ffffff}",
+    static constexpr const char *Names[] = {
+        "CGAffineTransform", "_CGAffineTransform"
     };
-    return ConsumeMatchingEncoding(cursor, Encodings,
-        sizeof(Encodings) / sizeof(Encodings[0]));
+    return ConsumeStructWithNameAndFields(cursor, Names, 2, "dddddd") ||
+           ConsumeStructWithNameAndFields(cursor, Names, 2, "ffffff");
 }
 
 static bool ConsumeUIEdgeInsetsType(const char *&cursor) {
-    static constexpr const char *Encodings[] = {
-        "{UIEdgeInsets=dddd}",
-        "{UIEdgeInsets=ffff}",
-    };
-    return ConsumeMatchingEncoding(cursor, Encodings,
-        sizeof(Encodings) / sizeof(Encodings[0]));
+    static constexpr const char *Names[] = {"UIEdgeInsets", "_UIEdgeInsets"};
+    return ConsumeStructWithNameAndFields(cursor, Names, 2, "dddd") ||
+           ConsumeStructWithNameAndFields(cursor, Names, 2, "ffff");
 }
 
 static bool ConsumeCMTimeType(const char *&cursor) {
-    static constexpr const char *Encodings[] = {
-        "{?=qiIq}",
-        "{CMTime=qiIq}",
-    };
-    for(const char *encoding : Encodings) {
-        const size_t length = strlen(encoding);
-        if(strncmp(cursor, encoding, length) == 0) {
-            cursor += length;
-            return true;
-        }
-    }
-    return false;
+    static constexpr const char *Names[] = {"?", "CMTime", "_CMTime"};
+    return ConsumeStructWithNameAndFields(cursor, Names, 3, "qiIq");
 }
 
 static bool ConsumeValueType(const char *&cursor, bool allowVoid,
@@ -458,6 +538,12 @@ static bool ConsumeValueType(const char *&cursor, bool allowVoid,
                         return false;
                     }
                     kind = BlockValueKind::ObjectPointer;
+                    return true;
+                case '{':
+                    if(!ConsumeOpaqueCFObjectPointer(cursor)) {
+                        return false;
+                    }
+                    kind = BlockValueKind::Object;
                     return true;
                 default:
                     return false;
@@ -760,6 +846,13 @@ struct TypedCallbackCompletion {
     LC32GuestBlockCallbackDescriptor completed = {};
     bool received = false;
     bool retainedObjectResult = false;
+    std::array<bool, MaxLogicalArguments> retainedObjectArguments = {};
+    std::array<std::array<u8, 24>, LC32_GUEST_BLOCK_CALLBACK_MAX_ARGUMENTS>
+        argumentPayloads = {};
+    std::array<u32, LC32_GUEST_BLOCK_CALLBACK_MAX_ARGUMENTS>
+        argumentPayloadSizes = {};
+    std::array<u8, 24> resultPayload = {};
+    u32 resultPayloadSize = 0;
 };
 
 static std::mutex TypedCallbackCompletionMutex;
@@ -781,6 +874,7 @@ public:
 
     ~TypedCallbackRegistration() {
         id retainedResult = nil;
+        std::array<id, MaxLogicalArguments> retainedArguments = {};
         {
             std::lock_guard<std::mutex> lock(TypedCallbackCompletionMutex);
             TypedCallbackCompletions.erase(token);
@@ -789,8 +883,19 @@ public:
                     static_cast<uintptr_t>(completion.completed.result));
                 completion.retainedObjectResult = false;
             }
+            for(size_t index = 0; index < MaxLogicalArguments; index++) {
+                if(completion.retainedObjectArguments[index]) {
+                    retainedArguments[index] = reinterpret_cast<id>(
+                        static_cast<uintptr_t>(
+                            completion.completed.arguments[index].value));
+                    completion.retainedObjectArguments[index] = false;
+                }
+            }
         }
         objc_release(retainedResult);
+        for(id object : retainedArguments) {
+            if(object) objc_release(object);
+        }
     }
 
     u64 Token() const { return token; }
@@ -802,12 +907,32 @@ public:
         return true;
     }
 
+    bool CopyResultPayload(void *dest, size_t size) {
+        std::lock_guard<std::mutex> lock(TypedCallbackCompletionMutex);
+        if(!completion.received || completion.resultPayloadSize != size) {
+            return false;
+        }
+        memcpy(dest, completion.resultPayload.data(), size);
+        return true;
+    }
+
     id TakeObjectResult() {
         std::lock_guard<std::mutex> lock(TypedCallbackCompletionMutex);
         if(!completion.retainedObjectResult) return nil;
         completion.retainedObjectResult = false;
         return reinterpret_cast<id>(static_cast<uintptr_t>(
             completion.completed.result));
+    }
+
+    id TakeObjectArgument(size_t index) {
+        std::lock_guard<std::mutex> lock(TypedCallbackCompletionMutex);
+        if(index >= MaxLogicalArguments ||
+           !completion.retainedObjectArguments[index]) {
+            return nil;
+        }
+        completion.retainedObjectArguments[index] = false;
+        return reinterpret_cast<id>(static_cast<uintptr_t>(
+            completion.completed.arguments[index].value));
     }
 
 private:
@@ -833,12 +958,18 @@ static bool SameCallbackShape(
         const LC32GuestBlockCallbackArgument &output =
             completed.arguments[index];
         if(output.kind != input.kind || output.reserved != 0) return false;
-        if(input.kind != LC32GuestBlockValueCharPointer &&
+        const bool isMutablePointer =
+            input.kind == LC32GuestBlockValueCharPointer ||
+            input.kind == LC32GuestBlockValueObjectPointer;
+        if(!isMutablePointer &&
            (output.value != input.value || output.value2 != input.value2)) {
             return false;
         }
-        if(input.kind == LC32GuestBlockValueCharPointer &&
-           output.value2 != input.value2) return false;
+        if(isMutablePointer &&
+           (output.value2 != input.value2 ||
+            (!input.value2 && output.value != 0))) {
+            return false;
+        }
     }
     return true;
 }
@@ -872,6 +1003,16 @@ static u32 CompleteTypedGuestBlock(u32 guestDescriptor) {
         objc_retain(reinterpret_cast<id>(static_cast<uintptr_t>(
             completed.result)));
         completion.retainedObjectResult = true;
+    }
+    for(size_t index = 0; index < completed.argumentCount; index++) {
+        const LC32GuestBlockCallbackArgument &argument =
+            completed.arguments[index];
+        if(argument.kind == LC32GuestBlockValueObjectPointer &&
+           argument.value2 && argument.value) {
+            objc_retain(reinterpret_cast<id>(static_cast<uintptr_t>(
+                argument.value)));
+            completion.retainedObjectArguments[index] = true;
+        }
     }
     completion.completed = completed;
     completion.received = true;
@@ -1077,6 +1218,7 @@ static u64 InvokeGuestBlock(const GuestBlockContext &context,
         return 0;
     }
 
+    TypedCallbackCompletion completion;
     LC32GuestBlockCallbackDescriptor descriptor = {};
     descriptor.kind = LC32GuestBlockCallbackKindInvoke;
     descriptor.guestBlock = context.block;
@@ -1085,6 +1227,7 @@ static u64 InvokeGuestBlock(const GuestBlockContext &context,
         static_cast<uint32_t>(context.signature.argumentCount);
     descriptor.resultKind = static_cast<uint32_t>(context.signature.result);
 
+    std::array<u64, MaxLogicalArguments> initialObjectPointerValues = {};
     size_t hostSlot = 0;
     for(size_t index = 0; index < context.signature.argumentCount; index++) {
         const BlockValueKind kind = context.signature.arguments[index];
@@ -1123,6 +1266,82 @@ static u64 InvokeGuestBlock(const GuestBlockContext &context,
                 static_cast<uintptr_t>(value));
             argument.value = pointer ? static_cast<uint8_t>(*pointer) : 0;
             argument.value2 = pointer != nullptr;
+        } else if(kind == BlockValueKind::ObjectPointer) {
+            id *pointer = reinterpret_cast<id *>(
+                static_cast<uintptr_t>(value));
+            const u64 initialValue = pointer
+                ? reinterpret_cast<uintptr_t>(*pointer)
+                : 0;
+            initialObjectPointerValues[index] = initialValue;
+            argument.value = initialValue;
+            argument.value2 = pointer != nullptr;
+        } else if(kind == BlockValueKind::CGPoint) {
+            const auto *v = reinterpret_cast<const LC32CGPoint64 *>(
+                static_cast<uintptr_t>(value));
+            if(!v) return 0;
+            const LC32CGPoint32 narrowed = {
+                static_cast<float>(v->x), static_cast<float>(v->y)
+            };
+            memcpy(&argument.value, &narrowed, sizeof(narrowed));
+        } else if(kind == BlockValueKind::CGSize) {
+            const auto *v = reinterpret_cast<const LC32CGSize64 *>(
+                static_cast<uintptr_t>(value));
+            if(!v) return 0;
+            const LC32CGSize32 narrowed = {
+                static_cast<float>(v->width), static_cast<float>(v->height)
+            };
+            memcpy(&argument.value, &narrowed, sizeof(narrowed));
+        } else if(kind == BlockValueKind::CGRect) {
+            const auto *v = reinterpret_cast<const LC32CGRect64 *>(
+                static_cast<uintptr_t>(value));
+            if(!v) return 0;
+            const LC32CGRect32 narrowed = {
+                {static_cast<float>(v->origin.x), static_cast<float>(v->origin.y)},
+                {static_cast<float>(v->size.width), static_cast<float>(v->size.height)},
+            };
+            memcpy(&argument.value, &narrowed.origin, sizeof(narrowed.origin));
+            memcpy(&argument.value2, &narrowed.size, sizeof(narrowed.size));
+        } else if(kind == BlockValueKind::UIEdgeInsets) {
+            const auto *v = reinterpret_cast<const LC32UIEdgeInsets64 *>(
+                static_cast<uintptr_t>(value));
+            if(!v) return 0;
+            const LC32UIEdgeInsets32 narrowed = {
+                static_cast<float>(v->top), static_cast<float>(v->left),
+                static_cast<float>(v->bottom), static_cast<float>(v->right),
+            };
+            memcpy(&argument.value, &narrowed.top, sizeof(float) * 2);
+            memcpy(&argument.value2, &narrowed.bottom, sizeof(float) * 2);
+        } else if(kind == BlockValueKind::CMTime) {
+            const LC32CMTime24 *timeValue =
+                reinterpret_cast<const LC32CMTime24 *>(
+                    static_cast<uintptr_t>(value));
+            if(!timeValue) return 0;
+            if(timeValue->epoch == 0 &&
+               !(timeValue->value == 0 && timeValue->timescale == -1 &&
+                 timeValue->flags == UINT32_MAX)) {
+                memcpy(&argument.value, &timeValue->value, sizeof(uint64_t));
+                memcpy(&argument.value2, &timeValue->timescale, sizeof(uint64_t));
+            } else {
+                argument.value = 0;
+                argument.value2 = UINT64_MAX;
+                memcpy(completion.argumentPayloads[index].data(),
+                       timeValue, sizeof(*timeValue));
+                completion.argumentPayloadSizes[index] = sizeof(*timeValue);
+            }
+        } else if(kind == BlockValueKind::CGAffineTransform) {
+            const auto *v = reinterpret_cast<const LC32CGAffineTransform64 *>(
+                static_cast<uintptr_t>(value));
+            if(!v) return 0;
+            const LC32CGAffineTransform32 narrowed = {
+                static_cast<float>(v->a), static_cast<float>(v->b),
+                static_cast<float>(v->c), static_cast<float>(v->d),
+                static_cast<float>(v->tx), static_cast<float>(v->ty),
+            };
+            argument.value = 0;
+            argument.value2 = 1;
+            memcpy(completion.argumentPayloads[index].data(),
+                   &narrowed, sizeof(narrowed));
+            completion.argumentPayloadSizes[index] = sizeof(narrowed);
         } else {
             argument.value = value;
         }
@@ -1131,22 +1350,25 @@ static u64 InvokeGuestBlock(const GuestBlockContext &context,
     for(size_t index = 0; index < context.signature.argumentCount; index++) {
         LC32GuestBlockCallbackArgument &argument =
             descriptor.arguments[index];
-        if(argument.kind == LC32GuestBlockValueObject) {
+        if((argument.kind == LC32GuestBlockValueObject ||
+            argument.kind == LC32GuestBlockValueObjectPointer) &&
+           argument.value) {
             argument.value = reinterpret_cast<uintptr_t>(objc_retain(
                 reinterpret_cast<id>(static_cast<uintptr_t>(
                     argument.value))));
         }
     }
 
-    TypedCallbackCompletion completion;
     TypedCallbackRegistration registration(completion);
     descriptor.completionToken = registration.Token();
     completion.expected = descriptor;
     const bool invoked =
         Dynarmic_submit_guest_block_callback(&descriptor);
     for(size_t index = 0; index < context.signature.argumentCount; index++) {
-        if(descriptor.arguments[index].kind ==
-                LC32GuestBlockValueObject) {
+        if((descriptor.arguments[index].kind == LC32GuestBlockValueObject ||
+            descriptor.arguments[index].kind ==
+                LC32GuestBlockValueObjectPointer) &&
+           descriptor.arguments[index].value) {
             objc_release(reinterpret_cast<id>(static_cast<uintptr_t>(
                 descriptor.arguments[index].value)));
         }
@@ -1176,6 +1398,20 @@ static u64 InvokeGuestBlock(const GuestBlockContext &context,
                 *reinterpret_cast<char *>(static_cast<uintptr_t>(
                     hostArguments[hostSlot])) = static_cast<char>(
                         completed.arguments[index].value);
+            } else if(kind == BlockValueKind::ObjectPointer) {
+                id retainedValue = registration.TakeObjectArgument(index);
+                if(hostArguments[hostSlot]) {
+                    const u64 outputValue =
+                        reinterpret_cast<uintptr_t>(retainedValue);
+                    if(outputValue != initialObjectPointerValues[index]) {
+                        *reinterpret_cast<id *>(static_cast<uintptr_t>(
+                            hostArguments[hostSlot])) = retainedValue
+                            ? objc_autorelease(retainedValue)
+                            : nil;
+                        retainedValue = nil;
+                    }
+                }
+                if(retainedValue) objc_release(retainedValue);
             }
             hostSlot++;
         }
@@ -1186,6 +1422,16 @@ static u64 InvokeGuestBlock(const GuestBlockContext &context,
             registration.TakeObjectResult()));
         TraceGuestBlockInvocation("return", context, nullptr, result);
         return result;
+    }
+    if(context.signature.result == BlockValueKind::CMTime) {
+        if(structResult) {
+            LC32CMTime24 value = {};
+            if(registration.CopyResultPayload(&value, sizeof(value))) {
+                *structResult = value;
+            }
+        }
+        TraceGuestBlockInvocation("return", context, nullptr, 0);
+        return 0;
     }
     const u64 result = NormalizeGuestResult(
         context.signature.result, completed.result);
@@ -1569,6 +1815,53 @@ static id CreateRawHostBlock(
 extern "C" u32 LC32CompleteTypedGuestBlock(
         u32 guestDescriptor, u32, u32) {
     return CompleteTypedGuestBlock(guestDescriptor);
+}
+
+extern "C" u32 LC32ReadGuestBlockCallbackPayload(
+        u32 guestRequest, u32, u32) {
+    LC32GuestBlockPayloadRequest req = {};
+    if(!guestRequest ||
+       Dynarmic_mem_1read(guestRequest, sizeof(req),
+           reinterpret_cast<char *>(&req)) != 0 ||
+       !req.completionToken || !req.guestAddress || !req.byteSize ||
+       req.byteSize > 24 ||
+       req.argumentIndex >= LC32_GUEST_BLOCK_CALLBACK_MAX_ARGUMENTS) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(TypedCallbackCompletionMutex);
+    auto iterator = TypedCallbackCompletions.find(req.completionToken);
+    if(iterator == TypedCallbackCompletions.end()) return 0;
+    const TypedCallbackCompletion &completion = *iterator->second;
+    if(completion.argumentPayloadSizes[req.argumentIndex] != req.byteSize) {
+        return 0;
+    }
+    return Dynarmic_mem_1write(req.guestAddress, req.byteSize,
+        const_cast<char *>(reinterpret_cast<const char *>(
+            completion.argumentPayloads[req.argumentIndex].data()))) == 0;
+}
+
+extern "C" u32 LC32WriteGuestBlockCallbackResultPayload(
+        u32 guestRequest, u32, u32) {
+    LC32GuestBlockPayloadRequest req = {};
+    if(!guestRequest ||
+       Dynarmic_mem_1read(guestRequest, sizeof(req),
+           reinterpret_cast<char *>(&req)) != 0 ||
+       !req.completionToken || !req.guestAddress || !req.byteSize ||
+       req.byteSize > 24 || req.argumentIndex != UINT32_MAX) {
+        return 0;
+    }
+    std::array<u8, 24> data = {};
+    if(Dynarmic_mem_1read(req.guestAddress, req.byteSize,
+           reinterpret_cast<char *>(data.data())) != 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(TypedCallbackCompletionMutex);
+    auto iterator = TypedCallbackCompletions.find(req.completionToken);
+    if(iterator == TypedCallbackCompletions.end()) return 0;
+    TypedCallbackCompletion &completion = *iterator->second;
+    completion.resultPayload = data;
+    completion.resultPayloadSize = req.byteSize;
+    return 1;
 }
 
 // Relay a non-void guest selector callback through the existing typed-block

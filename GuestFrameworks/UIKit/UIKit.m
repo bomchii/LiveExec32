@@ -6,7 +6,9 @@
 
 #include "LC32LegacyCanvas.h"
 #include "LC32UIKitCompatibility.h"
+#include <LC32AccelRotation.h>
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -730,11 +732,13 @@ static void LC32DisableLegacyAdMobNetworking(void) {
         { "OpenFeint", "isOnline", YES },
         { "OpenFeint", "hasUserLoggedIn", YES },
         { "OpenFeint", "initializeWithProductKey:andSecret:andDisplayName:andSettings:andDelegates:", YES },
+        { "OpenFeint", "initializeWithProductKey:andSecret:andDisplayName:andSettings:", YES },
         { "OpenFeint", "launchDashboard", YES },
         { "OpenFeint", "launchDashboardWithHighScorePage:", YES },
         { "OpenFeint", "launchDashboardWithListLeaderboardsPage", YES },
         { "OpenFeint", "launchDashboardWithAchievementsPage", YES },
         { "OpenFeint", "launchDashboardWithDelegate:", YES },
+        { "OpenFeint", "launchDashboardWithOpenFeintPage:", YES },
         { "VGVunglePub", "startWithPubAppID:", YES },
         { "VGVunglePub", "startWithPubAppID:userData:", YES },
         { "VGVunglePub", "playModalAd:animated:", YES },
@@ -866,6 +870,34 @@ static void LC32DisableLegacyAdMobNetworking(void) {
         { "Kamcord", "showView", YES },
         { "SOMABannerView", "asyncLoadNewBanner", NO },
         { "SOMABannerView", "setAutoReloadEnabled:", NO },
+        { "SOMAAdDownloader", "asyncLoadNewBanner", NO },
+        { "SOMAAdDownloader", "setAutoReloadEnabled:", NO },
+        { "SOMAAdDownloader", "loadAd", NO },
+        { "Kiip", "initWithAppKey:andSecret:", NO },
+        { "Kiip", "saveMoment:withCompletionHandler:", NO },
+        { "Kiip", "startSession:", NO },
+        { "KPManager", "initWithKey:secret:", NO },
+        { "KPManager", "unlockAchievement:", NO },
+        { "Swrve", "sharedInstanceWithAppID:apiKey:", YES },
+        { "Swrve", "sharedInstanceWithAppID:apiKey:config:", YES },
+        { "Swrve", "event:", NO },
+        { "Swrve", "event:payload:", NO },
+        { "Swrve", "sendQueuedEvents", NO },
+        { "SwrveTalk", "showMessage:", NO },
+        { "SwrveTalk", "start", NO },
+        { "Kontagent", "startSession:mode:", YES },
+        { "Kontagent", "customEvent:optionalParams:", YES },
+        { "Kontagent", "applicationAdded:", YES },
+        { "GSAdEngine", "startupWithAppID:", YES },
+        { "GSAdEngine", "startupWithAppID:adSlotDescriptions:", YES },
+        { "GSAdEngine", "fetchAdForSlotNamed:", YES },
+        { "GSMobileBannerAdView", "adViewWithDelegate:", YES },
+        { "GSMobileBannerAdView", "loadAd", NO },
+        { "SponsorPaySDK", "startWithAppId:userId:securityToken:", YES },
+        { "SponsorPaySDK", "showBrandEngageOffer:", YES },
+        { "SponsorPaySDK", "requestBrandEngageOffersNotifyingDelegate:", YES },
+        { "FYBSDK", "startWithOptions:", YES },
+        { "FYBSDK", "start", YES },
         { "OFHighScoreService", "setHighScore:forLeaderboard:onSuccess:onFailure:", YES },
         { "OFHighScoreService", "setHighScore:withDisplayText:forLeaderboard:onSuccess:onFailure:", YES },
         { "OFHighScoreService", "getPage:forLeaderboard:onSuccess:onFailure:", YES },
@@ -1406,14 +1438,57 @@ static NSString *LC32FindCaseInsensitiveBundleImagePath(NSBundle *bundle,
 - (CGImageRef)CGImage {
     pthread_once(&LC32UIImageCGImageOnce,
         LC32UIImageResolveCGImageSelector);
-    return (__bridge CGImageRef)LC32InvokeHostObjectSelector(
+    CFTypeRef result = (__bridge CFTypeRef)LC32InvokeHostObjectSelector(
         self.host_self, LC32UIImageCGImageSelector);
+    return (CGImageRef)LC32AnchorBorrowedCFObject(self, result);
 }
 
 @end
 
 static NSString *(*LC32OriginalUIDeviceSystemVersion)(id, SEL);
+static NSString *(*LC32OriginalUIDeviceSystemName)(id, SEL);
+static float (*LC32OriginalUIDeviceBatteryLevel)(id, SEL);
+static UIDeviceBatteryState (*LC32OriginalUIDeviceBatteryState)(id, SEL);
 static NSString *LC32SpoofedUIDeviceSystemVersionValue;
+static NSString *LC32SpoofedUIDeviceSystemNameValue;
+
+static int LC32MajorVersionFromString(NSString *version) {
+    if(!version.length) return -1;
+    const char *raw = version.UTF8String;
+    if(!raw) return -1;
+    errno = 0;
+    char *end = NULL;
+    const long major = strtol(raw, &end, 10);
+    if(errno != 0 || end == raw || major < 0 || major > 999) {
+        return -1;
+    }
+    return (int)major;
+}
+
+static NSString *LC32SpoofedUIDeviceSystemName(id self, SEL _cmd) {
+    if(LC32SpoofedUIDeviceSystemNameValue) {
+        return LC32SpoofedUIDeviceSystemNameValue;
+    }
+    return LC32OriginalUIDeviceSystemName
+        ? LC32OriginalUIDeviceSystemName(self, _cmd)
+        : @"iOS";
+}
+
+static float LC32SafeUIDeviceBatteryLevel(id self, SEL _cmd) {
+    const float level = LC32OriginalUIDeviceBatteryLevel
+        ? LC32OriginalUIDeviceBatteryLevel(self, _cmd)
+        : -1.0f;
+    return level < 0.0f ? 1.0f : level;
+}
+
+static UIDeviceBatteryState LC32SafeUIDeviceBatteryState(id self, SEL _cmd) {
+    const UIDeviceBatteryState state = LC32OriginalUIDeviceBatteryState
+        ? LC32OriginalUIDeviceBatteryState(self, _cmd)
+        : UIDeviceBatteryStateUnknown;
+    return state == UIDeviceBatteryStateUnknown
+        ? UIDeviceBatteryStateCharging
+        : state;
+}
 
 static BOOL LC32IsValidIOSVersionString(const char *raw) {
     if(!raw || raw[0] == '\0') return NO;
@@ -1492,6 +1567,9 @@ static void LC32UIApplicationTerminate(id self, SEL _cmd) {
             }
         }
         LC32SpoofedUIDeviceSystemVersionValue = [spoofed copy];
+        const int major = LC32MajorVersionFromString(spoofed);
+        LC32SpoofedUIDeviceSystemNameValue =
+            (major >= 0 && major < 10) ? @"iPhone OS" : @"iOS";
         Method method = class_getInstanceMethod(
             self, @selector(systemVersion));
         if(method) {
@@ -1499,6 +1577,31 @@ static void LC32UIApplicationTerminate(id self, SEL _cmd) {
                 (NSString *(*)(id, SEL))method_getImplementation(method);
             method_setImplementation(
                 method, (IMP)LC32SpoofedUIDeviceSystemVersion);
+        }
+        Method nameMethod = class_getInstanceMethod(
+            self, @selector(systemName));
+        if(nameMethod) {
+            LC32OriginalUIDeviceSystemName =
+                (NSString *(*)(id, SEL))method_getImplementation(nameMethod);
+            method_setImplementation(
+                nameMethod, (IMP)LC32SpoofedUIDeviceSystemName);
+        }
+        Method batteryLevelMethod = class_getInstanceMethod(
+            self, @selector(batteryLevel));
+        if(batteryLevelMethod) {
+            LC32OriginalUIDeviceBatteryLevel =
+                (float (*)(id, SEL))method_getImplementation(batteryLevelMethod);
+            method_setImplementation(
+                batteryLevelMethod, (IMP)LC32SafeUIDeviceBatteryLevel);
+        }
+        Method batteryStateMethod = class_getInstanceMethod(
+            self, @selector(batteryState));
+        if(batteryStateMethod) {
+            LC32OriginalUIDeviceBatteryState =
+                (UIDeviceBatteryState (*)(id, SEL))method_getImplementation(
+                    batteryStateMethod);
+            method_setImplementation(
+                batteryStateMethod, (IMP)LC32SafeUIDeviceBatteryState);
         }
     });
 }
@@ -1661,15 +1764,42 @@ static void LC32UIApplicationTerminate(id self, SEL _cmd) {
 @implementation LC32SyntheticAcceleration
 @end
 
+typedef struct LC32CMAcceleration {
+    double x;
+    double y;
+    double z;
+} LC32CMAcceleration;
+
 @interface LC32SyntheticAccelerometerState : NSObject
 @property (nonatomic, weak) id delegate;
 @property (nonatomic, assign) NSTimeInterval updateInterval;
 @property (nonatomic, strong) NSTimer *timer;
+@property (nonatomic, strong) id motionManager;
+@property (nonatomic, strong) NSOperationQueue *motionQueue;
 @property (nonatomic, strong) id owner;
 - (void)rescheduleTimer;
 - (void)stopTimer;
 - (void)fireTick:(NSTimer *)timer;
+- (void)dispatchSampleX:(double)x y:(double)y z:(double)z
+              timestamp:(NSTimeInterval)timestamp;
 @end
+
+static BOOL LC32ForceSyntheticAccelerometer(void);
+
+static BOOL LC32CMMotionAccelerometerDisabled(void) {
+    const char *env = getenv("LC32_ACCEL_CMMOTION");
+    return env && strcmp(env, "0") == 0;
+}
+
+static Class LC32ResolveCMMotionManagerClass(void) {
+    Class cls = NSClassFromString(@"CMMotionManager");
+    if(cls) return cls;
+    LC32LoadHostFramework("CoreMotion");
+    (void)dlopen(
+        "/System/Library/Frameworks/CoreMotion.framework/CoreMotion",
+        RTLD_LAZY);
+    return NSClassFromString(@"CMMotionManager");
+}
 
 @implementation LC32SyntheticAccelerometerState
 
@@ -1683,11 +1813,124 @@ static void LC32UIApplicationTerminate(id self, SEL _cmd) {
 
 - (void)dealloc {
     [_timer invalidate];
+    if(_motionManager) {
+        SEL stopSel = sel_registerName("stopAccelerometerUpdates");
+        if([_motionManager respondsToSelector:stopSel]) {
+            ((void (*)(id, SEL))objc_msgSend)(_motionManager, stopSel);
+        }
+    }
 }
 
 - (void)stopTimer {
     [self.timer invalidate];
     self.timer = nil;
+    if(self.motionManager) {
+        SEL stopSel = sel_registerName("stopAccelerometerUpdates");
+        if([self.motionManager respondsToSelector:stopSel]) {
+            ((void (*)(id, SEL))objc_msgSend)(self.motionManager, stopSel);
+        }
+        self.motionManager = nil;
+    }
+    if(self.motionQueue) {
+        [self.motionQueue cancelAllOperations];
+        self.motionQueue = nil;
+    }
+}
+
+- (void)dispatchSampleX:(double)x y:(double)y z:(double)z
+              timestamp:(NSTimeInterval)timestamp {
+    id delegate = self.delegate;
+    id owner = self.owner;
+    if(!delegate || !owner) {
+        [self stopTimer];
+        return;
+    }
+    SEL callback = sel_registerName("accelerometer:didAccelerate:");
+    if(![delegate respondsToSelector:callback]) return;
+
+    double gx = x;
+    double gy = y;
+    double gz = z;
+    if(!LC32GetGamepadTilt(&gx, &gy, &gz)) {
+        LC32ApplyAccelRotation(&gx, &gy, &gz);
+    }
+
+    LC32SyntheticAcceleration *sample = [[LC32SyntheticAcceleration alloc] init];
+    sample.timestamp = timestamp > 0.0 ? timestamp : CFAbsoluteTimeGetCurrent();
+    sample.x = gx;
+    sample.y = gy;
+    sample.z = gz;
+    ((void (*)(id, SEL, id, id))objc_msgSend)(
+        delegate, callback, owner, sample);
+}
+
+- (BOOL)startCMMotionWithInterval:(NSTimeInterval)interval {
+    if(LC32CMMotionAccelerometerDisabled() ||
+       LC32ForceSyntheticAccelerometer()) {
+        return NO;
+    }
+    Class mmClass = LC32ResolveCMMotionManagerClass();
+    if(!mmClass) return NO;
+
+    id manager = [[mmClass alloc] init];
+    if(!manager) return NO;
+
+    SEL availSel = sel_registerName("isAccelerometerAvailable");
+    SEL setIntervalSel = sel_registerName("setAccelerometerUpdateInterval:");
+    SEL startSel = sel_registerName("startAccelerometerUpdatesToQueue:withHandler:");
+    SEL stopSel = sel_registerName("stopAccelerometerUpdates");
+    if(![manager respondsToSelector:availSel] ||
+       ![manager respondsToSelector:setIntervalSel] ||
+       ![manager respondsToSelector:startSel] ||
+       ![manager respondsToSelector:stopSel]) {
+        return NO;
+    }
+    if(!((BOOL (*)(id, SEL))objc_msgSend)(manager, availSel)) {
+        return NO;
+    }
+
+    ((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(
+        manager, setIntervalSel, interval);
+    NSOperationQueue *queue = [[NSOperationQueue alloc] init];
+    queue.maxConcurrentOperationCount = 1;
+    queue.name = @"LC32UIAccelerometerCMMotion";
+
+    __weak typeof(self) weakSelf = self;
+    void (^handler)(id, NSError *) = ^(id data, NSError *error) {
+        if(!data || error) return;
+        double x = 0.0;
+        double y = -1.0;
+        double z = 0.0;
+        static uint64_t accelHostSel __attribute__((aligned(8)));
+        const uint64_t hostSel = LC32CachedHostSelector(
+            &accelHostSel, @selector(acceleration), YES);
+        const uint64_t hostData = [data host_self];
+        if(hostData && hostSel) {
+            LC32CMAcceleration accel = {0.0, 0.0, 0.0};
+            LC32InvokeHostSelector(
+                hostData, hostSel, &accel, sizeof(accel), (uint64_t)0);
+            x = accel.x;
+            y = accel.y;
+            z = accel.z;
+        }
+        NSTimeInterval timestamp = CFAbsoluteTimeGetCurrent();
+        SEL tsSel = sel_registerName("timestamp");
+        if([data respondsToSelector:tsSel]) {
+            timestamp = ((NSTimeInterval (*)(id, SEL))objc_msgSend)(
+                data, tsSel);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if(!strongSelf) return;
+            [strongSelf dispatchSampleX:x y:y z:z timestamp:timestamp];
+        });
+    };
+
+    self.motionManager = manager;
+    self.motionQueue = queue;
+    ((void (*)(id, SEL, id, id))objc_msgSend)(
+        manager, startSel, queue, handler);
+    return YES;
 }
 
 - (void)rescheduleTimer {
@@ -1698,6 +1941,9 @@ static void LC32UIApplicationTerminate(id self, SEL _cmd) {
         if(interval <= 0.0) interval = 1.0 / 30.0;
         if(interval < 0.01) interval = 0.01;
         if(interval > 1.0) interval = 1.0;
+        if([self startCMMotionWithInterval:interval]) {
+            return;
+        }
         NSTimer *timer = [NSTimer timerWithTimeInterval:interval
                                                  target:self
                                                selector:@selector(fireTick:)
@@ -1715,15 +1961,6 @@ static void LC32UIApplicationTerminate(id self, SEL _cmd) {
 
 - (void)fireTick:(NSTimer *)timer {
     (void)timer;
-    id delegate = self.delegate;
-    id owner = self.owner;
-    if(!delegate || !owner) {
-        [self stopTimer];
-        return;
-    }
-    SEL callback = sel_registerName("accelerometer:didAccelerate:");
-    if(![delegate respondsToSelector:callback]) return;
-
     double gx = 0.0;
     double gy = -1.0;
     double gz = 0.0;
@@ -1751,13 +1988,8 @@ static void LC32UIApplicationTerminate(id self, SEL _cmd) {
             break;
     }
 
-    LC32SyntheticAcceleration *sample = [[LC32SyntheticAcceleration alloc] init];
-    sample.timestamp = CFAbsoluteTimeGetCurrent();
-    sample.x = gx;
-    sample.y = gy;
-    sample.z = gz;
-    ((void (*)(id, SEL, id, id))objc_msgSend)(
-        delegate, callback, owner, sample);
+    [self dispatchSampleX:gx y:gy z:gz
+                timestamp:CFAbsoluteTimeGetCurrent()];
 }
 
 @end

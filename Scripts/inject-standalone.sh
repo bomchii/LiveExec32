@@ -104,6 +104,22 @@ ipa_app() {
         fail "IPA must contain exactly one app directory directly under Payload"
     printf '%s\n' "${apps[0]}"
 }
+bundle_is_armv7_only() {
+    local bundle=$1
+    local plist="$bundle/Info.plist"
+    local exec_name exec_path archs
+    [[ -f "$plist" && ! -L "$plist" ]] || return 1
+    exec_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist" 2>/dev/null) || return 1
+    [[ -n "$exec_name" ]] || return 1
+    exec_path="$bundle/$exec_name"
+    [[ -f "$exec_path" && ! -L "$exec_path" ]] || return 1
+    archs=$(xcrun lipo -archs "$exec_path" 2>/dev/null) || return 1
+    case " $archs " in
+        *" arm64 "*|*" arm64e "*) return 1 ;;
+        *" armv7 "*|*" armv7s "*|*" armv6 "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 game=$input
 runtime=$runtime_input
 if [[ $format == ipa ]]; then
@@ -143,6 +159,22 @@ if [[ $format == app ]]; then
     mkdir "$staged"
     rsync -aH "$game/" "$staged/"
 fi
+
+# Strip unusable armv7-only app extensions and Watch apps so re-signing and
+# installd do not reject the standalone bundle.
+for bundle in "$staged/PlugIns/"*.appex "$staged/Watch/"*.app; do
+    if bundle_is_armv7_only "$bundle"; then
+        echo "inject-standalone: stripping armv7-only bundle: ${bundle#"$staged/"}"
+        rm -rf -- "$bundle"
+    fi
+done
+# Warn about any embedded game frameworks that only carry ARM32 slices.
+for fw in "$staged/Frameworks/"*.framework; do
+    if bundle_is_armv7_only "$fw"; then
+        echo "inject-standalone: warning: embedded framework is armv7-only: ${fw#"$staged/"}" >&2
+    fi
+done
+
 "$work/inject" "$staged" "$runtime"
 mkdir -p "$staged/Frameworks"
 rsync -aH "$runtime/Frameworks/" "$staged/Frameworks/"
@@ -166,3 +198,4 @@ mv -n -- "$staged" "$output"
 echo "Prepared: $output"
 [[ -z "$backup" ]] || echo "Original backup: $backup"
 echo "Re-sign the complete bundle and provide JIT before launching on a compatible iOS version."
+echo "Note: free Apple ID signing strips com.apple.developer.kernel.increased-memory-limit; if heavy games Jetsam-crash, try LC32_MEMORY_LIMIT_MB=512."

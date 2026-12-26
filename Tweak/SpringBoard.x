@@ -6,7 +6,9 @@ BOOL LC32HandleShortcut(SBSApplicationShortcutItem *item, SBIconView *iconView) 
     if (![item.type isEqualToString:kLC32ShareLogShortcutItemType]) {
         return NO;
     }
-    NSArray *activityItems = @[[NSURL fileURLWithPath:item.userInfo[@"URL"]]];
+    NSString *path = item.userInfo[@"URL"];
+    if (![path isKindOfClass:NSString.class] || !path.length) return NO;
+    NSArray *activityItems = @[[NSURL fileURLWithPath:path]];
     UIActivityViewController *activityVC = [[UIActivityViewController alloc] initWithActivityItems:activityItems applicationActivities:nil];
     if (activityVC.popoverPresentationController) {
         activityVC.popoverPresentationController.sourceView = iconView;
@@ -31,7 +33,7 @@ BOOL LC32HandleShortcut(SBSApplicationShortcutItem *item, SBIconView *iconView) 
     shareLogItem.type = kLC32ShareLogShortcutItemType;
     shareLogItem.bundleIdentifierToLaunch = nil;
     shareLogItem.userInfo = @{@"URL": logURL.path};
-    return [orig arrayByAddingObject:shareLogItem];
+    return [(orig ?: @[]) arrayByAddingObject:shareLogItem];
 }
 
 + (void)activateShortcut:(SBSApplicationShortcutItem *)item withBundleIdentifier:(NSString *)bundleID forIconView:(SBIconView *)iconView {

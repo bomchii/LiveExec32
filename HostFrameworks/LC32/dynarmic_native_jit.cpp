@@ -2231,9 +2231,14 @@ u32 GuestBsdthreadCreate(
         };
         pthread_attr_t attr;
         const bool attrInitialized = pthread_attr_init(&attr) == 0;
+        static const bool priorityPropagationEnabled = []() {
+            const char *value = getenv("LC32_GUEST_THREAD_PRIORITY");
+            return !value || strcmp(value, "0") != 0;
+        }();
         const bool highPriority =
+            priorityPropagationEnabled &&
             (flags & PTHREAD_START_SETSCHED) != 0 &&
-            (flags & 0xFFu) > 31u;
+            (flags & 0xFFFFu) > 31u;
         if (attrInitialized && highPriority) {
             (void)pthread_attr_set_qos_class_np(
                 &attr, QOS_CLASS_USER_INTERACTIVE, 0);

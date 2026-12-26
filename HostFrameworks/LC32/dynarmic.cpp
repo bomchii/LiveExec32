@@ -161,8 +161,34 @@ void RetireMemoryBacking(
     ReclaimRetiredMemoryBackingsLocked();
 }
 
+void LC32QueryRetiredGuestMemoryStats(
+        uint64_t *count, uint64_t *bytes) {
+    std::lock_guard<std::mutex> lock(guestVmEpochMutex);
+    uint64_t total = 0;
+    for (const RetiredMemoryBacking &retired : retiredMemoryBackings) {
+        if (retired.backing != nullptr) {
+            total += retired.backing->size;
+        }
+    }
+    if (count != nullptr) {
+        *count = static_cast<uint64_t>(retiredMemoryBackings.size());
+    }
+    if (bytes != nullptr) {
+        *bytes = total;
+    }
+}
+
 static thread_local GuestVmEpochParticipant *
     activeGuestVmEpochParticipant = nullptr;
+
+bool LC32CurrentThreadInGuestVmEpoch() {
+    GuestVmEpochParticipant *participant = activeGuestVmEpochParticipant;
+    if (participant == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(guestVmEpochMutex);
+    return participant->registered && participant->activeDepth != 0;
+}
 
 GuestVmEpochGuard::GuestVmEpochGuard(
         GuestVmEpochParticipant *participant)

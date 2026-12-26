@@ -193,6 +193,63 @@ BOOL LC32TrustExpiredCertsEnabled() {
     return LC32EnvFlagEnabled("LC32_TRUST_EXPIRED_CERTS");
 }
 
+uint64_t LC32MaxGuestDiskFreeBytes() {
+    constexpr uint64_t kDefaultMaxBytes = 0x7fffffffULL;
+    const char *env = getenv("LC32_DISK_FREE_MB");
+    if(env && env[0]) {
+        errno = 0;
+        char *end = nullptr;
+        const unsigned long long mb = strtoull(env, &end, 10);
+        if(errno == 0 && end != env && *end == '\0' && mb > 0) {
+            const uint64_t maxMB = kDefaultMaxBytes / (1024ULL * 1024ULL);
+            const uint64_t clampedMB = mb > maxMB ? maxMB : static_cast<uint64_t>(mb);
+            return clampedMB * 1024ULL * 1024ULL;
+        }
+    }
+    return kDefaultMaxBytes;
+}
+
+NSDictionary<NSFileAttributeKey, id> *LC32ClampFileSystemAttributes(
+        NSDictionary<NSFileAttributeKey, id> *attrs) {
+    if(!attrs) return nil;
+    constexpr uint64_t kMaxTotalBytes = 0x7fffffffULL;
+    const uint64_t freeCap = LC32MaxGuestDiskFreeBytes();
+    NSNumber *totalObj = attrs[NSFileSystemSize];
+    NSNumber *freeObj = attrs[NSFileSystemFreeSize];
+    uint64_t total = totalObj ? [totalObj unsignedLongLongValue] : 0;
+    uint64_t freeSize = freeObj ? [freeObj unsignedLongLongValue] : 0;
+    BOOL changed = NO;
+    if(totalObj && total > kMaxTotalBytes) {
+        total = kMaxTotalBytes;
+        changed = YES;
+    }
+    if(freeObj && freeSize > freeCap) {
+        freeSize = freeCap;
+        changed = YES;
+    }
+    if(totalObj && freeObj && freeSize > total) {
+        freeSize = total;
+        changed = YES;
+    }
+    if(!changed) return attrs;
+    NSMutableDictionary<NSFileAttributeKey, id> *copy =
+        [[attrs mutableCopy] autorelease];
+    if(totalObj) copy[NSFileSystemSize] = @(total);
+    if(freeObj) copy[NSFileSystemFreeSize] = @(freeSize);
+    return copy;
+}
+
+BOOL LC32IsVolumeAvailableCapacityKey(NSURLResourceKey key) {
+    if(!key) return NO;
+    return [key isEqualToString:NSURLVolumeAvailableCapacityKey] ||
+           [key isEqualToString:@"NSURLVolumeAvailableCapacityForImportantUsageKey"];
+}
+
+BOOL LC32IsVolumeTotalCapacityKey(NSURLResourceKey key) {
+    if(!key) return NO;
+    return [key isEqualToString:NSURLVolumeTotalCapacityKey];
+}
+
 BOOL LC32IsLoopbackHost(NSString *host) {
     if(!host || host.length == 0) return NO;
     NSString *lower = host.lowercaseString;
@@ -497,8 +554,10 @@ Class LC32LookupLegacyUnarchiverAlias(NSString *codedName) {
 
 - (NSDictionary<NSFileAttributeKey, id> *)lc32_attributesOfFileSystemForPath:(NSString *)path error:(NSError **)error {
     const SEL selector = @selector(attributesOfFileSystemForPath:error:);
-    return ((NSDictionary<NSFileAttributeKey, id> *(*)(id, SEL, NSString *, NSError **))LC32NativeHostMethod(self, selector))(
-        self, selector, LC32TranslateGuestFileManagerPath(path), error);
+    NSDictionary<NSFileAttributeKey, id> *attrs =
+        ((NSDictionary<NSFileAttributeKey, id> *(*)(id, SEL, NSString *, NSError **))LC32NativeHostMethod(self, selector))(
+            self, selector, LC32TranslateGuestFileManagerPath(path), error);
+    return LC32ClampFileSystemAttributes(attrs);
 }
 
 - (NSArray<NSString *> *)lc32_contentsOfDirectoryAtPath:(NSString *)path error:(NSError **)error {
@@ -1319,6 +1378,124 @@ static id LC32CoreDataAddPersistentStoreHook(id self, SEL _cmd, NSString *storeT
     if(!LC32ShouldSubstituteMissingArchivedClass(codedName)) return nil;
     LC32LogMissingArchivedClassOnce(codedName);
     return [LC32MissingArchivedObject class];
+}
+
+@end
+
+@interface NSURL (LC32GuestDiskSpaceClamp)
+- (BOOL)lc32_getResourceValue:(out id *)value forKey:(NSURLResourceKey)key error:(out NSError **)error;
+- (NSDictionary<NSURLResourceKey, id> *)lc32_resourceValuesForKeys:(NSArray<NSURLResourceKey> *)keys error:(NSError **)error;
+@end
+
+@implementation NSURL (LC32GuestDiskSpaceClamp)
+
++ (void)load {
+    LC32RegisterHostSelectorHook(
+        self, @selector(getResourceValue:forKey:error:),
+        {@selector(lc32_getResourceValue:forKey:error:), nullptr});
+    LC32RegisterHostSelectorHook(
+        self, @selector(resourceValuesForKeys:error:),
+        {@selector(lc32_resourceValuesForKeys:error:), nullptr});
+}
+
+- (BOOL)lc32_getResourceValue:(out id *)value forKey:(NSURLResourceKey)key error:(out NSError **)error {
+    const SEL selector = @selector(getResourceValue:forKey:error:);
+    const BOOL ok = ((BOOL (*)(id, SEL, id *, NSURLResourceKey, NSError **))LC32NativeHostMethod(
+        self, selector))(self, selector, value, key, error);
+    if(ok && value && *value && [*value isKindOfClass:[NSNumber class]]) {
+        if(LC32IsVolumeAvailableCapacityKey(key)) {
+            const uint64_t cap = LC32MaxGuestDiskFreeBytes();
+            const uint64_t raw = [*value unsignedLongLongValue];
+            if(raw > cap) {
+                *value = @(cap);
+            }
+        } else if(LC32IsVolumeTotalCapacityKey(key)) {
+            constexpr uint64_t kMaxTotalBytes = 0x7fffffffULL;
+            const uint64_t raw = [*value unsignedLongLongValue];
+            if(raw > kMaxTotalBytes) {
+                *value = @(kMaxTotalBytes);
+            }
+        }
+    }
+    return ok;
+}
+
+- (NSDictionary<NSURLResourceKey, id> *)lc32_resourceValuesForKeys:(NSArray<NSURLResourceKey> *)keys error:(NSError **)error {
+    const SEL selector = @selector(resourceValuesForKeys:error:);
+    NSDictionary<NSURLResourceKey, id> *values =
+        ((NSDictionary<NSURLResourceKey, id> *(*)(id, SEL, NSArray<NSURLResourceKey> *, NSError **))LC32NativeHostMethod(
+            self, selector))(self, selector, keys, error);
+    if(!values || values.count == 0) return values;
+    constexpr uint64_t kMaxTotalBytes = 0x7fffffffULL;
+    const uint64_t freeCap = LC32MaxGuestDiskFreeBytes();
+    NSMutableDictionary<NSURLResourceKey, id> *copy = nil;
+    NSNumber *totalObj = values[NSURLVolumeTotalCapacityKey];
+    uint64_t clampedTotal = 0;
+    BOOL hasTotal = totalObj && [totalObj isKindOfClass:[NSNumber class]];
+    if(hasTotal) {
+        const uint64_t rawTotal = [totalObj unsignedLongLongValue];
+        clampedTotal = rawTotal > kMaxTotalBytes ? kMaxTotalBytes : rawTotal;
+        if(clampedTotal != rawTotal) {
+            copy = [[values mutableCopy] autorelease];
+            copy[NSURLVolumeTotalCapacityKey] = @(clampedTotal);
+        }
+    }
+    for(NSURLResourceKey key in values) {
+        if(!LC32IsVolumeAvailableCapacityKey(key)) continue;
+        id obj = values[key];
+        if(![obj isKindOfClass:[NSNumber class]]) continue;
+        const uint64_t rawFree = [obj unsignedLongLongValue];
+        uint64_t clampedFree = rawFree > freeCap ? freeCap : rawFree;
+        if(hasTotal && clampedFree > clampedTotal) {
+            clampedFree = clampedTotal;
+        }
+        if(clampedFree != rawFree) {
+            if(!copy) copy = [[values mutableCopy] autorelease];
+            copy[key] = @(clampedFree);
+        }
+    }
+    return copy ? copy : values;
+}
+
+@end
+
+@interface NSDate (LC32FakeDate)
++ (NSTimeInterval)lc32_timeIntervalSinceReferenceDate;
++ (instancetype)lc32_date;
+@end
+
+extern "C" int64_t LC32FakeDateOffsetSeconds(void);
+
+@implementation NSDate (LC32FakeDate)
+
++ (void)load {
+    LC32RegisterHostSelectorHook(
+        object_getClass(self), @selector(timeIntervalSinceReferenceDate),
+        {@selector(lc32_timeIntervalSinceReferenceDate), nullptr});
+    LC32RegisterHostSelectorHook(
+        object_getClass(self), @selector(date),
+        {@selector(lc32_date), nullptr});
+}
+
++ (NSTimeInterval)lc32_timeIntervalSinceReferenceDate {
+    const SEL selector = @selector(timeIntervalSinceReferenceDate);
+    const NSTimeInterval native =
+        ((NSTimeInterval (*)(id, SEL))LC32NativeHostMethod(
+            self, selector))(self, selector);
+    const int64_t offset = LC32FakeDateOffsetSeconds();
+    return offset != 0 ? native + static_cast<NSTimeInterval>(offset) : native;
+}
+
++ (instancetype)lc32_date {
+    const SEL selector = @selector(date);
+    NSDate *native =
+        ((NSDate *(*)(id, SEL))LC32NativeHostMethod(
+            self, selector))(self, selector);
+    const int64_t offset = LC32FakeDateOffsetSeconds();
+    if(offset != 0 && native) {
+        return [native dateByAddingTimeInterval:static_cast<NSTimeInterval>(offset)];
+    }
+    return native;
 }
 
 @end

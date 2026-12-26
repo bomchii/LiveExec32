@@ -38,8 +38,8 @@ static void LC32LogBuildAndDeviceInfo(void) {
 }
 
 __attribute__((constructor)) void logToFileIfNeeded() {
-    // Don't log in CLI
-    if(getppid() != 1) return;
+    // Don't log in CLI (but still log under StikDebug/LLDB/Xcode inside LiveContainer)
+    if(getppid() != 1 && !getenv("LC_HOME_PATH")) return;
 
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *home = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask]

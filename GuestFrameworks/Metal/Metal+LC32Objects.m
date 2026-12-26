@@ -715,10 +715,7 @@ destinationBytesPerImage:(NSUInteger)bytesPerImage {
  * unmapped or overwritten, so LC32MTLBuffer caches stay valid without the host
  * ever writing into guest heap objects.
  */
-/* Epoch 0 disables the guest-side cached contents pointer fast path until
- * dynarmic_core exposes Dynarmic_register_direct_mapping_epoch_addr; every
- * -[MTLBuffer contents] revalidates on the host via LC32MetalOpBufferContents. */
-static uint32_t gLC32DirectMappingEpoch = 0;
+static uint32_t gLC32DirectMappingEpoch = 1;
 static pthread_mutex_t gLC32BufferContentsCacheMutex = PTHREAD_MUTEX_INITIALIZER;
 
 @interface LC32MTLBuffer : LC32MTLObject <MTLBuffer> {

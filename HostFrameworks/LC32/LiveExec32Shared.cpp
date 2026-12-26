@@ -44,6 +44,7 @@
 #include "jit_launch.h"
 #include "jit_translations.h"
 #include "../../include/LC32JBRoot.h"
+#include "../../include/LC32BuiltinGameSettings.h"
 
 extern "C" void LC32ConfigureLegacyAppTransportSecurity(
     uint32_t guestSDKVersion);
@@ -550,7 +551,7 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
     
     uintptr_t cur = (uintptr_t)header + sizeof(mach_header);
     load_command *lc;
-    int firstIndex = 0;
+    bool recordedFirstSegment = false;
     u32 firstSegmentVMAddr = 0;
     bool foundHeaderSegment = false;
     u32 headerSegmentGuestAddress = 0;
@@ -584,7 +585,6 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
                     "invalid LC_SEGMENT command");
             }
             if(!strncmp(segment.segname, "__PAGEZERO", 10)) {
-                firstIndex = 1;
                 continue;
             }
             if(segment.vmsize > segment.filesize) {
@@ -593,7 +593,7 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
                     segment.vmsize, fileMappingSize);
                 //abort();
             }
-            if (i == firstIndex && segment.vmaddr >= 0x10000000) {
+            if (!recordedFirstSegment && segment.vmaddr >= 0x10000000) {
                 target = 0;
             }
             const uint64_t guestSegmentAddress64 =
@@ -644,6 +644,15 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
                     LC32MapFileFailure(path,
                         "could not map LC_SEGMENT file data");
                 }
+                if(fileMappingSize > segment.filesize) {
+                    // Zero the partial tail page so trailing file / next FAT
+                    // slice bytes are never leaked into guest memory.
+                    const u32 tailOffset = segment.filesize;
+                    const u32 tailLen = fileMappingSize - segment.filesize;
+                    std::vector<char> zeros(tailLen, 0);
+                    (void)Dynarmic_mem_1write(
+                        mappedAddr + tailOffset, tailLen, zeros.data());
+                }
             }
 
             const u32 zeroFillSize =
@@ -663,11 +672,15 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
                 }
             }
 
-            if (i == firstIndex) {
+            if (!recordedFirstSegment) {
+                recordedFirstSegment = true;
                 guestMappings[guestMappingLen].start = mappedAddr;
                 guestMappings[guestMappingLen].end =
                     static_cast<u32>(guestSegmentEnd);
                 firstSegmentVMAddr = segment.vmaddr;
+            } else if (guestSegmentEnd > guestMappings[guestMappingLen].end) {
+                guestMappings[guestMappingLen].end =
+                    static_cast<u32>(guestSegmentEnd);
             }
         } else if (lc->cmd == LC_UNIXTHREAD) {
             arm_thread_state_t state = {};
@@ -1160,14 +1173,15 @@ static void LC32RegisterMemoryPressureListener() {
         fprintf(stderr,
             "LC32: host memory pressure event (0x%lx); notifying guest\n",
             pressure);
-        CFNotificationCenterPostNotification(
-            CFNotificationCenterGetLocalCenter(),
-            CFSTR("UIApplicationDidReceiveMemoryWarningNotification"),
-            nullptr, nullptr, true);
         using NotifyFn = void (*)(void);
         if (auto notifyHook = reinterpret_cast<NotifyFn>(
                 dlsym(RTLD_DEFAULT, "LC32NotifyGuestMemoryWarning"))) {
             notifyHook();
+        } else {
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetLocalCenter(),
+                CFSTR("UIApplicationDidReceiveMemoryWarningNotification"),
+                nullptr, nullptr, true);
         }
     });
     dispatch_resume(memoryPressureSource);
@@ -1788,6 +1802,15 @@ static void LC32ApplyBuiltInBundleQuirks(const std::string &bundleID) {
             applyQuirk(kv.key, kv.value);
         }
     }
+    for (unsigned i = 0;
+            i < sizeof(LC32BuiltinGameSettings) /
+                sizeof(LC32BuiltinGameSettings[0]);
+            ++i) {
+        if (equalsIgnoreCase(LC32BuiltinGameSettings[i].bundleIdentifier)) {
+            applyQuirk(LC32BuiltinGameSettings[i].key,
+                       LC32BuiltinGameSettings[i].value);
+        }
+    }
 }
 
 int LC32RunGuest(int argc, char* argv[], char* envp[]) {
@@ -2116,10 +2139,25 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     sharedHandle.ucb->MemoryWrite32(commpage + 0x38, memoryLimitBytes); // max memory size
     // _COMM_PAGE_TIME_DATA_START (+0x40) stays zeroed from MAP_ANONYMOUS
     // (nt_generation=0, gtod_generation=0) so libc falls back safely.
-    const uint32_t approxTime = static_cast<uint32_t>(time(nullptr));
+    const int64_t approxEpoch =
+        static_cast<int64_t>(time(nullptr)) + LC32FakeDateOffsetSeconds();
+    const uint32_t approxTime = static_cast<uint32_t>(
+        approxEpoch > 0 ? approxEpoch : 0);
     sharedHandle.ucb->MemoryWrite32(commpage + 0x80, approxTime); // _COMM_PAGE_APPROX_TIME
     sharedHandle.ucb->MemoryWrite32(commpage + 0x84, 0);          // zero upper word (no overlap with +0x88)
     sharedHandle.ucb->MemoryWrite8(commpage + 0x88, 0);           // _COMM_PAGE_APPROX_TIME_SUPPORTED = 0
+
+    using AvailMemFn = size_t (*)(void);
+    if (auto availMem = reinterpret_cast<AvailMemFn>(
+            dlsym(RTLD_DEFAULT, "os_proc_available_memory"))) {
+        const size_t availBytes = availMem();
+        constexpr size_t kWarnBytes = 1536ULL * 1024ULL * 1024ULL;
+        if (availBytes > 0 && availBytes < kWarnBytes) {
+            fprintf(stderr,
+                "LC32: low available memory (%.0f MiB); consider LC32_MEMORY_LIMIT_MB=512 if heavy apps Jetsam-crash\n",
+                static_cast<double>(availBytes) / (1024.0 * 1024.0));
+        }
+    }
     
     // allocate stack guards and stack buffer for dyld
     constexpr u32 InvalidGuestMapping = static_cast<u32>(-1);
@@ -2196,8 +2234,38 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
             "LC32_BYPASS_ASSERT_QUEUE",
             "LC32_FOV_SCALE",
             "LC32_SUBPIXEL_OFFSET",
-            "LC32_ZERO_STACK_AFTER_HOST_CALL" }) {
+            "LC32_ZERO_STACK_AFTER_HOST_CALL",
+            "LC32_GAMECENTER_LOCAL_AUTH",
+            "LC32_STOREKIT_OFFLINE",
+            "LC32_STOREKIT_UNLOCK_ALL",
+            "LC32_ACCEL_ROTATION",
+            "LC32_ACCEL_CMMOTION",
+            "LC32_TILT_FROM_GAMEPAD",
+            "LC32_GKSESSION_LAN",
+            "LC32_GKSESSION_PORT",
+            "LC32_GKSESSION_LOOPBACK",
+            "LC32_FORCE_POSIX_LOCALE",
+            "LC32_FAKE_DATE",
+            "LC32_REBASE_MONOTONIC_TIME",
+            "LC32_TIME_SCALE",
+            "LC32_CODE_FIXES",
+            "LC32_GL_ZERO_COPY",
+            "LC32_MAX_GL_TEXTURE_SIZE",
+            "LC32_LEGACY_GL_EXTENSIONS",
+            "LC32_DEFER_SYSTEM_GESTURES",
+            "LC32_FILTER_STATIONARY_TOUCHES",
+            "LC32_DISK_FREE_MB",
+            "LC32_LOCAL_PASTEBOARD",
+            "LC32_METAL",
+            "LC32_JIT_TRANSLATIONS" }) {
         forwardHostVarToGuest(name);
+    }
+    if (const char *posixLocale = getenv("LC32_FORCE_POSIX_LOCALE")) {
+        if (posixLocale[0] != '\0' && strcmp(posixLocale, "0") != 0 &&
+                strcasecmp(posixLocale, "false") != 0 &&
+                strcasecmp(posixLocale, "no") != 0) {
+            guestEnvironmentSelection.values.emplace("LC_NUMERIC", "C");
+        }
     }
 
     std::vector<std::string> overriddenGuestEnvironmentNames;

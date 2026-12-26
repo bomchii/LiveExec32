@@ -282,6 +282,7 @@ Twitter_FILES = $(filter-out \
 
 # TCC-safe and removed legacy frameworks implemented as guest-only shims.
 CoreBluetooth_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/CoreBluetooth/CBManager.m \
   $(GENERATED_FRAMEWORKS_ROOT)/CoreBluetooth/CBCentralManager.m \
   $(GENERATED_FRAMEWORKS_ROOT)/CoreBluetooth/CBPeripheralManager.m, \
   $(call framework_sources,CoreBluetooth))
@@ -339,7 +340,8 @@ Contacts_FILES = $(filter-out \
 CoreMotion_FILES = $(filter-out \
   $(GENERATED_FRAMEWORKS_ROOT)/CoreMotion/CMPedometer.m \
   $(GENERATED_FRAMEWORKS_ROOT)/CoreMotion/CMMotionActivityManager.m \
-  $(GENERATED_FRAMEWORKS_ROOT)/CoreMotion/CMStepCounter.m, \
+  $(GENERATED_FRAMEWORKS_ROOT)/CoreMotion/CMStepCounter.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/CoreMotion/CMAltimeter.m, \
   $(call framework_sources,CoreMotion))
 
 MultipeerConnectivity_FILES = $(filter-out \
@@ -349,7 +351,9 @@ MultipeerConnectivity_FILES = $(filter-out \
   $(call framework_sources,MultipeerConnectivity))
 
 MediaPlayer_FILES = $(filter-out \
-  $(GENERATED_FRAMEWORKS_ROOT)/MediaPlayer/MPMediaLibrary.m, \
+  $(GENERATED_FRAMEWORKS_ROOT)/MediaPlayer/MPMediaLibrary.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/MediaPlayer/MPMediaQuery.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/MediaPlayer/MPMediaPickerController.m, \
   $(call framework_sources,MediaPlayer))
 
 MessageUI_FRAMEWORKS = LC32 UIKit Foundation
@@ -363,8 +367,35 @@ CoreLocation_FILES = $(filter-out \
   $(call framework_sources,CoreLocation))
 
 Photos_FILES = $(filter-out \
-  $(GENERATED_FRAMEWORKS_ROOT)/Photos/PHPhotoLibrary.m, \
+  $(GENERATED_FRAMEWORKS_ROOT)/Photos/PHPhotoLibrary.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/Photos/PHObject.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/Photos/PHCollection.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/Photos/PHAsset.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/Photos/PHAssetCollection.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/Photos/PHCollectionList.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/Photos/PHImageManager.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/Photos/PHCachingImageManager.m, \
   $(call framework_sources,Photos))
+
+HomeKit_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/HomeKit/HMHomeManager.m, \
+  $(call framework_sources,HomeKit))
+
+HealthKit_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/HealthKit/HKHealthStore.m, \
+  $(call framework_sources,HealthKit))
+
+Speech_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/Speech/SFSpeechRecognizer.m, \
+  $(call framework_sources,Speech))
+
+Intents_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/Intents/INPreferences.m, \
+  $(call framework_sources,Intents))
+
+Accounts_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/Accounts/ACAccountStore.m, \
+  $(call framework_sources,Accounts))
 
 # These SDK headers require ARC for weak Objective-C properties.
 MapKit_CFLAGS = -fobjc-arc

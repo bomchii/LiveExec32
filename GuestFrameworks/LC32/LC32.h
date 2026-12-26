@@ -106,6 +106,7 @@ uint32_t LC32UpdateHostMapping(uint32_t guest_object,
 // Host lifetime pins call this guest-only root release and use the return
 // value to decide whether a retiring weak-registry tombstone can be removed.
 uint32_t LC32ReleaseGuestLifetimePin(id guest_object);
+uint32_t LC32TryRetainGuestObject(id guest_object);
 
 // Returns an address pointing to either direct memory mapped to the guest, or copied in case its boundary exceeds a guest page
 // TODO: For now, this should be read-only. There is currently no mechanism to flush the copied buffer back
@@ -212,6 +213,26 @@ id LC32InvokeHostObjectSelector(uint64_t object, uint64_t selector, ...)
  * autorelease-pool entry pointing at a deallocated object.
  */
 #define LC32ReturnBorrowedGuestObject(object) (object)
+
+/*
+ * Keep a borrowed CF-typed result (CGColorRef, CGImageRef, ...) alive for as
+ * long as the guest object which returned it, keyed by `selector`.
+ *
+ * Native getters such as -[UIColor CGColor] and -[UIImage CGImage] return a
+ * CF object owned by the receiver; legacy apps store that pointer without
+ * retaining it while the receiver lives (often a singleton such as
+ * +[UIColor blackColor]). Tie the proxy to the receiver instead, as UIKit
+ * does. A later call replaces the kept result, so each (receiver, selector)
+ * pair holds at most one.
+ */
+id LC32KeepBorrowedResultWithOwner(id owner, SEL selector, id result)
+    NS_RETURNS_NOT_RETAINED;
+
+/*
+ * Convenience helper to anchor a borrowed CF object directly to an owning
+ * guest object's lifetime (e.g. Cut the Rope). Safe with nil arguments.
+ */
+CFTypeRef LC32AnchorBorrowedCFObject(id owner, CFTypeRef borrowed);
 
 // Mark a selector whose +0 Objective-C result must be converted to a guest
 // proxy atomically with its host invocation.

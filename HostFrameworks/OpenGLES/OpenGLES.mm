@@ -29,7 +29,10 @@
 #include <vector>
 
 #include "bridge.h"
+#include "lc32_profile.h"
 #include "../../GuestFrameworks/OpenGLES/LC32OpenGLESBridge.h"
+
+extern "C" uint32_t LC32GetGuestExecutableSDKVersion(void);
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -41,6 +44,9 @@
 - (BOOL)lc32_renderbufferStorage:(NSUInteger)target
                     fromDrawable:(id<EAGLDrawable>)drawable;
 - (BOOL)lc32_presentRenderbuffer:(NSUInteger)target;
+- (BOOL)renderbufferStorageEveryplay:(NSUInteger)target
+                        fromDrawable:(id<EAGLDrawable>)drawable;
+- (BOOL)presentRenderbufferEveryplay:(NSUInteger)target;
 @end
 
 @interface LC32EAGLContextStateLifetime : NSObject {
@@ -97,33 +103,83 @@ bool GuestRangeValid(uint32_t guestAddress, size_t byteCount) {
 }
 
 bool ReadCall(uint32_t guestAddress, LC32OpenGLESCall &call) {
+    constexpr uint32_t slotsOffset =
+        static_cast<uint32_t>(offsetof(LC32OpenGLESCall, slots));
+    static_assert(slotsOffset == 8, "unexpected LC32OpenGLESCall header size");
+    if(!guestAddress) {
+        SetBridgeError(GL_INVALID_OPERATION);
+        return false;
+    }
+
+    // Fast path: epoch-protected contiguous span lookup avoids mutex/copy overhead.
+    const uint8_t *hdrSpan = nullptr;
+    if(Dynarmic_direct_read_page_span(guestAddress, slotsOffset, &hdrSpan) &&
+       hdrSpan != nullptr) {
+        uint32_t version = 0;
+        uint32_t slotCount = 0;
+        memcpy(&version, hdrSpan, sizeof(version));
+        memcpy(&slotCount, hdrSpan + sizeof(version), sizeof(slotCount));
+        if(version != LC32OpenGLESABIVersion ||
+           slotCount > LC32OpenGLESMaxSlots) {
+            SetBridgeError(GL_INVALID_OPERATION);
+            return false;
+        }
+        const size_t byteCount = slotCount * sizeof(call.slots[0]);
+        if(byteCount == 0) {
+            call.version = version;
+            call.slotCount = 0;
+            return true;
+        }
+        const uint8_t *fullSpan = nullptr;
+        if(Dynarmic_direct_read_page_span(guestAddress, slotsOffset + byteCount,
+                                          &fullSpan) && fullSpan != nullptr) {
+            call.version = version;
+            call.slotCount = slotCount;
+            memcpy(call.slots, fullSpan + slotsOffset, byteCount);
+            return true;
+        }
+    }
+
     struct {
         uint32_t version;
         uint32_t slotCount;
     } header = {};
-    if(!guestAddress || !GuestRangeValid(guestAddress, sizeof(header)) ||
-       Dynarmic_mem_1read(guestAddress, sizeof(header),
-                          reinterpret_cast<char *>(&header)) != 0 ||
+    if(!GuestRangeValid(guestAddress, sizeof(header)) ||
+       !Dynarmic_read_guest_memory_checked(guestAddress, sizeof(header),
+                                           &header) ||
        header.version != LC32OpenGLESABIVersion ||
        header.slotCount > LC32OpenGLESMaxSlots) {
         SetBridgeError(GL_INVALID_OPERATION);
         return false;
     }
 
-    call = {};
     call.version = header.version;
     call.slotCount = header.slotCount;
     const size_t byteCount = header.slotCount * sizeof(call.slots[0]);
-    constexpr uint32_t slotsOffset =
-        static_cast<uint32_t>(offsetof(LC32OpenGLESCall, slots));
     if(byteCount &&
        (!GuestRangeValid(guestAddress, slotsOffset + byteCount) ||
-        Dynarmic_mem_1read(guestAddress + slotsOffset, byteCount,
-            reinterpret_cast<char *>(call.slots)) != 0)) {
+        !Dynarmic_read_guest_memory_checked(guestAddress + slotsOffset,
+                                            byteCount, call.slots))) {
         SetBridgeError(GL_INVALID_OPERATION);
         return false;
     }
     return true;
+}
+
+bool GLZeroCopyClientArraysEnabled() {
+    static const bool enabled = []() {
+        const char *env = getenv("LC32_GL_ZERO_COPY");
+        return !(env && strcmp(env, "0") == 0);
+    }();
+    return enabled;
+}
+
+const char *ContiguousGuestReadSpan(uint32_t guestAddress, size_t byteCount) {
+    const uint8_t *hostPtr = nullptr;
+    if(Dynarmic_direct_read_page_span(guestAddress, byteCount, &hostPtr)) {
+        return reinterpret_cast<const char *>(hostPtr);
+    }
+    return nullptr;
 }
 
 bool RequireSlots(const LC32OpenGLESCall &call, uint32_t count) {
@@ -2968,16 +3024,113 @@ bool ClientArrayByteCount(const ClientArrayDescriptor &descriptor,
     return true;
 }
 
+struct GLProfileSample {
+    uint64_t nativeTicks = 0;
+    uint64_t stagingSetupTicks = 0;
+    uint64_t stagingCopyTicks = 0;
+    uint64_t stagingGLStateTicks = 0;
+    uint64_t stagingBytes = 0;
+    uint64_t stagingCopiedBytes = 0;
+    uint32_t stagingArrays = 0;
+    uint32_t stagingZeroCopyArrays = 0;
+    bool nativeRecorded = false;
+    bool stagingRecorded = false;
+};
+
+constexpr uint32_t kProfileOpcodeCount = 512;
+std::atomic<uint64_t> profileOpObjects[kProfileOpcodeCount];
+
+struct ProfileOpTiming {
+    uint64_t calls = 0;
+    uint64_t totalTicks = 0;
+    uint64_t nativeCalls = 0;
+    uint64_t nativeDriverTicks = 0;
+};
+struct ProfileOpTimingAtomic {
+    std::atomic<uint64_t> calls{0};
+    std::atomic<uint64_t> totalTicks{0};
+    std::atomic<uint64_t> nativeCalls{0};
+    std::atomic<uint64_t> nativeDriverTicks{0};
+};
+struct ProfileStagingTotals {
+    uint64_t draws = 0;
+    uint64_t arrays = 0;
+    uint64_t zeroCopyArrays = 0;
+    uint64_t bytes = 0;
+    uint64_t copiedBytes = 0;
+    uint64_t setupTicks = 0;
+    uint64_t copyTicks = 0;
+    uint64_t glStateTicks = 0;
+};
+struct ProfileStagingTotalsAtomic {
+    std::atomic<uint64_t> draws{0};
+    std::atomic<uint64_t> arrays{0};
+    std::atomic<uint64_t> zeroCopyArrays{0};
+    std::atomic<uint64_t> bytes{0};
+    std::atomic<uint64_t> copiedBytes{0};
+    std::atomic<uint64_t> setupTicks{0};
+    std::atomic<uint64_t> copyTicks{0};
+    std::atomic<uint64_t> glStateTicks{0};
+};
+ProfileOpTimingAtomic profileOpTiming[kProfileOpcodeCount];
+ProfileStagingTotalsAtomic profileStagingTotals;
+
+// Shared-context program attribute cache invalidation tracking (e902ed7).
+struct ActiveProgramAttributeQuery {
+    uintptr_t sharegroupKey = 0;
+    GLuint program = 0;
+    bool invalidated = false;
+    ActiveProgramAttributeQuery *prev = nullptr;
+    ActiveProgramAttributeQuery *next = nullptr;
+};
+std::mutex programAttributeMutex;
+ActiveProgramAttributeQuery *activeProgramAttributeQueriesHead = nullptr;
+
+void ForgetProgramAttributes(GLuint program) {
+    const uintptr_t sharegroupKey = CurrentGLSharegroupKey();
+    std::lock_guard<std::mutex> lock(programAttributeMutex);
+    for(ActiveProgramAttributeQuery *query = activeProgramAttributeQueriesHead;
+        query; query = query->next) {
+        if(query->sharegroupKey == sharegroupKey && query->program == program) {
+            query->invalidated = true;
+        }
+    }
+}
+
+#define LC32_GL_TIME_NATIVE(stmt) do { \
+    if(__builtin_expect(profileSample != nullptr, 0)) { \
+        const uint64_t _glNatStart = mach_absolute_time(); \
+        stmt; \
+        const uint64_t _glNatEnd = mach_absolute_time(); \
+        profileSample->nativeTicks += _glNatEnd - _glNatStart; \
+        profileSample->nativeRecorded = true; \
+    } else { \
+        stmt; \
+    } \
+} while(0)
+
 struct StagedClientArray {
     ClientArrayDescriptor descriptor;
+    const void *directPointer = nullptr;
+    size_t byteCount = 0;
     std::vector<uint8_t> bytes;
 };
 
 bool StageClientArrays(size_t maximumIndex, size_t instanceCount,
-                       std::vector<StagedClientArray> &staged) {
+                       std::vector<StagedClientArray> &staged,
+                       GLProfileSample *profileSample = nullptr) {
+    const uint64_t t0 = profileSample ? mach_absolute_time() : 0;
     std::vector<ClientArrayDescriptor> descriptors = EnabledClientArrays();
     staged.clear();
     staged.reserve(descriptors.size());
+    const uint64_t t1 = profileSample ? mach_absolute_time() : 0;
+    if(profileSample) {
+        profileSample->stagingSetupTicks += t1 - t0;
+    }
+    const bool allowZeroCopy = GLZeroCopyClientArraysEnabled();
+    uint32_t zeroCopyCount = 0;
+    uint64_t totalBytes = 0;
+    uint64_t copiedBytes = 0;
     for(const ClientArrayDescriptor &descriptor : descriptors) {
         const size_t descriptorMaximum =
             descriptor.kind == ClientArrayKind::VertexAttrib &&
@@ -2987,15 +3140,30 @@ bool StageClientArrays(size_t maximumIndex, size_t instanceCount,
         size_t byteCount;
         if(!ClientArrayByteCount(descriptor, descriptorMaximum, byteCount))
             return false;
-        staged.push_back({descriptor, {}});
-        if(!ReadGuestBytes(descriptor.guestPointer, byteCount,
-                           staged.back().bytes)) {
-            return false;
+        StagedClientArray entry;
+        entry.descriptor = descriptor;
+        entry.byteCount = byteCount;
+        if(allowZeroCopy && byteCount) {
+            if(const char *span = ContiguousGuestReadSpan(
+                   descriptor.guestPointer, byteCount)) {
+                entry.directPointer = span;
+                ++zeroCopyCount;
+            }
         }
+        if(!entry.directPointer) {
+            if(!ReadGuestBytes(descriptor.guestPointer, byteCount,
+                               entry.bytes)) {
+                return false;
+            }
+            copiedBytes += byteCount;
+        }
+        totalBytes += byteCount;
+        staged.push_back(std::move(entry));
     }
 
     if(staged.empty()) return true;
 
+    const uint64_t t2 = profileSample ? mach_absolute_time() : 0;
     GLint savedBinding = 0;
     GLint savedClientActiveTexture = GL_TEXTURE0;
     bool changedClientActiveTexture = false;
@@ -3003,7 +3171,9 @@ bool StageClientArrays(size_t maximumIndex, size_t instanceCount,
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     for(const StagedClientArray &array : staged) {
         const ClientArrayDescriptor &descriptor = array.descriptor;
-        const GLvoid *pointer = array.bytes.data();
+        const GLvoid *pointer = array.directPointer
+            ? array.directPointer
+            : array.bytes.data();
         switch(descriptor.kind) {
             case ClientArrayKind::VertexAttrib:
                 if(descriptor.integer) {
@@ -3054,20 +3224,31 @@ bool StageClientArrays(size_t maximumIndex, size_t instanceCount,
     if(changedClientActiveTexture)
         glClientActiveTexture(savedClientActiveTexture);
     glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(savedBinding));
+    if(profileSample) {
+        const uint64_t t3 = mach_absolute_time();
+        profileSample->stagingCopyTicks += t2 - t1;
+        profileSample->stagingGLStateTicks += t3 - t2;
+        profileSample->stagingBytes += totalBytes;
+        profileSample->stagingCopiedBytes += copiedBytes;
+        profileSample->stagingArrays += static_cast<uint32_t>(staged.size());
+        profileSample->stagingZeroCopyArrays += zeroCopyCount;
+        profileSample->stagingRecorded = true;
+    }
     return true;
 }
 
 bool StageClientArrays(size_t maximumIndex,
-                       std::vector<StagedClientArray> &staged) {
-    return StageClientArrays(maximumIndex, 1, staged);
+                       std::vector<StagedClientArray> &staged,
+                       GLProfileSample *profileSample = nullptr) {
+    return StageClientArrays(maximumIndex, 1, staged, profileSample);
 }
 
-bool MaximumIndex(GLenum type, const std::vector<uint8_t> &indices,
-                  size_t &maximumIndex, bool &hasIndex) {
+bool MaximumIndexFromBytes(GLenum type, const uint8_t *data, size_t byteCount,
+                           size_t &maximumIndex, bool &hasIndex) {
     maximumIndex = 0;
     hasIndex = false;
     const size_t elementSize = IndexElementSize(type);
-    if(!elementSize || indices.size() % elementSize) return false;
+    if(!elementSize || byteCount % elementSize) return false;
     bool restartEnabled = false;
 #ifdef GL_PRIMITIVE_RESTART_FIXED_INDEX
     restartEnabled = CurrentContextIsES3() &&
@@ -3075,14 +3256,20 @@ bool MaximumIndex(GLenum type, const std::vector<uint8_t> &indices,
 #endif
     const uint32_t restartIndex = elementSize == 1 ? UINT8_MAX :
         elementSize == 2 ? UINT16_MAX : UINT32_MAX;
-    for(size_t offset = 0; offset < indices.size(); offset += elementSize) {
+    for(size_t offset = 0; offset < byteCount; offset += elementSize) {
         uint32_t index = 0;
-        memcpy(&index, indices.data() + offset, elementSize);
+        memcpy(&index, data + offset, elementSize);
         if(restartEnabled && index == restartIndex) continue;
         hasIndex = true;
         maximumIndex = std::max(maximumIndex, static_cast<size_t>(index));
     }
     return true;
+}
+
+bool MaximumIndex(GLenum type, const std::vector<uint8_t> &indices,
+                  size_t &maximumIndex, bool &hasIndex) {
+    return MaximumIndexFromBytes(type, indices.data(), indices.size(),
+        maximumIndex, hasIndex);
 }
 
 bool ReadCount(int32_t signedCount, size_t multiplier, size_t &count) {
@@ -4012,24 +4199,160 @@ std::vector<const char *> MissingAdvertisedExtensions() {
     return missing;
 }
 
+bool LegacyGLExtensionsEnabled() {
+    static const int overrideMode = []() -> int {
+        const char *env = getenv("LC32_LEGACY_GL_EXTENSIONS");
+        if(!env || env[0] == '\0') return -1;
+        if(strcmp(env, "1") == 0) return 1;
+        if(strcmp(env, "0") == 0) return 0;
+        return -1;
+    }();
+    if(overrideMode >= 0) return overrideMode == 1;
+    if(CurrentContextIsES1()) return true;
+    const uint32_t sdk = LC32GetGuestExecutableSDKVersion();
+    return sdk > 0 && sdk < 0x70000;
+}
+
+bool IsClassicPowerVRExtension(const std::string &ext) {
+    static const char *const kLegacyAllowlist[] = {
+        kPvrtcExtension,
+        kPvrtcSrgbExtension,
+        kEtc1Extension,
+        kPalettedExtension,
+        kLimitedNpotExtension,
+        kShadowSamplersExtension,
+        "GL_APPLE_color_buffer_packed_float",
+        "GL_APPLE_copy_texture_levels",
+        "GL_APPLE_framebuffer_multisample",
+        "GL_APPLE_rgb_422",
+        "GL_APPLE_sync",
+        "GL_APPLE_texture_format_BGRA8888",
+        "GL_APPLE_texture_max_level",
+        "GL_EXT_blend_minmax",
+        "GL_EXT_color_buffer_half_float",
+        "GL_EXT_debug_label",
+        "GL_EXT_debug_marker",
+        "GL_EXT_discard_framebuffer",
+        "GL_EXT_draw_instanced",
+        "GL_EXT_instanced_arrays",
+        "GL_EXT_map_buffer_range",
+        "GL_EXT_occlusion_query_boolean",
+        "GL_EXT_read_format_bgra",
+        "GL_EXT_separate_shader_objects",
+        "GL_EXT_shader_framebuffer_fetch",
+        "GL_EXT_shader_texture_lod",
+        "GL_EXT_sRGB",
+        "GL_EXT_texture_filter_anisotropic",
+        "GL_EXT_texture_lod_bias",
+        "GL_EXT_texture_rg",
+        "GL_EXT_texture_storage",
+        "GL_IMG_multisampled_render_to_texture",
+        "GL_IMG_read_format",
+        "GL_IMG_shader_binary",
+        "GL_IMG_texture_compression_pvrtc",
+        "GL_IMG_texture_env_enhanced_fixed_function",
+        "GL_IMG_user_clip_plane",
+        "GL_OES_blend_equation_separate",
+        "GL_OES_blend_func_separate",
+        "GL_OES_blend_subtract",
+        "GL_OES_compressed_ETC1_RGB8_texture",
+        "GL_OES_compressed_paletted_texture",
+        "GL_OES_depth24",
+        "GL_OES_depth_texture",
+        "GL_OES_draw_texture",
+        "GL_OES_element_index_uint",
+        "GL_OES_fbo_render_mipmap",
+        "GL_OES_framebuffer_object",
+        "GL_OES_mapbuffer",
+        "GL_OES_matrix_get",
+        "GL_OES_matrix_palette",
+        "GL_OES_packed_depth_stencil",
+        "GL_OES_point_size_array",
+        "GL_OES_point_sprite",
+        "GL_OES_read_format",
+        "GL_OES_rgb8_rgba8",
+        "GL_OES_standard_derivatives",
+        "GL_OES_stencil8",
+        "GL_OES_stencil_wrap",
+        "GL_OES_texture_cube_map",
+        "GL_OES_texture_env_crossbar",
+        "GL_OES_texture_float",
+        "GL_OES_texture_half_float",
+        "GL_OES_texture_half_float_linear",
+        "GL_OES_texture_mirrored_repeat",
+        "GL_OES_texture_npot",
+        "GL_OES_vertex_array_object",
+        "GL_OES_vertex_half_float",
+    };
+    for(const char *allowed : kLegacyAllowlist) {
+        if(ext == allowed) return true;
+    }
+    return false;
+}
+
 bool BuildAugmentedExtensionsString(std::string &out) {
     const GLubyte *raw = glGetString(GL_EXTENSIONS);
     if(!raw) return false;
-    out = reinterpret_cast<const char *>(raw);
+    std::string combined = reinterpret_cast<const char *>(raw);
     const char *const advertised[] = {
         kPvrtcExtension, kPvrtcSrgbExtension, kEtc1Extension,
         kPalettedExtension, kLimitedNpotExtension
     };
     for(const char *ext : advertised) {
-        if(!ExtensionListContains(out.c_str(), ext)) {
-            if(!out.empty() && out.back() != ' ') out.push_back(' ');
-            out.append(ext);
+        if(!ExtensionListContains(combined.c_str(), ext)) {
+            if(!combined.empty() && combined.back() != ' ') combined.push_back(' ');
+            combined.append(ext);
         }
     }
     if(!CurrentContextIsES1() &&
-       !ExtensionListContains(out.c_str(), kShadowSamplersExtension)) {
-        if(!out.empty() && out.back() != ' ') out.push_back(' ');
-        out.append(kShadowSamplersExtension);
+       !ExtensionListContains(combined.c_str(), kShadowSamplersExtension)) {
+        if(!combined.empty() && combined.back() != ' ') combined.push_back(' ');
+        combined.append(kShadowSamplersExtension);
+    }
+
+    if(!LegacyGLExtensionsEnabled()) {
+        out.swap(combined);
+        return true;
+    }
+
+    constexpr size_t kLegacyMaxBytes = 960u;
+    std::vector<std::string> emulated;
+    std::vector<std::string> other;
+    auto isEmulated = [](const std::string &ext) -> bool {
+        return ext == kPvrtcExtension || ext == kPvrtcSrgbExtension ||
+               ext == kEtc1Extension || ext == kPalettedExtension ||
+               ext == kLimitedNpotExtension ||
+               (!CurrentContextIsES1() && ext == kShadowSamplersExtension);
+    };
+    std::unordered_set<std::string> seen;
+    size_t pos = 0;
+    while(pos < combined.size()) {
+        while(pos < combined.size() && combined[pos] == ' ') ++pos;
+        const size_t start = pos;
+        while(pos < combined.size() && combined[pos] != ' ') ++pos;
+        if(pos == start) break;
+        std::string token = combined.substr(start, pos - start);
+        if(!seen.insert(token).second) continue;
+        if(isEmulated(token)) {
+            emulated.push_back(std::move(token));
+        } else if(IsClassicPowerVRExtension(token)) {
+            other.push_back(std::move(token));
+        }
+    }
+
+    out.clear();
+    // Always preserve emulated extensions first so the cap never drops them.
+    for(const std::string &ext : emulated) {
+        const size_t need = out.empty() ? ext.size() : ext.size() + 1;
+        if(out.size() + need > kLegacyMaxBytes) break;
+        if(!out.empty()) out.push_back(' ');
+        out.append(ext);
+    }
+    for(const std::string &ext : other) {
+        const size_t need = out.empty() ? ext.size() : ext.size() + 1;
+        if(out.size() + need > kLegacyMaxBytes) break;
+        if(!out.empty()) out.push_back(' ');
+        out.append(ext);
     }
     return true;
 }
@@ -4298,10 +4621,53 @@ GLboolean ConvertStateInt<GLboolean>(GLint value) {
     return value != 0 ? GL_TRUE : GL_FALSE;
 }
 
+GLint ConfiguredMaxGLTextureSize() {
+    static const GLint overrideValue = []() -> GLint {
+        const char *env = getenv("LC32_MAX_GL_TEXTURE_SIZE");
+        if(!env || env[0] == '\0') return -1;
+        if(strcmp(env, "host") == 0 || strcmp(env, "0") == 0) return 0;
+        char *end = nullptr;
+        const long parsed = strtol(env, &end, 10);
+        if(end == env || *end != '\0' || parsed < 64 || parsed > 65536)
+            return -1;
+        // Require power of 2.
+        if((parsed & (parsed - 1)) != 0) return -1;
+        return static_cast<GLint>(parsed);
+    }();
+    if(overrideValue >= 0) return overrideValue;
+    const uint32_t sdk = LC32GetGuestExecutableSDKVersion();
+    if(CurrentContextIsES1() || (sdk > 0 && sdk < 0x50000)) return 2048;
+    return 4096;
+}
+
 template<typename T>
 bool TryDispatchAugmentedStateGetter(const LC32OpenGLESCall &call) {
     if(call.slotCount != 2 || !EAGLContext.currentContext) return false;
     const GLenum pname = SlotU32(call, 0);
+    const GLint maxCap = ConfiguredMaxGLTextureSize();
+    if(maxCap > 0 &&
+       (pname == GL_MAX_TEXTURE_SIZE ||
+        pname == GL_MAX_RENDERBUFFER_SIZE ||
+        pname == GL_MAX_CUBE_MAP_TEXTURE_SIZE)) {
+        GLint value = 0;
+        glGetIntegerv(pname, &value);
+        if(value > maxCap) value = maxCap;
+        const T converted = ConvertStateInt<T>(value);
+        WriteGuestArray(SlotU32(call, 1), &converted, 1);
+        return true;
+    }
+    if(maxCap > 0 && pname == GL_MAX_VIEWPORT_DIMS) {
+        GLint dims[2] = {0, 0};
+        glGetIntegerv(GL_MAX_VIEWPORT_DIMS, dims);
+        if(dims[0] > maxCap) dims[0] = maxCap;
+        if(dims[1] > maxCap) dims[1] = maxCap;
+        const T converted[2] = {
+            ConvertStateInt<T>(dims[0]),
+            ConvertStateInt<T>(dims[1]),
+        };
+        WriteGuestArray(SlotU32(call, 1), converted, 2);
+        return true;
+    }
     if(pname == GL_NUM_SHADER_BINARY_FORMATS
 #ifdef GL_NUM_PROGRAM_BINARY_FORMATS
        || pname == GL_NUM_PROGRAM_BINARY_FORMATS
@@ -6337,10 +6703,236 @@ bool DeduplicateGlslExtensions(std::string &src) {
     return modified;
 }
 
+bool NormalizeGlslVersionDirective(std::string &src) {
+    size_t pos = 0;
+    bool modified = false;
+    while(pos < src.size()) {
+        size_t lineEnd = src.find('\n', pos);
+        if(lineEnd == std::string::npos) lineEnd = src.size();
+        size_t p = pos;
+        while(p < lineEnd && (src[p] == ' ' || src[p] == '\t')) ++p;
+        if(p < lineEnd && src[p] == '#') {
+            size_t d = p + 1;
+            while(d < lineEnd && (src[d] == ' ' || src[d] == '\t')) ++d;
+            if(src.compare(d, 7, "version") == 0 &&
+               (d + 7 >= lineEnd || IsGlslWhitespace(src[d + 7]))) {
+                size_t a = d + 7;
+                while(a < lineEnd && (src[a] == ' ' || src[a] == '\t')) ++a;
+                size_t numEnd = a;
+                while(numEnd < lineEnd && src[numEnd] >= '0' && src[numEnd] <= '9')
+                    ++numEnd;
+                const std::string verNum = src.substr(a, numEnd - a);
+                size_t restStart = numEnd;
+                while(restStart < lineEnd &&
+                      (src[restStart] == ' ' || src[restStart] == '\t'))
+                    ++restStart;
+                size_t restEnd = lineEnd;
+                while(restEnd > restStart &&
+                      (src[restEnd - 1] == ' ' || src[restEnd - 1] == '\t' ||
+                       src[restEnd - 1] == '\r'))
+                    --restEnd;
+                const std::string tail = src.substr(restStart, restEnd - restStart);
+                if((verNum == "100" && tail == "es") || verNum == "120") {
+                    const std::string replacement = "#version 100";
+                    src.replace(p, restEnd - p, replacement);
+                    modified = true;
+                    break;
+                }
+            }
+            break;
+        }
+        if(p < lineEnd) break;
+        pos = lineEnd + 1;
+    }
+    return modified;
+}
+
+bool ReconcileFragColorAndFragData(std::string &src) {
+    if(IsGlslES300OrHigher(src)) return false;
+    const bool hasFragColor = GlslContainsIdentifier(src, "gl_FragColor");
+    const bool hasFragData = GlslContainsIdentifier(src, "gl_FragData");
+    if(!hasFragData) return false;
+
+    // Scan for gl_FragData[N] indices outside preprocessor/strings.
+    bool usesNonZeroIndex = false;
+    std::vector<std::pair<size_t, size_t>> zeroRanges;
+    size_t pos = 0;
+    bool atLineStart = true;
+    while(pos < src.size()) {
+        const char ch = src[pos];
+        if(ch == '\n') { atLineStart = true; ++pos; continue; }
+        if(atLineStart && ch == '#') {
+            while(pos < src.size() && src[pos] != '\n') ++pos;
+            continue;
+        }
+        if(!IsGlslWhitespace(ch)) atLineStart = false;
+        if(ch == '"') {
+            ++pos;
+            while(pos < src.size() && src[pos] != '"') {
+                if(src[pos] == '\\' && pos + 1 < src.size()) pos += 2;
+                else ++pos;
+            }
+            if(pos < src.size()) ++pos;
+            continue;
+        }
+        if(IsGlslIdentStart(ch)) {
+            const size_t start = pos;
+            ++pos;
+            while(pos < src.size() && IsGlslIdentChar(src[pos])) ++pos;
+            if(pos - start == 11 &&
+               src.compare(start, 11, "gl_FragData") == 0) {
+                size_t p = pos;
+                while(p < src.size() && IsGlslWhitespace(src[p])) ++p;
+                if(p < src.size() && src[p] == '[') {
+                    ++p;
+                    while(p < src.size() && IsGlslWhitespace(src[p])) ++p;
+                    size_t idxStart = p;
+                    while(p < src.size() && src[p] >= '0' && src[p] <= '9') ++p;
+                    size_t idxEnd = p;
+                    while(p < src.size() && IsGlslWhitespace(src[p])) ++p;
+                    if(p < src.size() && src[p] == ']' && idxEnd > idxStart) {
+                        const std::string idxText =
+                            src.substr(idxStart, idxEnd - idxStart);
+                        if(idxText == "0") {
+                            zeroRanges.push_back({start, p + 1});
+                        } else {
+                            usesNonZeroIndex = true;
+                        }
+                        pos = p + 1;
+                        continue;
+                    }
+                }
+                usesNonZeroIndex = true;
+            }
+            continue;
+        }
+        ++pos;
+    }
+
+    if(usesNonZeroIndex) {
+        return EnsureGlslExtensionEnabled(src, "GL_EXT_draw_buffers");
+    }
+    if(hasFragColor && !zeroRanges.empty()) {
+        for(auto it = zeroRanges.rbegin(); it != zeroRanges.rend(); ++it) {
+            src.replace(it->first, it->second - it->first, "gl_FragColor");
+        }
+        return true;
+    }
+    return false;
+}
+
+bool RenameReservedMetalKeywords(std::string &src) {
+    if(IsGlslES300OrHigher(src)) return false;
+    static const char *const kReservedKeywords[] = {
+        "sample", "half", "filter", "input", "output", "texture",
+        "centroid", "flat", "smooth", "common", "active"
+    };
+    auto isReserved = [](const std::string &tok) -> bool {
+        for(const char *kw : kReservedKeywords) {
+            if(tok == kw) return true;
+        }
+        return false;
+    };
+
+    // Quick pre-check to avoid tokenizing clean shaders.
+    bool anyCandidate = false;
+    for(const char *kw : kReservedKeywords) {
+        if(GlslContainsIdentifier(src, kw)) {
+            anyCandidate = true;
+            break;
+        }
+    }
+    if(!anyCandidate) return false;
+
+    // Collect uniform/attribute/varying names so cross-stage linkage and
+    // glGetUniformLocation/glGetAttribLocation names stay untouched.
+    const std::vector<GlslToken> tokens = TokenizeGlsl(src);
+    std::unordered_set<std::string> interfaceNames;
+    int braceDepth = 0;
+    for(size_t i = 0; i < tokens.size(); ++i) {
+        if(tokens[i].text == "{") { ++braceDepth; continue; }
+        if(tokens[i].text == "}") { if(braceDepth > 0) --braceDepth; continue; }
+        if(braceDepth != 0) continue;
+        const std::string &t = tokens[i].text;
+        if(t == "uniform" || t == "attribute" || t == "varying") {
+            size_t j = i + 1;
+            if(j < tokens.size() && IsGlslPrecisionQualifier(tokens[j].text))
+                ++j;
+            if(j < tokens.size() && IsGlslIdentStart(tokens[j].text[0]))
+                ++j; // skip type
+            while(j < tokens.size() && tokens[j].text != ";") {
+                if(IsGlslIdentStart(tokens[j].text[0])) {
+                    interfaceNames.insert(tokens[j].text);
+                }
+                while(j < tokens.size() && tokens[j].text != "," &&
+                      tokens[j].text != ";") {
+                    ++j;
+                }
+                if(j < tokens.size() && tokens[j].text == ",") ++j;
+            }
+            i = j;
+        }
+    }
+
+    // Token-aware whole-word replacement skipping preprocessor directives and
+    // string literals (comments are already stripped).
+    std::string out;
+    out.reserve(src.size() + 32);
+    bool modified = false;
+    size_t pos = 0;
+    bool atLineStart = true;
+    while(pos < src.size()) {
+        const char ch = src[pos];
+        if(ch == '\n') {
+            out.push_back(ch);
+            atLineStart = true;
+            ++pos;
+            continue;
+        }
+        if(atLineStart && ch == '#') {
+            const size_t start = pos;
+            while(pos < src.size() && src[pos] != '\n') ++pos;
+            out.append(src, start, pos - start);
+            continue;
+        }
+        if(!IsGlslWhitespace(ch)) atLineStart = false;
+        if(ch == '"') {
+            const size_t start = pos;
+            ++pos;
+            while(pos < src.size() && src[pos] != '"') {
+                if(src[pos] == '\\' && pos + 1 < src.size()) pos += 2;
+                else ++pos;
+            }
+            if(pos < src.size()) ++pos;
+            out.append(src, start, pos - start);
+            continue;
+        }
+        if(IsGlslIdentStart(ch)) {
+            const size_t start = pos;
+            ++pos;
+            while(pos < src.size() && IsGlslIdentChar(src[pos])) ++pos;
+            const std::string ident = src.substr(start, pos - start);
+            if(isReserved(ident) && interfaceNames.find(ident) == interfaceNames.end()) {
+                out.append("_lc32_kw_");
+                out.append(ident);
+                modified = true;
+            } else {
+                out.append(ident);
+            }
+            continue;
+        }
+        out.push_back(ch);
+        ++pos;
+    }
+    if(modified) src.swap(out);
+    return modified;
+}
+
 bool PatchGlslShaderSource(std::string &source, bool isFragment) {
     std::string stripped = StripGlslComments(source);
     bool modified = (stripped != source);
     if(modified) source.swap(stripped);
+    modified = NormalizeGlslVersionDirective(source) || modified;
     modified = HoistGlslExtensions(source) || modified;
     modified = DeduplicateGlslExtensions(source) || modified;
     if(isFragment) {
@@ -6355,6 +6947,7 @@ bool PatchGlslShaderSource(std::string &source, bool isFragment) {
             modified = EnsureGlslExtensionEnabled(source,
                 "GL_EXT_shader_framebuffer_fetch") || modified;
         }
+        modified = ReconcileFragColorAndFragData(source) || modified;
         modified = PatchFragmentShaderPrecision(source) || modified;
     }
     if(!ContextSupportsShadowSamplers()) {
@@ -6363,6 +6956,7 @@ bool PatchGlslShaderSource(std::string &source, bool isFragment) {
     }
     modified = PatchGlslTextureLodAnd3D(source, isFragment) || modified;
     modified = HoistNonConstantGlobalInitializers(source) || modified;
+    modified = RenameReservedMetalKeywords(source) || modified;
     return modified;
 }
 
@@ -6754,6 +7348,54 @@ void ReconcileProgramShadersBeforeLink(GLuint program) {
                         fsModified = true;
                     } else if(!fsU.isMultiDecl) {
                         fsEdits.push_back({fsU.qualifierEnd, fsU.qualifierEnd,
+                            std::string(" ") + targetPrec});
+                        fsModified = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2b. Cross-stage varying precision reconciliation (matching uniforms).
+    if(!precisionMacrosDefined) {
+        std::unordered_map<std::string, const GlslVarDeclInfo *> vsVaryingPrecMap;
+        for(const auto &v : vsVaryings) vsVaryingPrecMap[v.name] = &v;
+        for(const auto &fsV : fsVaryings) {
+            auto it = vsVaryingPrecMap.find(fsV.name);
+            if(it == vsVaryingPrecMap.end()) continue;
+            const GlslVarDeclInfo &vsV = *it->second;
+            if(vsV.type != fsV.type || !IsGlslFloatMathType(vsV.type)) continue;
+            const int vsEffRank = !vsV.precision.empty()
+                ? GlslPrecisionRank(vsV.precision)
+                : (!vsDefaultFloatPrec.empty()
+                    ? GlslPrecisionRank(vsDefaultFloatPrec)
+                    : 3); // GLSL ES vertex default is highp.
+            const int fsEffRank = !fsV.precision.empty()
+                ? GlslPrecisionRank(fsV.precision)
+                : (!fsDefaultFloatPrec.empty()
+                    ? GlslPrecisionRank(fsDefaultFloatPrec)
+                    : 0);
+            if(vsEffRank > 0 && fsEffRank > 0 && vsEffRank != fsEffRank) {
+                const int targetRank = std::max(vsEffRank, fsEffRank);
+                const char *targetPrec = GlslPrecisionName(targetRank);
+                if(vsEffRank < targetRank) {
+                    if(vsV.precStart != std::string::npos) {
+                        vsEdits.push_back(
+                            {vsV.precStart, vsV.precEnd, targetPrec});
+                        vsModified = true;
+                    } else if(!vsV.isMultiDecl) {
+                        vsEdits.push_back({vsV.qualifierEnd, vsV.qualifierEnd,
+                            std::string(" ") + targetPrec});
+                        vsModified = true;
+                    }
+                }
+                if(fsEffRank < targetRank) {
+                    if(fsV.precStart != std::string::npos) {
+                        fsEdits.push_back(
+                            {fsV.precStart, fsV.precEnd, targetPrec});
+                        fsModified = true;
+                    } else if(!fsV.isMultiDecl) {
+                        fsEdits.push_back({fsV.qualifierEnd, fsV.qualifierEnd,
                             std::string(" ") + targetPrec});
                         fsModified = true;
                     }
@@ -7244,6 +7886,17 @@ bool PatchFragmentShaderShadowSamplers(std::string &src,
     return [self lc32_presentRenderbuffer:target];
 }
 
+// Issue #73 (Terraria / Everyplay): forward private Everyplay renderbuffer
+// hooks straight through to the standard EAGLContext methods.
+- (BOOL)renderbufferStorageEveryplay:(NSUInteger)target
+                        fromDrawable:(id<EAGLDrawable>)drawable {
+    return [self renderbufferStorage:target fromDrawable:drawable];
+}
+
+- (BOOL)presentRenderbufferEveryplay:(NSUInteger)target {
+    return [self presentRenderbuffer:target];
+}
+
 - (BOOL)lc32_renderbufferStorage:(NSUInteger)target
                     fromDrawable:(id<EAGLDrawable>)drawable {
     CAEAGLLayer *drawableLayer = nil;
@@ -7430,12 +8083,179 @@ bool PatchFragmentShaderShadowSamplers(std::string &src,
 
 @end
 
+extern "C" void LC32_OpenGLES_ProfileReport(double seconds) {
+    static ProfileOpTiming lastTiming[kProfileOpcodeCount];
+    static ProfileStagingTotals lastStaging;
+    static double ticksToNs = 0.0;
+    if(ticksToNs == 0.0) {
+        mach_timebase_info_data_t tb = {};
+        mach_timebase_info(&tb);
+        if(tb.denom) ticksToNs = static_cast<double>(tb.numer) /
+                                 static_cast<double>(tb.denom);
+    }
+    if(seconds <= 0.0 || ticksToNs == 0.0) return;
+
+    struct OpWindow {
+        uint32_t op;
+        uint64_t calls;
+        uint64_t totalTicks;
+        uint64_t nativeCalls;
+        uint64_t nativeTicks;
+    };
+    std::vector<OpWindow> top;
+    uint64_t totalCalls = 0;
+    uint64_t totalTicks = 0;
+    for(uint32_t op = 0; op < kProfileOpcodeCount; ++op) {
+        const uint64_t calls =
+            profileOpTiming[op].calls.load(std::memory_order_relaxed);
+        const uint64_t ticks =
+            profileOpTiming[op].totalTicks.load(std::memory_order_relaxed);
+        const uint64_t natCalls =
+            profileOpTiming[op].nativeCalls.load(std::memory_order_relaxed);
+        const uint64_t natTicks =
+            profileOpTiming[op].nativeDriverTicks.load(std::memory_order_relaxed);
+        const uint64_t dCalls = calls - lastTiming[op].calls;
+        const uint64_t dTicks = ticks - lastTiming[op].totalTicks;
+        const uint64_t dNatCalls = natCalls - lastTiming[op].nativeCalls;
+        const uint64_t dNatTicks = natTicks - lastTiming[op].nativeDriverTicks;
+        lastTiming[op] = {calls, ticks, natCalls, natTicks};
+        if(dCalls) {
+            totalCalls += dCalls;
+            totalTicks += dTicks;
+            top.push_back({op, dCalls, dTicks, dNatCalls, dNatTicks});
+        }
+    }
+    std::sort(top.begin(), top.end(),
+        [](const OpWindow &a, const OpWindow &b) {
+            return a.totalTicks > b.totalTicks;
+        });
+    if(totalCalls) {
+        fprintf(stderr, "LC32PROF   GL calls: %.0f/s (%.2f ms/s)\n",
+            static_cast<double>(totalCalls) / seconds,
+            static_cast<double>(totalTicks) * ticksToNs / 1e6 / seconds);
+        std::string breakdown;
+        const size_t limit = std::min<size_t>(top.size(), 6);
+        for(size_t i = 0; i < limit; ++i) {
+            const OpWindow &w = top[i];
+            const double totNs = static_cast<double>(w.totalTicks) * ticksToNs /
+                                 static_cast<double>(w.calls);
+            const double natNs = w.nativeCalls
+                ? static_cast<double>(w.nativeTicks) * ticksToNs /
+                  static_cast<double>(w.nativeCalls)
+                : 0.0;
+            char buf[96];
+            snprintf(buf, sizeof(buf), " op%u=%.0f(%.0f+%.0f)x%llu",
+                w.op, totNs, natNs, std::max(0.0, totNs - natNs),
+                static_cast<unsigned long long>(w.calls));
+            breakdown.append(buf);
+        }
+        if(!breakdown.empty()) {
+            fprintf(stderr, "LC32PROF   GL ns/call (tot=nat+br):%s\n",
+                breakdown.c_str());
+        }
+    }
+
+    const uint64_t sDraws =
+        profileStagingTotals.draws.load(std::memory_order_relaxed);
+    const uint64_t sArrays =
+        profileStagingTotals.arrays.load(std::memory_order_relaxed);
+    const uint64_t sZeroCopy =
+        profileStagingTotals.zeroCopyArrays.load(std::memory_order_relaxed);
+    const uint64_t sBytes =
+        profileStagingTotals.bytes.load(std::memory_order_relaxed);
+    const uint64_t sCopied =
+        profileStagingTotals.copiedBytes.load(std::memory_order_relaxed);
+    const uint64_t sSetup =
+        profileStagingTotals.setupTicks.load(std::memory_order_relaxed);
+    const uint64_t sCopy =
+        profileStagingTotals.copyTicks.load(std::memory_order_relaxed);
+    const uint64_t sGLState =
+        profileStagingTotals.glStateTicks.load(std::memory_order_relaxed);
+
+    const uint64_t dDraws = sDraws - lastStaging.draws;
+    const uint64_t dArrays = sArrays - lastStaging.arrays;
+    const uint64_t dZeroCopy = sZeroCopy - lastStaging.zeroCopyArrays;
+    const uint64_t dBytes = sBytes - lastStaging.bytes;
+    const uint64_t dCopied = sCopied - lastStaging.copiedBytes;
+    const uint64_t dSetup = sSetup - lastStaging.setupTicks;
+    const uint64_t dCopy = sCopy - lastStaging.copyTicks;
+    const uint64_t dGLState = sGLState - lastStaging.glStateTicks;
+    lastStaging = {sDraws, sArrays, sZeroCopy, sBytes, sCopied,
+                   sSetup, sCopy, sGLState};
+    if(dDraws) {
+        const double setupNs = static_cast<double>(dSetup) * ticksToNs;
+        const double copyNs = static_cast<double>(dCopy) * ticksToNs;
+        const double glStateNs = static_cast<double>(dGLState) * ticksToNs;
+        const double totNs = setupNs + copyNs + glStateNs;
+        fprintf(stderr,
+            "LC32PROF   GL staging: %.0f draws/s (%.1f arrays/draw, "
+            "%.0f%% zc, %.2f MB/s total, %.2f MB/s copied): "
+            "tot %.2fms/s = setup %.2f + copy %.2f + glstate %.2f\n",
+            static_cast<double>(dDraws) / seconds,
+            static_cast<double>(dArrays) / static_cast<double>(dDraws),
+            dArrays ? (100.0 * static_cast<double>(dZeroCopy) /
+                       static_cast<double>(dArrays)) : 0.0,
+            static_cast<double>(dBytes) / (1024.0 * 1024.0) / seconds,
+            static_cast<double>(dCopied) / (1024.0 * 1024.0) / seconds,
+            totNs / 1e6 / seconds,
+            setupNs / 1e6 / seconds,
+            copyNs / 1e6 / seconds,
+            glStateNs / 1e6 / seconds);
+    }
+}
+
+static uint32_t DispatchOpenGLESBody(uint32_t opcode,
+                                     const LC32OpenGLESCall &call,
+                                     GLProfileSample *profileSample);
+
 extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                                             uint32_t guestCall,
                                             uint32_t) {
     LC32OpenGLESCall call;
     if(!ReadCall(guestCall, call)) return 0;
     DrainDeferredGuestMappingFrees();
+
+    if(__builtin_expect(LC32ProfileActive != 0, 0)) {
+        const uint64_t start = mach_absolute_time();
+        GLProfileSample sample;
+        const uint32_t result = DispatchOpenGLESBody(opcode, call, &sample);
+        const uint64_t elapsed = mach_absolute_time() - start;
+        if(opcode < kProfileOpcodeCount) {
+            auto &slot = profileOpTiming[opcode];
+            slot.calls.fetch_add(1, std::memory_order_relaxed);
+            slot.totalTicks.fetch_add(elapsed, std::memory_order_relaxed);
+            if(sample.nativeRecorded) {
+                const uint64_t clamped = std::min(sample.nativeTicks, elapsed);
+                slot.nativeCalls.fetch_add(1, std::memory_order_relaxed);
+                slot.nativeDriverTicks.fetch_add(clamped,
+                    std::memory_order_relaxed);
+            }
+        }
+        if(sample.stagingRecorded) {
+            profileStagingTotals.draws.fetch_add(1, std::memory_order_relaxed);
+            profileStagingTotals.arrays.fetch_add(sample.stagingArrays,
+                std::memory_order_relaxed);
+            profileStagingTotals.zeroCopyArrays.fetch_add(
+                sample.stagingZeroCopyArrays, std::memory_order_relaxed);
+            profileStagingTotals.bytes.fetch_add(sample.stagingBytes,
+                std::memory_order_relaxed);
+            profileStagingTotals.copiedBytes.fetch_add(
+                sample.stagingCopiedBytes, std::memory_order_relaxed);
+            profileStagingTotals.setupTicks.fetch_add(sample.stagingSetupTicks,
+                std::memory_order_relaxed);
+            profileStagingTotals.copyTicks.fetch_add(sample.stagingCopyTicks,
+                std::memory_order_relaxed);
+            profileStagingTotals.glStateTicks.fetch_add(
+                sample.stagingGLStateTicks, std::memory_order_relaxed);
+        }
+        return result;
+    }
+    return DispatchOpenGLESBody(opcode, call, nullptr);
+}
+
+static uint32_t DispatchOpenGLESBody(uint32_t opcode,
+                                     const LC32OpenGLESCall &call,
+                                     GLProfileSample *profileSample) {
 
 #define REQUIRE(count) do { if(!RequireSlots(call, (count))) return 0; } while(0)
 #define U(index) SlotU32(call, (index))
@@ -7629,8 +8449,12 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
         case LC32OpenGLESOpCompileShader: REQUIRE(1); glCompileShader(U(0)); return 0;
         case LC32OpenGLESOpCopyTexImage2D: REQUIRE(8); glCopyTexImage2D(U(0), I(1), U(2), I(3), I(4), I(5), I(6), I(7)); return 0;
         case LC32OpenGLESOpCopyTexSubImage2D: REQUIRE(8); glCopyTexSubImage2D(U(0), I(1), I(2), I(3), I(4), I(5), I(6), I(7)); return 0;
-        case LC32OpenGLESOpCopyBufferSubData:
-            REQUIRE(5); glCopyBufferSubData(U(0), U(1), I(2), I(3), I(4)); return 0;
+        case LC32OpenGLESOpCopyBufferSubData: {
+            REQUIRE(5);
+            std::lock_guard<std::mutex> lock(mappedBufferMutex);
+            LC32_GL_TIME_NATIVE(glCopyBufferSubData(U(0), U(1), I(2), I(3), I(4)));
+            return 0;
+        }
         case LC32OpenGLESOpCopyTexSubImage3D:
             REQUIRE(9); glCopyTexSubImage3D(U(0), I(1), I(2), I(3), I(4),
                 I(5), I(6), I(7), I(8)); return 0;
@@ -7706,7 +8530,12 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                 glDeleteVertexArraysOES(n, v);
                 ForgetVertexArrayStates(n, v);
             });
-        case LC32OpenGLESOpDeleteProgram: REQUIRE(1); glDeleteProgram(U(0)); return 0;
+        case LC32OpenGLESOpDeleteProgram:
+            REQUIRE(1);
+            ForgetProgramAttributes(U(0));
+            glDeleteProgram(U(0));
+            ForgetProgramAttributes(U(0));
+            return 0;
         case LC32OpenGLESOpDeleteShader:
             REQUIRE(1);
             ClearTrackedShaderSource(U(0));
@@ -7755,9 +8584,9 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
             const size_t maximumIndex = static_cast<size_t>(first) +
                 static_cast<size_t>(count) - 1;
             std::vector<StagedClientArray> staged;
-            if(!StageClientArrays(maximumIndex, staged)) return 0;
+            if(!StageClientArrays(maximumIndex, staged, profileSample)) return 0;
             ApplyNpotTextureClampIfNeeded(GL_TEXTURE_2D, true);
-            glDrawArrays(U(0), first, count);
+            LC32_GL_TIME_NATIVE(glDrawArrays(U(0), first, count));
             return 0;
         }
         case LC32OpenGLESOpDrawArraysInstancedEXT: {
@@ -7770,16 +8599,17 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                 return 0;
             }
             if(!count || !instanceCount) {
-                glDrawArraysInstancedEXT(U(0), first, count, instanceCount);
+                LC32_GL_TIME_NATIVE(glDrawArraysInstancedEXT(U(0), first, count, instanceCount));
                 return 0;
             }
             const size_t maximumIndex = static_cast<size_t>(first) +
                 static_cast<size_t>(count) - 1;
             std::vector<StagedClientArray> staged;
             if(!StageClientArrays(maximumIndex,
-                    static_cast<size_t>(instanceCount), staged)) return 0;
+                    static_cast<size_t>(instanceCount), staged,
+                    profileSample)) return 0;
             ApplyNpotTextureClampIfNeeded(GL_TEXTURE_2D, true);
-            glDrawArraysInstancedEXT(U(0), first, count, instanceCount);
+            LC32_GL_TIME_NATIVE(glDrawArraysInstancedEXT(U(0), first, count, instanceCount));
             return 0;
         }
         case LC32OpenGLESOpEnable: {
@@ -7929,7 +8759,9 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
         case LC32OpenGLESOpLineWidth: REQUIRE(1); glLineWidth(F(0)); return 0;
         case LC32OpenGLESOpLinkProgram:
             REQUIRE(1);
-            LinkProgramWithOptionalReverseAttribs(U(0));
+            ForgetProgramAttributes(U(0));
+            LC32_GL_TIME_NATIVE(LinkProgramWithOptionalReverseAttribs(U(0)));
+            ForgetProgramAttributes(U(0));
             return 0;
         case LC32OpenGLESOpPixelStorei: REQUIRE(2); glPixelStorei(U(0), I(1)); return 0;
         case LC32OpenGLESOpPauseTransformFeedback:
@@ -7990,11 +8822,26 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
             const GLsizei height = I(4);
             ForgetBoundDrawableRenderbuffer(target);
             ClearBoundRenderbufferStorageFormat(target);
+            const bool hasAppleMsaa =
+                ContextSupportsExtension("GL_APPLE_framebuffer_multisample");
+            const bool es3 = CurrentContextIsES3();
             if(samples > 0) {
                 PreservePendingGLErrors();
-                glRenderbufferStorageMultisampleAPPLE(target, samples,
-                    internalformat, width, height);
-                const GLenum msaaError = glGetError();
+                if(es3 && !hasAppleMsaa) {
+                    glRenderbufferStorageMultisample(target, samples,
+                        internalformat, width, height);
+                } else {
+                    glRenderbufferStorageMultisampleAPPLE(target, samples,
+                        internalformat, width, height);
+                }
+                GLenum msaaError = glGetError();
+                if(es3 && hasAppleMsaa &&
+                   (msaaError == GL_INVALID_ENUM ||
+                    msaaError == GL_INVALID_OPERATION)) {
+                    glRenderbufferStorageMultisample(target, samples,
+                        internalformat, width, height);
+                    msaaError = glGetError();
+                }
                 if(msaaError == GL_INVALID_ENUM ||
                    msaaError == GL_INVALID_OPERATION ||
                    msaaError == GL_INVALID_VALUE) {
@@ -8022,14 +8869,21 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                 }
             } else {
                 ClearBoundRenderbufferSingleSampleMsaa(target);
-                glRenderbufferStorageMultisampleAPPLE(target, samples,
-                    internalformat, width, height);
+                if(es3 && !hasAppleMsaa) {
+                    glRenderbufferStorageMultisample(target, samples,
+                        internalformat, width, height);
+                } else {
+                    glRenderbufferStorageMultisampleAPPLE(target, samples,
+                        internalformat, width, height);
+                }
             }
             return 0;
         }
         case LC32OpenGLESOpResolveMultisampleFramebufferAPPLE: {
             REQUIRE(0);
             const bool es3 = CurrentContextIsES3();
+            const bool hasAppleMsaa =
+                ContextSupportsExtension("GL_APPLE_framebuffer_multisample");
             GLint readFbo = 0;
             GLint drawFbo = 0;
 #ifdef GL_READ_FRAMEBUFFER_BINDING
@@ -8047,6 +8901,14 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                 if(es3 && readFbo != drawFbo && haveReadSize) {
                     BlitFramebufferWithoutScissor(0, 0, readW, readH,
                         0, 0, readW, readH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                }
+                return 0;
+            }
+            if(es3 && !hasAppleMsaa) {
+                if(readFbo != drawFbo && haveReadSize) {
+                    BlitFramebufferWithoutScissor(0, 0, readW, readH,
+                        0, 0, readW, readH,
+                        GL_COLOR_BUFFER_BIT, GL_NEAREST);
                 }
                 return 0;
             }
@@ -8886,8 +9748,9 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
             }
             std::vector<uint8_t> bytes;
             if(!ReadGuestBytes(U(3), signedSize, bytes)) return 0;
-            glBufferSubData(U(0), signedOffset, signedSize,
-                signedSize ? bytes.data() : nullptr);
+            std::lock_guard<std::mutex> lock(mappedBufferMutex);
+            LC32_GL_TIME_NATIVE(glBufferSubData(U(0), signedOffset, signedSize,
+                signedSize ? bytes.data() : nullptr));
             return 0;
         }
         case LC32OpenGLESOpGetBufferParameteriv:
@@ -9478,9 +10341,10 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
             if(CurrentContextIsES3())
                 glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &packBuffer);
             if(packBuffer) {
-                glReadPixels(I(0), I(1), I(2), I(3), U(4), U(5),
+                std::lock_guard<std::mutex> lock(mappedBufferMutex);
+                LC32_GL_TIME_NATIVE(glReadPixels(I(0), I(1), I(2), I(3), U(4), U(5),
                     reinterpret_cast<void *>(
-                        static_cast<uintptr_t>(U(6))));
+                        static_cast<uintptr_t>(U(6)))));
                 return 0;
             }
             GLint alignment = 4;
@@ -10230,22 +11094,51 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                 SetBridgeError(!elementSize ? GL_INVALID_ENUM : GL_INVALID_VALUE);
                 return 0;
             }
-            std::vector<uint8_t> indices;
-            if(!ReadGuestBytes(U(5), byteCount, indices)) return 0;
             if(!count) {
-                glDrawRangeElements(U(0), U(1), U(2), count, U(4), nullptr);
+                LC32_GL_TIME_NATIVE(glDrawRangeElements(U(0), U(1), U(2), count, U(4), nullptr));
                 return 0;
+            }
+            const bool allowZeroCopy = GLZeroCopyClientArraysEnabled();
+            const uint8_t *directIndices = allowZeroCopy
+                ? reinterpret_cast<const uint8_t *>(
+                      ContiguousGuestReadSpan(U(5), byteCount))
+                : nullptr;
+            std::vector<uint8_t> indices;
+            const uint8_t *indexData = directIndices;
+            const uint64_t idxCopyStart =
+                profileSample ? mach_absolute_time() : 0;
+            if(!indexData) {
+                if(!ReadGuestBytes(U(5), byteCount, indices)) return 0;
+                indexData = indices.data();
+                if(profileSample && byteCount) {
+                    profileSample->stagingCopyTicks +=
+                        mach_absolute_time() - idxCopyStart;
+                    profileSample->stagingCopiedBytes += byteCount;
+                    profileSample->stagingBytes += byteCount;
+                    profileSample->stagingRecorded = true;
+                }
+            } else if(profileSample && byteCount) {
+                profileSample->stagingBytes += byteCount;
+                profileSample->stagingRecorded = true;
             }
             size_t maximumIndex;
             bool hasIndex;
-            if(!MaximumIndex(U(4), indices, maximumIndex, hasIndex)) {
+            const uint64_t maxIdxStart =
+                profileSample ? mach_absolute_time() : 0;
+            if(!MaximumIndexFromBytes(U(4), indexData, byteCount,
+                    maximumIndex, hasIndex)) {
                 SetBridgeError(GL_INVALID_ENUM);
                 return 0;
             }
+            if(profileSample) {
+                profileSample->stagingSetupTicks +=
+                    mach_absolute_time() - maxIdxStart;
+            }
             std::vector<StagedClientArray> staged;
-            if(hasIndex && !StageClientArrays(maximumIndex, staged)) return 0;
-            glDrawRangeElements(U(0), U(1), U(2), count, U(4),
-                indices.data());
+            if(hasIndex && !StageClientArrays(maximumIndex, staged, profileSample))
+                return 0;
+            LC32_GL_TIME_NATIVE(glDrawRangeElements(U(0), U(1), U(2), count, U(4),
+                indexData));
             return 0;
         }
         case LC32OpenGLESOpDrawElements: {
@@ -10264,8 +11157,8 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                     return 0;
                 }
                 ApplyNpotTextureClampIfNeeded(GL_TEXTURE_2D, true);
-                glDrawElements(U(0), I(1), U(2),
-                    reinterpret_cast<const void *>(static_cast<uintptr_t>(U(3))));
+                LC32_GL_TIME_NATIVE(glDrawElements(U(0), I(1), U(2),
+                    reinterpret_cast<const void *>(static_cast<uintptr_t>(U(3)))));
                 return 0;
             }
             size_t elementSize = IndexElementSize(U(2));
@@ -10274,22 +11167,51 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                 SetBridgeError(GL_INVALID_ENUM);
                 return 0;
             }
-            std::vector<uint8_t> indices;
-            if(!ReadGuestBytes(U(3), count, indices)) return 0;
             if(I(1) == 0) {
-                glDrawElements(U(0), I(1), U(2), nullptr);
+                LC32_GL_TIME_NATIVE(glDrawElements(U(0), I(1), U(2), nullptr));
                 return 0;
+            }
+            const bool allowZeroCopy = GLZeroCopyClientArraysEnabled();
+            const uint8_t *directIndices = allowZeroCopy
+                ? reinterpret_cast<const uint8_t *>(
+                      ContiguousGuestReadSpan(U(3), count))
+                : nullptr;
+            std::vector<uint8_t> indices;
+            const uint8_t *indexData = directIndices;
+            const uint64_t idxCopyStart =
+                profileSample ? mach_absolute_time() : 0;
+            if(!indexData) {
+                if(!ReadGuestBytes(U(3), count, indices)) return 0;
+                indexData = indices.data();
+                if(profileSample && count) {
+                    profileSample->stagingCopyTicks +=
+                        mach_absolute_time() - idxCopyStart;
+                    profileSample->stagingCopiedBytes += count;
+                    profileSample->stagingBytes += count;
+                    profileSample->stagingRecorded = true;
+                }
+            } else if(profileSample && count) {
+                profileSample->stagingBytes += count;
+                profileSample->stagingRecorded = true;
             }
             size_t maximumIndex;
             bool hasIndex;
-            if(!MaximumIndex(U(2), indices, maximumIndex, hasIndex)) {
+            const uint64_t maxIdxStart =
+                profileSample ? mach_absolute_time() : 0;
+            if(!MaximumIndexFromBytes(U(2), indexData, count,
+                    maximumIndex, hasIndex)) {
                 SetBridgeError(GL_INVALID_ENUM);
                 return 0;
             }
+            if(profileSample) {
+                profileSample->stagingSetupTicks +=
+                    mach_absolute_time() - maxIdxStart;
+            }
             std::vector<StagedClientArray> staged;
-            if(hasIndex && !StageClientArrays(maximumIndex, staged)) return 0;
+            if(hasIndex && !StageClientArrays(maximumIndex, staged, profileSample))
+                return 0;
             ApplyNpotTextureClampIfNeeded(GL_TEXTURE_2D, true);
-            glDrawElements(U(0), I(1), U(2), indices.data());
+            LC32_GL_TIME_NATIVE(glDrawElements(U(0), I(1), U(2), indexData));
             return 0;
         }
         case LC32OpenGLESOpDrawElementsInstancedEXT: {
@@ -10307,8 +11229,8 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                     ? reinterpret_cast<const void *>(
                         static_cast<uintptr_t>(U(3)))
                     : nullptr;
-                glDrawElementsInstancedEXT(U(0), count, U(2), indices,
-                    instanceCount);
+                LC32_GL_TIME_NATIVE(glDrawElementsInstancedEXT(U(0), count, U(2), indices,
+                    instanceCount));
                 return 0;
             }
             if(binding) {
@@ -10317,9 +11239,9 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                     return 0;
                 }
                 ApplyNpotTextureClampIfNeeded(GL_TEXTURE_2D, true);
-                glDrawElementsInstancedEXT(U(0), count, U(2),
+                LC32_GL_TIME_NATIVE(glDrawElementsInstancedEXT(U(0), count, U(2),
                     reinterpret_cast<const void *>(
-                        static_cast<uintptr_t>(U(3))), instanceCount);
+                        static_cast<uintptr_t>(U(3))), instanceCount));
                 return 0;
             }
             const size_t elementSize = IndexElementSize(U(2));
@@ -10328,20 +11250,49 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                 SetBridgeError(!elementSize ? GL_INVALID_ENUM : GL_INVALID_VALUE);
                 return 0;
             }
+            const bool allowZeroCopy = GLZeroCopyClientArraysEnabled();
+            const uint8_t *directIndices = allowZeroCopy
+                ? reinterpret_cast<const uint8_t *>(
+                      ContiguousGuestReadSpan(U(3), byteCount))
+                : nullptr;
             std::vector<uint8_t> indices;
-            if(!ReadGuestBytes(U(3), byteCount, indices)) return 0;
+            const uint8_t *indexData = directIndices;
+            const uint64_t idxCopyStart =
+                profileSample ? mach_absolute_time() : 0;
+            if(!indexData) {
+                if(!ReadGuestBytes(U(3), byteCount, indices)) return 0;
+                indexData = indices.data();
+                if(profileSample && byteCount) {
+                    profileSample->stagingCopyTicks +=
+                        mach_absolute_time() - idxCopyStart;
+                    profileSample->stagingCopiedBytes += byteCount;
+                    profileSample->stagingBytes += byteCount;
+                    profileSample->stagingRecorded = true;
+                }
+            } else if(profileSample && byteCount) {
+                profileSample->stagingBytes += byteCount;
+                profileSample->stagingRecorded = true;
+            }
             size_t maximumIndex;
             bool hasIndex;
-            if(!MaximumIndex(U(2), indices, maximumIndex, hasIndex)) {
+            const uint64_t maxIdxStart =
+                profileSample ? mach_absolute_time() : 0;
+            if(!MaximumIndexFromBytes(U(2), indexData, byteCount,
+                    maximumIndex, hasIndex)) {
                 SetBridgeError(GL_INVALID_ENUM);
                 return 0;
             }
+            if(profileSample) {
+                profileSample->stagingSetupTicks +=
+                    mach_absolute_time() - maxIdxStart;
+            }
             std::vector<StagedClientArray> staged;
             if(hasIndex && !StageClientArrays(maximumIndex,
-                    static_cast<size_t>(instanceCount), staged)) return 0;
+                    static_cast<size_t>(instanceCount), staged, profileSample))
+                return 0;
             ApplyNpotTextureClampIfNeeded(GL_TEXTURE_2D, true);
-            glDrawElementsInstancedEXT(U(0), count, U(2), indices.data(),
-                instanceCount);
+            LC32_GL_TIME_NATIVE(glDrawElementsInstancedEXT(U(0), count, U(2), indexData,
+                instanceCount));
             return 0;
         }
         case LC32OpenGLESOpVertexAttribPointer: {

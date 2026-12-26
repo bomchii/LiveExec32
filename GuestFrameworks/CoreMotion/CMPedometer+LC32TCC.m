@@ -226,3 +226,37 @@ static void LC32DispatchMotionQueue(NSOperationQueue *queue,
 }
 
 @end
+
+@interface CMAltimeter : NSObject
+
++ (BOOL)isRelativeAltitudeAvailable;
++ (NSInteger)authorizationStatus;
+
+- (void)startRelativeAltitudeUpdatesToQueue:(NSOperationQueue *)queue
+                                withHandler:(void (^)(id altitudeData, NSError *error))handler;
+- (void)stopRelativeAltitudeUpdates;
+
+@end
+
+@implementation CMAltimeter
+
++ (BOOL)isRelativeAltitudeAvailable { return NO; }
+
++ (NSInteger)authorizationStatus {
+    return LC32CMAuthorizationStatusDenied;
+}
+
+- (void)startRelativeAltitudeUpdatesToQueue:(NSOperationQueue *)queue
+                                withHandler:(void (^)(id altitudeData, NSError *error))handler {
+    if(!handler) return;
+    void (^copied)(id, NSError *) = Block_copy(handler);
+    LC32DispatchMotionQueue(queue, ^{
+        copied(nil, LC32CoreMotionDeniedError());
+        Block_release(copied);
+    });
+}
+
+- (void)stopRelativeAltitudeUpdates {
+}
+
+@end

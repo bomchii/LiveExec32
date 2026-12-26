@@ -19,7 +19,17 @@ typedef NS_ENUM(NSUInteger, LC32KnownStruct) {
     LC32KnownStructCGSize,
     LC32KnownStructCGVector,
     LC32KnownStructCLLocationCoordinate2D,
+    LC32KnownStructGLKVector2,
+    LC32KnownStructGLKVector3,
+    LC32KnownStructGLKVector4,
+    LC32KnownStructGLKMatrix2,
+    LC32KnownStructGLKMatrix3,
+    LC32KnownStructGLKMatrix4,
+    LC32KnownStructGLKQuaternion,
     LC32KnownStructNSRange,
+    LC32KnownStructSCNVector3,
+    LC32KnownStructSCNVector4,
+    LC32KnownStructSCNMatrix4,
     LC32KnownStructUIEdgeInsets,
     LC32KnownStructUIOffset,
 };
@@ -113,6 +123,38 @@ static LC32KnownStruct LC32KnownStructForEncoding(const char *encoding) {
     if(!strcmp(encoding, "{CLLocationCoordinate2D=dd}")) {
         return LC32KnownStructCLLocationCoordinate2D;
     }
+    // Fixed-layout GLKit unions and SceneKit float structs have identical
+    // layouts on ARM32 and ARM64.
+    if(!strncmp(encoding, "(_GLKVector2=", sizeof("(_GLKVector2=") - 1)) {
+        return LC32KnownStructGLKVector2;
+    }
+    if(!strncmp(encoding, "(_GLKVector3=", sizeof("(_GLKVector3=") - 1)) {
+        return LC32KnownStructGLKVector3;
+    }
+    if(!strncmp(encoding, "(_GLKVector4=", sizeof("(_GLKVector4=") - 1)) {
+        return LC32KnownStructGLKVector4;
+    }
+    if(!strncmp(encoding, "(_GLKMatrix2=", sizeof("(_GLKMatrix2=") - 1)) {
+        return LC32KnownStructGLKMatrix2;
+    }
+    if(!strncmp(encoding, "(_GLKMatrix3=", sizeof("(_GLKMatrix3=") - 1)) {
+        return LC32KnownStructGLKMatrix3;
+    }
+    if(!strncmp(encoding, "(_GLKMatrix4=", sizeof("(_GLKMatrix4=") - 1)) {
+        return LC32KnownStructGLKMatrix4;
+    }
+    if(!strncmp(encoding, "(_GLKQuaternion=", sizeof("(_GLKQuaternion=") - 1)) {
+        return LC32KnownStructGLKQuaternion;
+    }
+    if(!strcmp(encoding, "{SCNVector3=fff}")) {
+        return LC32KnownStructSCNVector3;
+    }
+    if(!strcmp(encoding, "{SCNVector4=ffff}")) {
+        return LC32KnownStructSCNVector4;
+    }
+    if(!strcmp(encoding, "{SCNMatrix4=ffffffffffffffff}")) {
+        return LC32KnownStructSCNMatrix4;
+    }
     if(!strncmp(encoding, "{_NSRange=", sizeof("{_NSRange=") - 1) ||
        !strncmp(encoding, "{NSRange=", sizeof("{NSRange=") - 1)) {
         return LC32KnownStructNSRange;
@@ -128,8 +170,24 @@ static LC32KnownStruct LC32KnownStructForEncoding(const char *encoding) {
 }
 
 static BOOL LC32KnownStructHasFixedLayout(LC32KnownStruct type) {
-    return type == LC32KnownStructCMTime || type == LC32KnownStructCMTimeRange ||
-           type == LC32KnownStructCLLocationCoordinate2D;
+    switch(type) {
+        case LC32KnownStructCMTime:
+        case LC32KnownStructCMTimeRange:
+        case LC32KnownStructCLLocationCoordinate2D:
+        case LC32KnownStructGLKVector2:
+        case LC32KnownStructGLKVector3:
+        case LC32KnownStructGLKVector4:
+        case LC32KnownStructGLKMatrix2:
+        case LC32KnownStructGLKMatrix3:
+        case LC32KnownStructGLKMatrix4:
+        case LC32KnownStructGLKQuaternion:
+        case LC32KnownStructSCNVector3:
+        case LC32KnownStructSCNVector4:
+        case LC32KnownStructSCNMatrix4:
+            return YES;
+        default:
+            return NO;
+    }
 }
 
 static BOOL LC32KnownStructIsSimpleExtension(LC32KnownStruct type) {
@@ -174,6 +232,16 @@ static unsigned LC32KnownStructFloatCount(LC32KnownStruct type) {
     if(knownStruct == LC32KnownStructCMTimeRange) return @"CMTimeRange";
     if(knownStruct == LC32KnownStructCLLocationCoordinate2D)
         return @"CLLocationCoordinate2D";
+    if(knownStruct == LC32KnownStructGLKVector2) return @"GLKVector2";
+    if(knownStruct == LC32KnownStructGLKVector3) return @"GLKVector3";
+    if(knownStruct == LC32KnownStructGLKVector4) return @"GLKVector4";
+    if(knownStruct == LC32KnownStructGLKMatrix2) return @"GLKMatrix2";
+    if(knownStruct == LC32KnownStructGLKMatrix3) return @"GLKMatrix3";
+    if(knownStruct == LC32KnownStructGLKMatrix4) return @"GLKMatrix4";
+    if(knownStruct == LC32KnownStructGLKQuaternion) return @"GLKQuaternion";
+    if(knownStruct == LC32KnownStructSCNVector3) return @"SCNVector3";
+    if(knownStruct == LC32KnownStructSCNVector4) return @"SCNVector4";
+    if(knownStruct == LC32KnownStructSCNMatrix4) return @"SCNMatrix4";
     if(LC32EncodingRepresentsCGColorRef(signature)) return @"CGColorRef";
     if(LC32EncodingRepresentsCGImageRef(signature)) return @"CGImageRef";
     if(LC32EncodingIsOpaqueCFObjectPointer(signature)) {
@@ -600,6 +668,18 @@ static BOOL LC32MethodReturnsOwnedResult(NSString *className,
            LC32SelectorIsInMethodFamily(method.selector, "mutableCopy");
 }
 
+static BOOL LC32MethodReturnsBorrowedCFWithOwner(NSString *className,
+                                                 LC32ObjCMethod *method) {
+    if(!method.isInstanceMethod ||
+       !LC32EncodingIsOpaqueCFObjectPointer(method.returnType)) {
+        return NO;
+    }
+    return ([className isEqualToString:@"UIColor"] &&
+            [method.selectorString isEqualToString:@"CGColor"]) ||
+           ([className isEqualToString:@"UIImage"] &&
+            [method.selectorString isEqualToString:@"CGImage"]);
+}
+
 static BOOL LC32MethodReturnsNotFoundIndex(NSString *className,
                                            LC32ObjCMethod *method) {
     /* NSNotFound is NSIntegerMax, not an all-ones value. Only these public
@@ -749,7 +829,8 @@ static BOOL LC32MethodReturnsNotFoundIndex(NSString *className,
         @"  static uint64_t _host_cmd __attribute__((aligned(8)));" ];
     [self.lines addObject:[NSString stringWithFormat:
         @"  uint64_t host_cmd = LC32CachedHostSelector(&_host_cmd, @selector(%@), %d);",
-        self.method.selectorString, self.method.returnType[0] == '{']];
+        self.method.selectorString,
+        self.method.returnType[0] == '{' || self.method.returnType[0] == '(']];
 
     // pull host objects
     for(MethodParameter *param in self.parameters) {
@@ -802,7 +883,8 @@ static BOOL LC32MethodReturnsNotFoundIndex(NSString *className,
         returnsBorrowedOpaqueObject;
     if(self.method.returnType[0] == 'v') {
         [call appendString:@"(void)LC32InvokeHostSelector(self.host_self, host_cmd"];
-    } else if(self.method.returnType[0] == '{') {
+    } else if(self.method.returnType[0] == '{' ||
+              self.method.returnType[0] == '(') {
         if(LC32KnownStructHasFixedLayout(
                 LC32KnownStructForEncoding(self.method.returnType))) {
             [call appendFormat:@"%@ host_ret = {0}; LC32InvokeHostSelector(self.host_self, host_cmd, &host_ret, sizeof(host_ret)", self.returnType];
@@ -890,6 +972,11 @@ static BOOL LC32MethodReturnsNotFoundIndex(NSString *className,
                 @"return (__bridge %@)LC32HostToGuestOwnedObject(host_ret);",
                 self.returnType];
         }
+        if(LC32MethodReturnsBorrowedCFWithOwner(self.className, self.method)) {
+            return [NSString stringWithFormat:
+                @"return (%@)LC32AnchorBorrowedCFObject(self, (__bridge CFTypeRef)guest_ret);",
+                self.returnType];
+        }
         return [NSString stringWithFormat:
             @"return (__bridge %@)guest_ret;",
             self.returnType];
@@ -946,6 +1033,8 @@ static BOOL LC32MethodHasManualAdapter(NSString *className,
     NSString *selector = method.selectorString;
     if([className isEqualToString:@"CALayer"] && method.isInstanceMethod &&
        [selector isEqualToString:@"renderInContext:"]) return YES;
+    if([className isEqualToString:@"CIContext"] && method.isInstanceMethod &&
+       [selector isEqualToString:@"render:toBitmap:rowBytes:bounds:format:colorSpace:"]) return YES;
     if([className isEqualToString:@"MKMapView"] && method.isInstanceMethod) {
         return [selector isEqualToString:@"region"] ||
                [selector isEqualToString:@"setRegion:"] ||

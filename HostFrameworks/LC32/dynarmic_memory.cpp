@@ -1311,3 +1311,52 @@ int guest_kevent(int kqueueDescriptor, u32 guestChanges,
     }
     return result;
 }
+
+extern void LC32QueryRetiredGuestMemoryStats(
+    uint64_t *count, uint64_t *bytes);
+
+extern "C" uint64_t LC32GuestMappedBytesForProfile(void) {
+    std::lock_guard<std::recursive_mutex> lock(guestVmMutex);
+    return sharedHandle.memory
+        ? static_cast<uint64_t>(kh_size(sharedHandle.memory)) * DYN_PAGE_SIZE
+        : 0;
+}
+
+extern "C" void LC32RetiredGuestMemoryForProfile(
+        uint64_t *count, uint64_t *bytes) {
+    LC32QueryRetiredGuestMemoryStats(count, bytes);
+}
+
+extern "C" void LC32DescribeGuestPageForProfile(
+        uint32_t address, char *buffer, size_t size) {
+    if (buffer == nullptr || size == 0) {
+        return;
+    }
+    const u64 base = static_cast<u64>(address) & ~u64(DYN_PAGE_MASK);
+    const u64 index = base >> DYN_PAGE_BITS;
+    void *pte = nullptr;
+    if (sharedHandle.page_table != nullptr &&
+            index < sharedHandle.num_page_table_entries) {
+        pte = __atomic_load_n(
+            &sharedHandle.page_table[index], __ATOMIC_ACQUIRE);
+    }
+    std::lock_guard<std::recursive_mutex> lock(guestVmMutex);
+    if (sharedHandle.memory == nullptr) {
+        snprintf(buffer, size, "no-vm pte=%s", pte ? "set" : "null");
+        return;
+    }
+    const khiter_t k = kh_get(memory, sharedHandle.memory, base);
+    if (k == kh_end(sharedHandle.memory)) {
+        snprintf(buffer, size, "unmapped pte=%s", pte ? "set" : "null");
+        return;
+    }
+    const t_memory_page page = kh_value(sharedHandle.memory, k);
+    snprintf(buffer, size, "perms=%c%c%c%s%s%s pte=%s",
+        (page->perms & PROT_READ) ? 'r' : '-',
+        (page->perms & PROT_WRITE) ? 'w' : '-',
+        (page->perms & PROT_EXEC) ? 'x' : '-',
+        page->enforceDataPermissions ? " strict" : "",
+        page->addr ? "" : " noaddr",
+        page->generation ? " direct" : "",
+        pte ? "set" : "null");
+}

@@ -59,6 +59,11 @@ NSString * const NSPersianCalendar = @"persian";
 NSString * const NSRepublicOfChinaCalendar = @"roc";
 
 CFAbsoluteTime CFAbsoluteTimeGetCurrent(void) {
+    /*
+     * +[NSDate timeIntervalSinceReferenceDate] crosses the guest bridge and
+     * applies LC32FakeDateOffsetSeconds() in HostFrameworks/Foundation/Foundation.mm
+     * when LC32_FAKE_DATE is set, so do not add the offset a second time here.
+     */
     return [NSDate timeIntervalSinceReferenceDate];
 }
 

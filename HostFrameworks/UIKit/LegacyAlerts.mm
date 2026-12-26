@@ -14,6 +14,7 @@
 - (void)_windowControllerBasedPresentViewController:(UIViewController *)presented
                                     withTransition:(int)transition completion:(void (^)(void))completion;
 - (void)_didFinishDismissTransition:(UIViewController *)dismissed;
+- (id)_transitionCoordinator;
 @end
 
 struct LC32AlertBuildVersion { uint32_t platform, version; };
@@ -29,7 +30,9 @@ struct NativeMethod {
 
 NativeMethod alertPolicy, publicPresent, modernPresent, viewInit, viewHosting;
 NativeMethod windowPolicy, publicDismiss, privateDismiss, finishDismiss, finishDismissWithController;
+NativeMethod transitionCoordinator;
 NativeMethod alertAnimator, builtinDelegate, builtinDuration, builtinAnimator;
+NativeMethod textEffectsSceneBounds;
 NativeMethod alertViewDismiss;
 const void *kLC32EarlyDismissPendingKey = &kLC32EarlyDismissPendingKey;
 
@@ -220,12 +223,34 @@ void RestoreDelayedPresentation(void) {
         method_getTypeEncoding(present));
 }
 
+// Under a pre-iOS-8 SDK UIKit presents through its old window-controller path.
+// On an iPad (iPadOS 18) that path still builds a page or form sheet's dimming
+// view and UIDropShadowView in the window but never adds the presented view to
+// them (no superview, zero frame, no presentation controller), leaving the app
+// under an empty dimming view that takes every touch (Collapse 'Em All).
+// Present page and form sheets full screen on both iPhone and iPad.
+void PresentSheetFullScreen(UIViewController *presented) {
+    if(!presented) return;
+    const UIModalPresentationStyle style = presented.modalPresentationStyle;
+    if(style != UIModalPresentationPageSheet && style != UIModalPresentationFormSheet)
+        return;
+    presented.modalPresentationStyle = UIModalPresentationFullScreen;
+    static int remaining = 10;
+    if(remaining > 0) {
+        remaining--;
+        fprintf(stderr, "LC32: %s presented full screen instead of a %s sheet\n",
+            class_getName(object_getClass(presented)),
+            style == UIModalPresentationPageSheet ? "page" : "form");
+    }
+}
+
 void Present(id self, SEL selector, UIViewController *presented, BOOL animated,
              void (^completion)(void)) {
     // Suppress an enclosing alert scope if user completion code starts a new
     // presentation synchronously. This method needs no policy override itself.
     PolicyScope scope(NO, publicPresent);
     if(!IsAlert(presented)) {
+        PresentSheetFullScreen(presented);
         ((void (*)(id, SEL, UIViewController *, BOOL, void (^)(void)))publicPresent.original)(
             self, selector, presented, animated, completion);
         return;
@@ -322,6 +347,26 @@ void FinishDismissWithController(UIViewController *self, SEL selector, UIViewCon
     }
 }
 
+// Modern alert presentations run through UIPresentationController, whose active
+// transition coordinator is only queried when _transitionCoordinator takes its
+// modern policy branch. Under a pre-iOS-8 SDK it looks up UIWindowController's
+// legacy transition controller instead and returns nil, so
+// _UIAlertControllerShimPresenter skips animateAlongsideTransition:completion:
+// and dismisses while the alert is still presenting, leaving short-lived
+// UIAlertView spinners stuck on screen (Scribble Hero).
+id TransitionCoordinator(UIViewController *self, SEL selector) {
+    PolicyScope scope(DismissesAlert(self), transitionCoordinator);
+    return ((id (*)(id, SEL))transitionCoordinator.original)(self, selector);
+}
+
+// Scope modern scene bounds to native UITextEffectsWindow operations so a
+// focused text field shows its keyboard cleanly under a spoofed pre-iOS-8 SDK
+// (pengubow/LiveExec32 6cc88e8).
+CGRect TextEffectsSceneBounds(id self, SEL selector) {
+    PolicyScope scope(YES, textEffectsSceneBounds);
+    return ((CGRect (*)(id, SEL))textEffectsSceneBounds.original)(self, selector);
+}
+
 void AnimateAlert(id self, SEL selector, id<UIViewControllerContextTransitioning> context,
                    void (^completion)(BOOL)) {
     BOOL alert = IsAlert([context viewControllerForKey:UITransitionContextFromViewControllerKey]) ||
@@ -370,6 +415,9 @@ bool PrepareHooks(void) {
     if([controller instancesRespondToSelector:@selector(_didFinishDismissTransition:)] &&
        !Prepare(finishDismissWithController, controller, "_didFinishDismissTransition:", "v", {"@"}, nativeImage))
         return false;
+    if([controller instancesRespondToSelector:@selector(_transitionCoordinator)] &&
+       !Prepare(transitionCoordinator, controller, "_transitionCoordinator", "@", {}, nativeImage))
+        return false;
     return true;
 }
 } // namespace
@@ -414,6 +462,12 @@ bool PrepareHooks(void) {
     Replace(finishDismiss, (IMP)FinishDismiss);
     if(finishDismissWithController.method)
         Replace(finishDismissWithController, (IMP)FinishDismissWithController);
+    if(transitionCoordinator.method)
+        Replace(transitionCoordinator, (IMP)TransitionCoordinator);
+    if(Prepare(textEffectsSceneBounds,
+               NSClassFromString(@"UITextEffectsWindow"),
+               "_sceneBounds", @encode(CGRect), {}, nativeImage.dli_fbase))
+        Replace(textEffectsSceneBounds, (IMP)TextEffectsSceneBounds);
     Replace(alertAnimator, (IMP)AnimateAlert);
     Replace(builtinDuration, (IMP)BuiltinDuration);
     Replace(builtinAnimator, (IMP)AnimateBuiltin);

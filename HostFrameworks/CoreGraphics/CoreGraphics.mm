@@ -39,6 +39,9 @@ struct BitmapBacking {
     u32 bitsPerComponent = 0;
     u32 bitmapInfo = 0;
     bool ownsGuestData = false;
+    bool offscreen = false;
+    CGRect offscreenRect = CGRectZero;
+    uint8_t *externalBytes = nullptr;
     u32 guestReleaseCallback = 0;
     u32 guestReleaseInfo = 0;
     std::unique_ptr<uint8_t[]> bytes;
@@ -836,8 +839,11 @@ BitmapBacking *FindBitmapBacking(CGContextRef context) {
 void SyncBitmapBacking(CGContextRef context,
                        BitmapBacking *backing) {
     if(!backing || !backing->guestData || !backing->guestByteCount) return;
+    if(backing->offscreen) return;
     CGContextFlush(context);
-    auto *data = static_cast<uint8_t *>(CGBitmapContextGetData(context));
+    auto *data = backing->externalBytes
+        ? backing->externalBytes
+        : static_cast<uint8_t *>(CGBitmapContextGetData(context));
     if(!data) return;
     if(backing->guestBytesPerRow == backing->hostBytesPerRow) {
         (void)Dynarmic_mem_1write(backing->guestData,
@@ -854,10 +860,12 @@ void SyncBitmapBacking(CGContextRef context,
 
 void SyncGuestToHostBitmapBacking(CGContextRef context,
                                   BitmapBacking *backing) {
-    if(!backing || !backing->guestData || !backing->guestByteCount ||
-       !backing->bytes) return;
-    if(context) CGContextFlush(context);
-    auto *data = backing->bytes.get();
+    if(!backing || !backing->guestData || !backing->guestByteCount) return;
+    auto *data = backing->externalBytes
+        ? backing->externalBytes
+        : backing->bytes.get();
+    if(!data) return;
+    if(context && !backing->offscreen) CGContextFlush(context);
     if(backing->guestBytesPerRow == backing->hostBytesPerRow) {
         (void)Dynarmic_mem_1read(backing->guestData,
             backing->guestByteCount, reinterpret_cast<char *>(data));
@@ -869,6 +877,210 @@ void SyncGuestToHostBitmapBacking(CGContextRef context,
         (void)Dynarmic_mem_1read(guestRow, backing->guestBytesPerRow,
             reinterpret_cast<char *>(data + row * backing->hostBytesPerRow));
     }
+}
+
+CGFloat QueryGuestMainScreenScaleForMirror() {
+    using ScaleFn = CGFloat (*)(void);
+    static ScaleFn scaleFn = reinterpret_cast<ScaleFn>(
+        dlsym(RTLD_DEFAULT, "LC32UIKitGuestMainScreenScale"));
+    if(scaleFn) {
+        const CGFloat s = scaleFn();
+        if(s >= 1.0 && std::isfinite(s)) return s;
+    }
+    return 2.0;
+}
+
+bool TraceBitmapMirrors() {
+    static const bool enabled = []() {
+        const char *env = std::getenv("LC32_TRACE_CG_MIRRORS");
+        return env && env[0] == '1' && env[1] == '\0';
+    }();
+    return enabled;
+}
+
+u32 AllocateOffscreenMirrorBytes(size_t byteCount, size_t &mappedSizeOut) {
+    mappedSizeOut = 0;
+    if(!byteCount || byteCount > kMaximumBitmapBytes) return 0;
+    const size_t mappedSize =
+        (byteCount + DYN_PAGE_MASK) & ~size_t(DYN_PAGE_MASK);
+    const u32 mapped = Dynarmic_mmap(
+        0, mappedSize, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if(mapped == UINT32_MAX || mapped == 0) return 0;
+    mappedSizeOut = mappedSize;
+    return mapped;
+}
+
+/* iOS 3/4 drew UIView content into a CPU bitmap (unpadded 32-bit BGRx rows of
+ * the layer's device size), and games wrote it directly. Recreate that for a
+ * drawRect: context that has no pixels: the clip box in backing pixels,
+ * capped at the screen scale the guest sees (the host context may be at a
+ * higher native scale, e.g. 3x vs 2x in Wild Frontier, or lowered by the game
+ * via setContentScaleFactor:1.0f, as in Inotia 1 / feanor2i), opaque
+ * little-endian xRGB. */
+u32 MirrorOffscreen(CGContextRef context) {
+    if(LC32GuestCallbackDepth() == 0) return 0;
+    const CGRect clip = CGContextGetClipBoundingBox(context);
+    if(CGRectIsNull(clip) || CGRectIsInfinite(clip) || CGRectIsEmpty(clip))
+        return 0;
+    const CGAffineTransform ctm = CGContextGetCTM(context);
+    const CGFloat det = ctm.a * ctm.d - ctm.b * ctm.c;
+    if(!(std::fabs(det) > 1e-6) || !std::isfinite(det)) return 0;
+    const CGRect backingRect = CGRectApplyAffineTransform(clip, ctm);
+    if(CGRectIsNull(backingRect) || CGRectIsInfinite(backingRect) ||
+            CGRectIsEmpty(backingRect))
+        return 0;
+    CGFloat guestScale = QueryGuestMainScreenScaleForMirror();
+    if(!(guestScale >= 1.0) || !std::isfinite(guestScale)) guestScale = 1.0;
+    const CGFloat ctmScale = std::min(
+        std::hypot(ctm.a, ctm.b), std::hypot(ctm.c, ctm.d));
+    const CGFloat scaleFactor =
+        (ctmScale > guestScale && std::isfinite(ctmScale))
+            ? (guestScale / ctmScale) : 1.0;
+    const size_t width = static_cast<size_t>(
+        std::lround(backingRect.size.width * scaleFactor));
+    const size_t height = static_cast<size_t>(
+        std::lround(backingRect.size.height * scaleFactor));
+    if(TraceBitmapMirrors()) {
+        std::fprintf(stderr,
+            "LC32 CG mirror: offscreen clip=(%.1f,%.1f %.1fx%.1f) "
+            "backing=(%.1f,%.1f %.1fx%.1f) guestScale=%.1f ctmScale=%.2f "
+            "pixels=%zux%zu\n",
+            clip.origin.x, clip.origin.y, clip.size.width, clip.size.height,
+            backingRect.origin.x, backingRect.origin.y,
+            backingRect.size.width, backingRect.size.height,
+            guestScale, ctmScale, width, height);
+    }
+    if(!width || !height || width > 16384 || height > 16384) return 0;
+    const size_t bytesPerRow = width * 4;
+    if(bytesPerRow > kMaximumBitmapBytes / height) return 0;
+    const size_t byteCount = bytesPerRow * height;
+    size_t mappedSize = 0;
+    const u32 guestData = AllocateOffscreenMirrorBytes(byteCount, mappedSize);
+    if(!guestData) return 0;
+    auto *backing = new BitmapBacking();
+    backing->bytes = std::make_unique<uint8_t[]>(byteCount);
+    memset(backing->bytes.get(), 0, byteCount);
+    if(Dynarmic_mem_1write(guestData, byteCount,
+            reinterpret_cast<char *>(backing->bytes.get())) != 0) {
+        (void)Dynarmic_munmap(guestData, mappedSize);
+        delete backing;
+        return 0;
+    }
+    backing->context = context;
+    backing->guestData = guestData;
+    backing->guestBytesPerRow = bytesPerRow;
+    backing->hostBytesPerRow = bytesPerRow;
+    backing->width = width;
+    backing->height = height;
+    backing->guestByteCount = byteCount;
+    backing->mappedGuestByteCount = mappedSize;
+    backing->ownsGuestData = true;
+    backing->offscreen = true;
+    backing->offscreenRect = backingRect;
+    {
+        std::lock_guard<std::mutex> lock(bitmapBackingsMutex);
+        bitmapBackings[context] = backing;
+    }
+    return guestData;
+}
+
+void CompositeOffscreen(BitmapBacking *backing) {
+    if(!backing || !backing->context || !backing->bytes ||
+       !backing->guestByteCount) return;
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    /* drawRect: contexts record a display list and decode the image later,
+     * so copy the pixels into immutable CFData owned by the image. */
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, backing->bytes.get(),
+        static_cast<CFIndex>(backing->guestByteCount));
+    CGDataProviderRef provider = data ? CGDataProviderCreateWithCFData(data) : nullptr;
+    if(data) CFRelease(data);
+    CGImageRef image = space && provider ? CGImageCreate(backing->width,
+        backing->height, 8, 32, backing->hostBytesPerRow, space,
+        kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst, provider,
+        nullptr, false, kCGRenderingIntentDefault) : nullptr;
+    if(image) {
+        /* CGBitmapContextGetData writes raw backing pixels independent of the
+         * guest's CTM (Inotia 1 / feanor2i flips CTM before calling GetData
+         * and leaves it flipped). Invert the current CTM back to Y-up backing
+         * space so CGContextDrawImage always places row 0 at the top of the
+         * view. */
+        const CGAffineTransform currentCTM = CGContextGetCTM(backing->context);
+        const CGFloat det =
+            currentCTM.a * currentCTM.d - currentCTM.b * currentCTM.c;
+        if(std::fabs(det) > 1e-6 && std::isfinite(det)) {
+            CGContextSaveGState(backing->context);
+            CGContextConcatCTM(backing->context,
+                CGAffineTransformInvert(currentCTM));
+            CGContextSetBlendMode(backing->context, kCGBlendModeCopy);
+            CGContextSetInterpolationQuality(backing->context,
+                kCGInterpolationNone);
+            CGContextDrawImage(backing->context, backing->offscreenRect, image);
+            CGContextRestoreGState(backing->context);
+        }
+        CGImageRelease(image);
+    }
+    if(provider) CGDataProviderRelease(provider);
+    if(space) CGColorSpaceRelease(space);
+}
+
+u32 MirrorHostBitmap(CGContextRef context) {
+    CGContextFlush(context);
+    auto *hostBytes = static_cast<uint8_t *>(CGBitmapContextGetData(context));
+    const size_t bytesPerRow = CGBitmapContextGetBytesPerRow(context);
+    const size_t height = CGBitmapContextGetHeight(context);
+    if(TraceBitmapMirrors()) {
+        std::fprintf(stderr,
+            "LC32 CG mirror: request context=%p data=%p %zux%zu bpr=%zu bpc=%zu bpp=%zu info=0x%x depth=%u\n",
+            context, hostBytes, CGBitmapContextGetWidth(context), height,
+            bytesPerRow, CGBitmapContextGetBitsPerComponent(context),
+            CGBitmapContextGetBitsPerPixel(context),
+            static_cast<unsigned>(CGBitmapContextGetBitmapInfo(context)),
+            LC32GuestCallbackDepth());
+    }
+    if(!hostBytes) return MirrorOffscreen(context);
+    if(!bytesPerRow || !height ||
+            bytesPerRow > kMaximumBitmapBytes / height) return 0;
+    const size_t byteCount = bytesPerRow * height;
+    size_t mappedSize = 0;
+    const u32 guestData = AllocateOffscreenMirrorBytes(byteCount, mappedSize);
+    if(!guestData) return 0;
+    if(Dynarmic_mem_1write(guestData, byteCount,
+            reinterpret_cast<char *>(hostBytes)) != 0) {
+        (void)Dynarmic_munmap(guestData, mappedSize);
+        return 0;
+    }
+    auto *backing = new BitmapBacking();
+    backing->context = context;
+    backing->guestData = guestData;
+    backing->guestBytesPerRow = bytesPerRow;
+    backing->hostBytesPerRow = bytesPerRow;
+    backing->width = CGBitmapContextGetWidth(context);
+    backing->height = height;
+    backing->guestByteCount = byteCount;
+    backing->mappedGuestByteCount = mappedSize;
+    backing->ownsGuestData = true;
+    backing->externalBytes = hostBytes;
+    {
+        std::lock_guard<std::mutex> lock(bitmapBackingsMutex);
+        bitmapBackings[context] = backing;
+    }
+    return guestData;
+}
+
+bool TryPremultipliedBitmapInfoFallback(u32 bitmapInfo, u32 &fallbackOut) {
+    const u32 alphaInfo = bitmapInfo & static_cast<u32>(kCGBitmapAlphaInfoMask);
+    if(alphaInfo == kCGImageAlphaLast) {
+        fallbackOut = (bitmapInfo & ~static_cast<u32>(kCGBitmapAlphaInfoMask)) |
+                      static_cast<u32>(kCGImageAlphaPremultipliedLast);
+        return true;
+    }
+    if(alphaInfo == kCGImageAlphaFirst) {
+        fallbackOut = (bitmapInfo & ~static_cast<u32>(kCGBitmapAlphaInfoMask)) |
+                      static_cast<u32>(kCGImageAlphaPremultipliedFirst);
+        return true;
+    }
+    return false;
 }
 
 void InvokeBitmapReleaseCallback(u32 callback, u32 releaseInfo, u32 guestData) {
@@ -938,7 +1150,43 @@ void ReleaseBitmapBacking(void *releaseInfo, void *) {
 __BEGIN_DECLS
 
 void LC32CoreGraphicsSyncBitmapBacking(CGContextRef context) {
-    if(context) SyncBitmapBacking(context, FindBitmapBacking(context));
+    if(!context) return;
+    BitmapBacking *backing = FindBitmapBacking(context);
+    if(!backing) return;
+    if(backing->offscreen) {
+        SyncGuestToHostBitmapBacking(context, backing);
+        CompositeOffscreen(backing);
+        {
+            std::lock_guard<std::mutex> lock(bitmapBackingsMutex);
+            const auto it = bitmapBackings.find(context);
+            if(it != bitmapBackings.end() && it->second == backing)
+                bitmapBackings.erase(it);
+        }
+        if(backing->ownsGuestData && backing->guestData != 0 &&
+           backing->mappedGuestByteCount > 0) {
+            (void)Dynarmic_munmap(backing->guestData,
+                backing->mappedGuestByteCount);
+        }
+        delete backing;
+        return;
+    }
+    if(backing->externalBytes) {
+        SyncGuestToHostBitmapBacking(context, backing);
+        {
+            std::lock_guard<std::mutex> lock(bitmapBackingsMutex);
+            const auto it = bitmapBackings.find(context);
+            if(it != bitmapBackings.end() && it->second == backing)
+                bitmapBackings.erase(it);
+        }
+        if(backing->ownsGuestData && backing->guestData != 0 &&
+           backing->mappedGuestByteCount > 0) {
+            (void)Dynarmic_munmap(backing->guestData,
+                backing->mappedGuestByteCount);
+        }
+        delete backing;
+        return;
+    }
+    SyncBitmapBacking(context, backing);
 }
 
 u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
@@ -991,6 +1239,10 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             if(height && hostBytesPerRow > kMaximumBitmapBytes / height)
                 return 0;
             const size_t hostByteCount = hostBytesPerRow * height;
+            u32 effectiveBitmapInfo = SlotU32(call, 6);
+            u32 fallbackBitmapInfo = 0;
+            const bool hasAlphaFallback = TryPremultipliedBitmapInfoFallback(
+                effectiveBitmapInfo, fallbackBitmapInfo);
             if(guestData) {
                 backing = new BitmapBacking();
                 backing->guestData = guestData;
@@ -1000,7 +1252,7 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
                 backing->height = height;
                 backing->guestByteCount = byteCount;
                 backing->bitsPerComponent = SlotU32(call, 3);
-                backing->bitmapInfo = SlotU32(call, 6);
+                backing->bitmapInfo = effectiveBitmapInfo;
                 if(hostByteCount) {
                     backing->bytes = std::make_unique<uint8_t[]>(hostByteCount);
                     memset(backing->bytes.get(), 0, hostByteCount);
@@ -1024,7 +1276,13 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             } else if(width > 0 && height > 0) {
                 CGContextRef probe = CGBitmapContextCreate(
                     nullptr, width, height, SlotU32(call, 3), bytesPerRow,
-                    colorSpace, SlotU32(call, 6));
+                    colorSpace, effectiveBitmapInfo);
+                if(!probe && hasAlphaFallback) {
+                    probe = CGBitmapContextCreate(
+                        nullptr, width, height, SlotU32(call, 3), bytesPerRow,
+                        colorSpace, fallbackBitmapInfo);
+                    if(probe) effectiveBitmapInfo = fallbackBitmapInfo;
+                }
                 if(!probe) return 0;
                 const size_t effectiveBpr = CGBitmapContextGetBytesPerRow(probe);
                 CGContextRelease(probe);
@@ -1042,7 +1300,7 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
                 backing->height = height;
                 backing->guestByteCount = effectiveByteCount;
                 backing->bitsPerComponent = SlotU32(call, 3);
-                backing->bitmapInfo = SlotU32(call, 6);
+                backing->bitmapInfo = effectiveBitmapInfo;
                 backing->bytes = std::make_unique<uint8_t[]>(effectiveByteCount);
                 memset(backing->bytes.get(), 0, effectiveByteCount);
                 hostData = backing->bytes.get();
@@ -1051,10 +1309,22 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             CGContextRef context = backing
                 ? CGBitmapContextCreateWithData(hostData, width, height,
                     SlotU32(call, 3), hostBytesPerRow, colorSpace,
-                    SlotU32(call, 6), ReleaseBitmapBacking, backing)
+                    effectiveBitmapInfo, ReleaseBitmapBacking, backing)
                 : CGBitmapContextCreate(nullptr, width, height,
                     SlotU32(call, 3), bytesPerRow, colorSpace,
-                    SlotU32(call, 6));
+                    effectiveBitmapInfo);
+            if(!context && hasAlphaFallback &&
+               effectiveBitmapInfo != fallbackBitmapInfo) {
+                effectiveBitmapInfo = fallbackBitmapInfo;
+                if(backing) backing->bitmapInfo = effectiveBitmapInfo;
+                context = backing
+                    ? CGBitmapContextCreateWithData(hostData, width, height,
+                        SlotU32(call, 3), hostBytesPerRow, colorSpace,
+                        effectiveBitmapInfo, ReleaseBitmapBacking, backing)
+                    : CGBitmapContextCreate(nullptr, width, height,
+                        SlotU32(call, 3), bytesPerRow, colorSpace,
+                        effectiveBitmapInfo);
+            }
 #ifdef LC32_TRACE_COREGRAPHICS
             {
                 std::fprintf(stderr,
@@ -1844,16 +2114,21 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             {
                 std::lock_guard<std::mutex> lock(bitmapBackingsMutex);
                 const auto iterator = bitmapBackings.find(context);
-                if(iterator == bitmapBackings.end()) return 0;
-                backing = iterator->second;
-                if(backing && backing->ownsGuestData &&
-                        backing->guestData == 0 &&
-                        backing->guestByteCount > 0) {
-                    needsGuestAllocation = true;
-                    guestByteCount = backing->guestByteCount;
+                if(iterator == bitmapBackings.end()) {
+                    backing = nullptr;
+                } else {
+                    backing = iterator->second;
+                    if(backing && backing->ownsGuestData &&
+                            backing->guestData == 0 &&
+                            backing->guestByteCount > 0) {
+                        needsGuestAllocation = true;
+                        guestByteCount = backing->guestByteCount;
+                    }
                 }
             }
-            if(!backing) return 0;
+            if(!backing) {
+                return MirrorHostBitmap(context);
+            }
             if(needsGuestAllocation) {
                 const size_t mappedSize =
                     (guestByteCount + DYN_PAGE_MASK) & ~size_t(DYN_PAGE_MASK);
@@ -3719,6 +3994,73 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
         }
     }
     return 0;
+}
+
+/* Private PDF extension dispatcher (avoids modifying LC32CoreGraphicsBridge.h). */
+u32 LC32_CoreGraphics_PDF_Dispatch(u32 op, u32 guestCall, u32) {
+    LC32CoreGraphicsCall call;
+    if(!ReadCoreGraphicsCall(guestCall, call)) return 0;
+    switch(op) {
+        case 1: { // CGPDFPageGetRotationAngle
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CGPDFPageRef page = SlotHostObject<CGPDFPageRef>(call, 0);
+            if(!page || CFGetTypeID(page) != CGPDFPageGetTypeID()) return 0;
+            return static_cast<u32>(CGPDFPageGetRotationAngle(page));
+        }
+        case 2: { // CGPDFDocumentIsEncrypted
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CGPDFDocumentRef document =
+                SlotHostObject<CGPDFDocumentRef>(call, 0);
+            if(!document ||
+               CFGetTypeID(document) != CGPDFDocumentGetTypeID()) return 0;
+            return CGPDFDocumentIsEncrypted(document) ? 1u : 0u;
+        }
+        case 3: { // CGPDFDocumentIsUnlocked
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CGPDFDocumentRef document =
+                SlotHostObject<CGPDFDocumentRef>(call, 0);
+            if(!document ||
+               CFGetTypeID(document) != CGPDFDocumentGetTypeID()) return 0;
+            return CGPDFDocumentIsUnlocked(document) ? 1u : 0u;
+        }
+        case 4: { // CGPDFDocumentUnlockWithPassword
+            if(!RequireCoreGraphicsSlots(call, 2)) return 0;
+            CGPDFDocumentRef document =
+                SlotHostObject<CGPDFDocumentRef>(call, 0);
+            const u32 guestPassword = SlotU32(call, 1);
+            if(!document ||
+               CFGetTypeID(document) != CGPDFDocumentGetTypeID()) return 0;
+            if(!guestPassword) {
+                return CGPDFDocumentUnlockWithPassword(document, "") ? 1u : 0u;
+            }
+            char buffer[1024] = {};
+            size_t len = 0;
+            while(len + 1 < sizeof(buffer)) {
+                char c = 0;
+                if(Dynarmic_mem_1read(guestPassword + len, 1, &c) != 0)
+                    return 0;
+                buffer[len++] = c;
+                if(c == '\0') break;
+            }
+            buffer[sizeof(buffer) - 1] = '\0';
+            return CGPDFDocumentUnlockWithPassword(document, buffer) ? 1u : 0u;
+        }
+        case 5: { // CGPDFPageRetain
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CGPDFPageRef page = SlotHostObject<CGPDFPageRef>(call, 0);
+            if(!page || CFGetTypeID(page) != CGPDFPageGetTypeID()) return 0;
+            return LC32GuestObjectForOwnedHostObject(CGPDFPageRetain(page));
+        }
+        case 6: { // CGPDFPageRelease
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CGPDFPageRef page = SlotHostObject<CGPDFPageRef>(call, 0);
+            if(!page || CFGetTypeID(page) != CGPDFPageGetTypeID()) return 0;
+            CGPDFPageRelease(page);
+            return 0;
+        }
+        default:
+            return 0;
+    }
 }
 
 __END_DECLS

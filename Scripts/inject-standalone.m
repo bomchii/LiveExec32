@@ -42,6 +42,54 @@ static BOOL IsVersion(id version) {
     return YES;
 }
 
+static NSString *NormalizeMinimumOSVersion(id raw) {
+    if(!raw) return nil;
+    NSString *text = nil;
+    if([raw isKindOfClass:NSString.class]) {
+        text = [raw stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    } else if([raw isKindOfClass:NSNumber.class]) {
+        text = [raw stringValue];
+    } else {
+        return nil;
+    }
+    if(!text.length) return nil;
+    if(IsVersion(text)) return text;
+
+    // Coerce legacy version strings (e.g. "5.0.0.1" or "4.3a") to up to
+    // three numeric components.
+    NSArray *parts = [text componentsSeparatedByString:@"."];
+    NSMutableArray *normalized = [NSMutableArray array];
+    for(NSString *part in parts) {
+        if(normalized.count >= 3) break;
+        NSScanner *scanner = [NSScanner scannerWithString:part];
+        NSInteger value = -1;
+        if([scanner scanInteger:&value] && value >= 0) {
+            [normalized addObject:[NSString stringWithFormat:@"%ld", (long)value]];
+        } else {
+            break;
+        }
+    }
+    NSString *candidate = [normalized componentsJoinedByString:@"."];
+    return IsVersion(candidate) ? candidate : nil;
+}
+
+static uint32_t SliceSDKVersion(const LC32MachOSlice *slice) {
+    if(slice->hasVersionMinIPhoneOS) return slice->versionMinIPhoneOSSDK;
+    if(slice->hasBuildVersion && slice->buildVersionPlatform == PLATFORM_IOS)
+        return slice->buildVersionSDK;
+    return 0;
+}
+
+static uint32_t GuestSDKVersion(const LC32MachOImage *guest) {
+    uint32_t best = 0;
+    for(uint32_t i = 0; i < guest->count; ++i) {
+        const uint32_t sdk = SliceSDKVersion(&guest->slices[i]);
+        if(sdk > best) best = sdk;
+    }
+    return best;
+}
+
 int main(int argc, const char *argv[]) {
     if(argc != 3) return 2;
     @autoreleasepool {
@@ -77,10 +125,29 @@ int main(int argc, const char *argv[]) {
 
         NSString *minimum = runtimeInfo[@"MinimumOSVersion"];
         if(!IsVersion(minimum)) Fail(@"invalid runtime MinimumOSVersion");
-        id originalMinimum = info[@"MinimumOSVersion"];
-        if(originalMinimum && !IsVersion(originalMinimum)) Fail(@"invalid game MinimumOSVersion");
+        id rawOriginalMinimum = info[@"MinimumOSVersion"];
+        NSString *originalMinimum = NormalizeMinimumOSVersion(rawOriginalMinimum);
+        if(rawOriginalMinimum && !originalMinimum) {
+            fprintf(stderr, "inject-standalone: warning: replacing unrecognized game MinimumOSVersion with %s\n",
+                    minimum.UTF8String);
+        }
         if(!originalMinimum || [originalMinimum compare:minimum options:NSNumericSearch] == NSOrderedAscending)
             info[@"MinimumOSVersion"] = minimum;
+
+        const uint32_t guestSDK = GuestSDKVersion(&guest);
+        if(guestSDK < 0x00090000u && !info[@"NSAppTransportSecurity"]) {
+            info[@"NSAppTransportSecurity"] = @{@"NSAllowsArbitraryLoads": @YES};
+        }
+        if(!info[@"UIFileSharingEnabled"]) {
+            info[@"UIFileSharingEnabled"] = @YES;
+        }
+        if(!info[@"LSSupportsOpeningDocumentsInPlace"]) {
+            info[@"LSSupportsOpeningDocumentsInPlace"] = @YES;
+        }
+        if(!info[@"UIDesignRequiresCompatibility"]) {
+            info[@"UIDesignRequiresCompatibility"] = @YES;
+        }
+
         id capabilities = info[@"UIRequiredDeviceCapabilities"];
         NSArray *architectureCapabilities = @[@"armv6", @"armv7", @"armv7s", @"arm64", @"arm64e"];
         if([capabilities isKindOfClass:NSDictionary.class]) {

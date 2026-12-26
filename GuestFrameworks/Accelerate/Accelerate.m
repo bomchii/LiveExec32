@@ -14,9 +14,13 @@
 
 static pthread_once_t dispatcherOnce = PTHREAD_ONCE_INIT;
 static uint64_t dispatcher;
+static uint64_t fft2dZriptDispatcher;
+static uint64_t fft2dZiptDispatcher;
 
 static void ResolveDispatcher(void) {
     dispatcher = LC32Dlsym("LC32_Accelerate_Dispatch", YES);
+    fft2dZriptDispatcher = LC32Dlsym("LC32_Accelerate_FFT2D_ZRIPT", YES);
+    fft2dZiptDispatcher = LC32Dlsym("LC32_Accelerate_FFT2D_ZIPT", YES);
 }
 
 static void Dispatch(LC32AccelerateOpcode operation,
@@ -622,6 +626,117 @@ void vDSP_destroy_fftsetup(FFTSetup __setup) {
     free(setup->cosTable);
     free(setup->sinTable);
     free(setup);
+}
+
+static void LC32DispatchFFT2D(FFTSetup setup, const DSPSplitComplex *c,
+        vDSP_Stride ic0, vDSP_Stride ic1,
+        vDSP_Length log2n0, vDSP_Length log2n1,
+        FFTDirection direction, int realPacked) {
+    const LC32FFTSetup *guestSetup = (const LC32FFTSetup *)setup;
+    if(!guestSetup || !c || !c->realp || !c->imagp) return;
+    pthread_once(&dispatcherOnce, ResolveDispatcher);
+    uint64_t target = realPacked ? fft2dZriptDispatcher : fft2dZiptDispatcher;
+    const LC32AccelerateFFT2DCall call = {
+        .version = LC32AccelerateABIVersion,
+        .setupLog2n = (uint32_t)guestSetup->log2n,
+        .setupRadix = (uint32_t)guestSetup->radix,
+        .realp = (uint32_t)(uintptr_t)c->realp,
+        .imagp = (uint32_t)(uintptr_t)c->imagp,
+        .ic0 = (int32_t)ic0,
+        .ic1 = (int32_t)ic1,
+        .log2n0 = (uint32_t)log2n0,
+        .log2n1 = (uint32_t)log2n1,
+        .direction = (int32_t)direction,
+    };
+    if(!target || !LC32InvokeHostCRet32(target,
+            (uint32_t)(uintptr_t)&call, 0)) {
+        CRSetCrashLogMessage("Accelerate vDSP_fft2d bridge failed");
+    }
+}
+
+static void LC32CopySplit2D(const DSPSplitComplex *src,
+        vDSP_Stride srcIC0, vDSP_Stride srcIC1,
+        const DSPSplitComplex *dst,
+        vDSP_Stride dstIC0, vDSP_Stride dstIC1,
+        size_t n0, size_t n1) {
+    const vDSP_Stride sRowStride = srcIC1 ? srcIC1 : (srcIC0 * (vDSP_Stride)n0);
+    const vDSP_Stride dRowStride = dstIC1 ? dstIC1 : (dstIC0 * (vDSP_Stride)n0);
+    for(size_t row = 0; row < n1; ++row) {
+        const vDSP_Stride sBase = (vDSP_Stride)row * sRowStride;
+        const vDSP_Stride dBase = (vDSP_Stride)row * dRowStride;
+        for(size_t col = 0; col < n0; ++col) {
+            const vDSP_Stride si = sBase + (vDSP_Stride)col * srcIC0;
+            const vDSP_Stride di = dBase + (vDSP_Stride)col * dstIC0;
+            dst->realp[di] = src->realp[si];
+            dst->imagp[di] = src->imagp[si];
+        }
+    }
+}
+
+void vDSP_fft2d_zript(FFTSetup setup, const DSPSplitComplex *c,
+        vDSP_Stride ic0, vDSP_Stride ic1,
+        const DSPSplitComplex *buffer __attribute__((unused)),
+        vDSP_Length log2n0, vDSP_Length log2n1, FFTDirection direction) {
+    LC32DispatchFFT2D(setup, c, ic0, ic1, log2n0, log2n1, direction, 1);
+}
+
+void vDSP_fft2d_zrip(FFTSetup setup, const DSPSplitComplex *c,
+        vDSP_Stride ic0, vDSP_Stride ic1,
+        vDSP_Length log2n0, vDSP_Length log2n1, FFTDirection direction) {
+    LC32DispatchFFT2D(setup, c, ic0, ic1, log2n0, log2n1, direction, 1);
+}
+
+void vDSP_fft2d_zropt(FFTSetup setup, const DSPSplitComplex *a,
+        vDSP_Stride ia0, vDSP_Stride ia1,
+        const DSPSplitComplex *c, vDSP_Stride ic0, vDSP_Stride ic1,
+        const DSPSplitComplex *buffer __attribute__((unused)),
+        vDSP_Length log2n0, vDSP_Length log2n1, FFTDirection direction) {
+    if(!a || !a->realp || !a->imagp || !c || !c->realp || !c->imagp ||
+       log2n0 == 0 || log2n0 > 20 || log2n1 > 20) return;
+    LC32CopySplit2D(a, ia0, ia1, c, ic0, ic1,
+        (size_t)1 << (log2n0 - 1), (size_t)1 << log2n1);
+    LC32DispatchFFT2D(setup, c, ic0, ic1, log2n0, log2n1, direction, 1);
+}
+
+void vDSP_fft2d_zrop(FFTSetup setup, const DSPSplitComplex *a,
+        vDSP_Stride ia0, vDSP_Stride ia1,
+        const DSPSplitComplex *c, vDSP_Stride ic0, vDSP_Stride ic1,
+        vDSP_Length log2n0, vDSP_Length log2n1, FFTDirection direction) {
+    vDSP_fft2d_zropt(setup, a, ia0, ia1, c, ic0, ic1, NULL,
+        log2n0, log2n1, direction);
+}
+
+void vDSP_fft2d_zipt(FFTSetup setup, const DSPSplitComplex *c,
+        vDSP_Stride ic0, vDSP_Stride ic1,
+        const DSPSplitComplex *buffer __attribute__((unused)),
+        vDSP_Length log2n0, vDSP_Length log2n1, FFTDirection direction) {
+    LC32DispatchFFT2D(setup, c, ic0, ic1, log2n0, log2n1, direction, 0);
+}
+
+void vDSP_fft2d_zip(FFTSetup setup, const DSPSplitComplex *c,
+        vDSP_Stride ic0, vDSP_Stride ic1,
+        vDSP_Length log2n0, vDSP_Length log2n1, FFTDirection direction) {
+    LC32DispatchFFT2D(setup, c, ic0, ic1, log2n0, log2n1, direction, 0);
+}
+
+void vDSP_fft2d_zopt(FFTSetup setup, const DSPSplitComplex *a,
+        vDSP_Stride ia0, vDSP_Stride ia1,
+        const DSPSplitComplex *c, vDSP_Stride ic0, vDSP_Stride ic1,
+        const DSPSplitComplex *buffer __attribute__((unused)),
+        vDSP_Length log2n0, vDSP_Length log2n1, FFTDirection direction) {
+    if(!a || !a->realp || !a->imagp || !c || !c->realp || !c->imagp ||
+       log2n0 > 20 || log2n1 > 20) return;
+    LC32CopySplit2D(a, ia0, ia1, c, ic0, ic1,
+        (size_t)1 << log2n0, (size_t)1 << log2n1);
+    LC32DispatchFFT2D(setup, c, ic0, ic1, log2n0, log2n1, direction, 0);
+}
+
+void vDSP_fft2d_zop(FFTSetup setup, const DSPSplitComplex *a,
+        vDSP_Stride ia0, vDSP_Stride ia1,
+        const DSPSplitComplex *c, vDSP_Stride ic0, vDSP_Stride ic1,
+        vDSP_Length log2n0, vDSP_Length log2n1, FFTDirection direction) {
+    vDSP_fft2d_zopt(setup, a, ia0, ia1, c, ic0, ic1, NULL,
+        log2n0, log2n1, direction);
 }
 
 void vDSP_ctoz(const DSPComplex *__C, vDSP_Stride __IC,
@@ -1373,65 +1488,363 @@ vImage_Error vImageBoxConvolve_ARGB8888(const vImage_Buffer *src,
 
     const int64_t halfW = (int64_t)(kernel_width / 2);
     const int64_t halfH = (int64_t)(kernel_height / 2);
+    const int64_t kw = (int64_t)kernel_width;
+    const int64_t kh = (int64_t)kernel_height;
     const int64_t srcW = (int64_t)src->width;
     const int64_t srcH = (int64_t)src->height;
+    const size_t dstW = (size_t)dest->width;
+    const size_t dstH = (size_t)dest->height;
     const Pixel_8 zeroBg[4] = {0, 0, 0, 0};
     const Pixel_8 *bg = useBg ? backgroundColor : zeroBg;
     uint8_t *dstBase = (uint8_t *)dest->data;
 
-    for(vImagePixelCount dy = 0; dy < dest->height; ++dy) {
-        const int64_t centerY = (int64_t)srcOffsetToROI_Y + (int64_t)dy;
-        uint8_t *dRow = dstBase + (size_t)dy * dest->rowBytes;
-        for(vImagePixelCount dx = 0; dx < dest->width; ++dx) {
-            const int64_t centerX = (int64_t)srcOffsetToROI_X + (int64_t)dx;
-            uint64_t sum[4] = {0, 0, 0, 0};
-            uint64_t count = 0;
-            for(uint32_t ky = 0; ky < kernel_height; ++ky) {
-                int64_t sy = centerY + (int64_t)ky - halfH;
-                int yOOB = (sy < 0 || sy >= srcH);
-                if(yOOB && useEdge) {
-                    sy = (sy < 0) ? 0 : (srcH - 1);
-                    yOOB = 0;
+    // Separable O(W*H) sliding-window box filter using exact 64-bit sums so
+    // there is zero rounding drift between horizontal and vertical passes.
+    if(dstW > SIZE_MAX / (4u * sizeof(uint64_t)) ||
+       (size_t)srcH > SIZE_MAX / (dstW * 4u * sizeof(uint64_t))) {
+        free(tempSrc);
+        return kvImageMemoryAllocationError;
+    }
+    const size_t rowSumElems = dstW * 4u;
+    uint64_t *hSums = (uint64_t *)malloc((size_t)srcH * rowSumElems * sizeof(uint64_t));
+    uint64_t *hCounts = (uint64_t *)malloc(dstW * sizeof(uint64_t));
+    uint64_t *colSums = (uint64_t *)calloc(rowSumElems, sizeof(uint64_t));
+    if(!hSums || !hCounts || !colSums) {
+        free(hSums);
+        free(hCounts);
+        free(colSums);
+        free(tempSrc);
+        return kvImageMemoryAllocationError;
+    }
+
+    // Precompute horizontal valid counts per destination column.
+    for(size_t dx = 0; dx < dstW; ++dx) {
+        const int64_t centerX = (int64_t)srcOffsetToROI_X + (int64_t)dx;
+        if(useTrunc) {
+            int64_t x0 = centerX - halfW;
+            int64_t x1 = x0 + kw;
+            if(x0 < 0) x0 = 0;
+            if(x1 > srcW) x1 = srcW;
+            hCounts[dx] = (x1 > x0) ? (uint64_t)(x1 - x0) : 0u;
+        } else {
+            hCounts[dx] = (uint64_t)kw;
+        }
+    }
+
+    // Pass 1: horizontal sliding window over each source row.
+    const int64_t roiX0 = (int64_t)srcOffsetToROI_X - halfW;
+    for(int64_t sy = 0; sy < srcH; ++sy) {
+        const uint8_t *sRow = srcBase + (size_t)sy * srcRowBytes;
+        uint64_t *dstSum = hSums + (size_t)sy * rowSumElems;
+        uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        // Initialize window for dx = 0: [roiX0, roiX0 + kw).
+        for(int64_t k = 0; k < kw; ++k) {
+            int64_t sx = roiX0 + k;
+            if(sx < 0 || sx >= srcW) {
+                if(useEdge) {
+                    sx = (sx < 0) ? 0 : (srcW - 1);
+                    const uint8_t *sp = sRow + (size_t)sx * 4u;
+                    s0 += sp[0]; s1 += sp[1]; s2 += sp[2]; s3 += sp[3];
+                } else if(!useTrunc) {
+                    s0 += bg[0]; s1 += bg[1]; s2 += bg[2]; s3 += bg[3];
                 }
-                for(uint32_t kx = 0; kx < kernel_width; ++kx) {
-                    int64_t sx = centerX + (int64_t)kx - halfW;
-                    int xOOB = (sx < 0 || sx >= srcW);
-                    if(xOOB && useEdge) {
-                        sx = (sx < 0) ? 0 : (srcW - 1);
-                        xOOB = 0;
-                    }
-                    if(yOOB || xOOB) {
-                        if(!useTrunc) {
-                            sum[0] += bg[0];
-                            sum[1] += bg[1];
-                            sum[2] += bg[2];
-                            sum[3] += bg[3];
-                            ++count;
-                        }
-                    } else {
-                        const uint8_t *sp = srcBase +
-                            (size_t)sy * srcRowBytes + (size_t)sx * 4;
-                        sum[0] += sp[0];
-                        sum[1] += sp[1];
-                        sum[2] += sp[2];
-                        sum[3] += sp[3];
-                        ++count;
-                    }
-                }
+            } else {
+                const uint8_t *sp = sRow + (size_t)sx * 4u;
+                s0 += sp[0]; s1 += sp[1]; s2 += sp[2]; s3 += sp[3];
             }
-            uint8_t *dp = dRow + (size_t)dx * 4;
-            if(count == 0) {
+        }
+        dstSum[0] = s0; dstSum[1] = s1; dstSum[2] = s2; dstSum[3] = s3;
+        for(size_t dx = 1; dx < dstW; ++dx) {
+            const int64_t remX = roiX0 + (int64_t)dx - 1;
+            const int64_t addX = remX + kw;
+            if(remX < 0 || remX >= srcW) {
+                if(useEdge) {
+                    const int64_t cx = (remX < 0) ? 0 : (srcW - 1);
+                    const uint8_t *sp = sRow + (size_t)cx * 4u;
+                    s0 -= sp[0]; s1 -= sp[1]; s2 -= sp[2]; s3 -= sp[3];
+                } else if(!useTrunc) {
+                    s0 -= bg[0]; s1 -= bg[1]; s2 -= bg[2]; s3 -= bg[3];
+                }
+            } else {
+                const uint8_t *sp = sRow + (size_t)remX * 4u;
+                s0 -= sp[0]; s1 -= sp[1]; s2 -= sp[2]; s3 -= sp[3];
+            }
+            if(addX < 0 || addX >= srcW) {
+                if(useEdge) {
+                    const int64_t cx = (addX < 0) ? 0 : (srcW - 1);
+                    const uint8_t *sp = sRow + (size_t)cx * 4u;
+                    s0 += sp[0]; s1 += sp[1]; s2 += sp[2]; s3 += sp[3];
+                } else if(!useTrunc) {
+                    s0 += bg[0]; s1 += bg[1]; s2 += bg[2]; s3 += bg[3];
+                }
+            } else {
+                const uint8_t *sp = sRow + (size_t)addX * 4u;
+                s0 += sp[0]; s1 += sp[1]; s2 += sp[2]; s3 += sp[3];
+            }
+            const size_t o = dx * 4u;
+            dstSum[o] = s0; dstSum[o + 1] = s1;
+            dstSum[o + 2] = s2; dstSum[o + 3] = s3;
+        }
+    }
+
+    // Pass 2: vertical sliding window over horizontal sums.
+    const int64_t roiY0 = (int64_t)srcOffsetToROI_Y - halfH;
+    uint64_t *bgRowSum = NULL;
+    if(!useEdge && !useTrunc) {
+        bgRowSum = (uint64_t *)malloc(4u * sizeof(uint64_t));
+        if(!bgRowSum) {
+            free(hSums);
+            free(hCounts);
+            free(colSums);
+            free(tempSrc);
+            return kvImageMemoryAllocationError;
+        }
+        bgRowSum[0] = (uint64_t)bg[0] * (uint64_t)kw;
+        bgRowSum[1] = (uint64_t)bg[1] * (uint64_t)kw;
+        bgRowSum[2] = (uint64_t)bg[2] * (uint64_t)kw;
+        bgRowSum[3] = (uint64_t)bg[3] * (uint64_t)kw;
+    }
+
+    // Helper macro to add/subtract a row (in-bounds, edge-clamped, or bg).
+    #define LC32_BOX_ACCUM_ROW(rowIdx, op) do { \
+        const int64_t _r = (rowIdx); \
+        if(_r < 0 || _r >= srcH) { \
+            if(useEdge) { \
+                const int64_t _cr = (_r < 0) ? 0 : (srcH - 1); \
+                const uint64_t *_hs = hSums + (size_t)_cr * rowSumElems; \
+                for(size_t _i = 0; _i < rowSumElems; ++_i) colSums[_i] op _hs[_i]; \
+            } else if(!useTrunc) { \
+                for(size_t _x = 0; _x < dstW; ++_x) { \
+                    const size_t _o = _x * 4u; \
+                    colSums[_o] op bgRowSum[0]; \
+                    colSums[_o + 1] op bgRowSum[1]; \
+                    colSums[_o + 2] op bgRowSum[2]; \
+                    colSums[_o + 3] op bgRowSum[3]; \
+                } \
+            } \
+        } else { \
+            const uint64_t *_hs = hSums + (size_t)_r * rowSumElems; \
+            for(size_t _i = 0; _i < rowSumElems; ++_i) colSums[_i] op _hs[_i]; \
+        } \
+    } while(0)
+
+    for(int64_t k = 0; k < kh; ++k) {
+        LC32_BOX_ACCUM_ROW(roiY0 + k, +=);
+    }
+
+    for(size_t dy = 0; dy < dstH; ++dy) {
+        if(dy > 0) {
+            const int64_t remY = roiY0 + (int64_t)dy - 1;
+            const int64_t addY = remY + kh;
+            LC32_BOX_ACCUM_ROW(remY, -=);
+            LC32_BOX_ACCUM_ROW(addY, +=);
+        }
+        uint64_t vCount = (uint64_t)kh;
+        if(useTrunc) {
+            int64_t y0 = roiY0 + (int64_t)dy;
+            int64_t y1 = y0 + kh;
+            if(y0 < 0) y0 = 0;
+            if(y1 > srcH) y1 = srcH;
+            vCount = (y1 > y0) ? (uint64_t)(y1 - y0) : 0u;
+        }
+        uint8_t *dRow = dstBase + dy * dest->rowBytes;
+        for(size_t dx = 0; dx < dstW; ++dx) {
+            const uint64_t count = hCounts[dx] * vCount;
+            uint8_t *dp = dRow + dx * 4u;
+            if(count == 0u) {
                 dp[0] = 0; dp[1] = 0; dp[2] = 0; dp[3] = 0;
             } else {
                 const uint64_t half = count / 2u;
-                dp[0] = (uint8_t)((sum[0] + half) / count);
-                dp[1] = (uint8_t)((sum[1] + half) / count);
-                dp[2] = (uint8_t)((sum[2] + half) / count);
-                dp[3] = (uint8_t)((sum[3] + half) / count);
+                const size_t o = dx * 4u;
+                dp[0] = (uint8_t)((colSums[o] + half) / count);
+                dp[1] = (uint8_t)((colSums[o + 1] + half) / count);
+                dp[2] = (uint8_t)((colSums[o + 2] + half) / count);
+                dp[3] = (uint8_t)((colSums[o + 3] + half) / count);
+            }
+        }
+    }
+    #undef LC32_BOX_ACCUM_ROW
+
+    free(bgRowSum);
+    free(hSums);
+    free(hCounts);
+    free(colSums);
+    free(tempSrc);
+    return kvImageNoError;
+}
+
+vImage_Error vImageTentConvolve_ARGB8888(const vImage_Buffer *src,
+        const vImage_Buffer *dest, void *tempBuffer,
+        vImagePixelCount srcOffsetToROI_X, vImagePixelCount srcOffsetToROI_Y,
+        uint32_t kernel_height, uint32_t kernel_width,
+        const Pixel_8 backgroundColor[4], vImage_Flags flags) {
+    (void)tempBuffer;
+    if(!src || !dest) return kvImageNullPointerArgument;
+    if(flags & kvImageGetTempBufferSize) return 0;
+    if(!src->data || !dest->data) return kvImageNullPointerArgument;
+    if(kernel_height == 0 || kernel_width == 0) return kvImageInvalidKernelSize;
+    if(dest->width == 0 || dest->height == 0) return kvImageNoError;
+    if(src->width == 0 || src->height == 0) return kvImageInvalidParameter;
+
+    // A tent filter of size k decomposes into two box filters of sizes
+    // k1 = k / 2 + 1 and k2 = (k + 1) / 2 (with k1 + k2 - 1 == k).
+    const uint32_t kw1 = kernel_width / 2u + 1u;
+    const uint32_t kw2 = (kernel_width + 1u) / 2u;
+    const uint32_t kh1 = kernel_height / 2u + 1u;
+    const uint32_t kh2 = (kernel_height + 1u) / 2u;
+    if(kw2 <= 1u && kh2 <= 1u) {
+        return vImageBoxConvolve_ARGB8888(src, dest, NULL,
+            srcOffsetToROI_X, srcOffsetToROI_Y,
+            kh1, kw1, backgroundColor, flags);
+    }
+
+    const size_t interRowBytes = (size_t)src->width * 4u;
+    uint8_t *interData = (uint8_t *)malloc((size_t)src->height * interRowBytes);
+    if(!interData) return kvImageMemoryAllocationError;
+    vImage_Buffer inter = {
+        .data = interData,
+        .height = src->height,
+        .width = src->width,
+        .rowBytes = interRowBytes,
+    };
+    vImage_Error err = vImageBoxConvolve_ARGB8888(src, &inter, NULL,
+        0, 0, kh1, kw1, backgroundColor, flags);
+    if(err == kvImageNoError) {
+        err = vImageBoxConvolve_ARGB8888(&inter, dest, NULL,
+            srcOffsetToROI_X, srcOffsetToROI_Y,
+            kh2, kw2, backgroundColor, flags);
+    }
+    free(interData);
+    return err;
+}
+
+vImage_Error vImageRotate90_ARGB8888(const vImage_Buffer *src,
+        const vImage_Buffer *dest, uint8_t rotationConstant,
+        const Pixel_8 backColor[4], vImage_Flags flags) {
+    if(!src || !dest || !src->data || !dest->data)
+        return kvImageNullPointerArgument;
+    if(flags & kvImageGetTempBufferSize) return 0;
+    const int useBg = (flags & kvImageBackgroundColorFill) != 0;
+    if(useBg && !backColor) return kvImageNullPointerArgument;
+
+    uint8_t *tempSrc = NULL;
+    const uint8_t *srcBase = (const uint8_t *)src->data;
+    size_t srcRowBytes = src->rowBytes;
+    if(LC32BuffersMayOverlap(src, dest)) {
+        tempSrc = LC32CopyBufferPacked(src);
+        if(!tempSrc) return kvImageMemoryAllocationError;
+        srcBase = tempSrc;
+        srcRowBytes = (size_t)src->width * 4u;
+    }
+
+    const uint8_t rot = rotationConstant & 3u;
+    const size_t srcW = (size_t)src->width;
+    const size_t srcH = (size_t)src->height;
+    const size_t dstW = (size_t)dest->width;
+    const size_t dstH = (size_t)dest->height;
+    const Pixel_8 zeroBg[4] = {0, 0, 0, 0};
+    const Pixel_8 *bg = useBg ? backColor : zeroBg;
+    uint8_t *dstBase = (uint8_t *)dest->data;
+
+    for(size_t dy = 0; dy < dstH; ++dy) {
+        uint8_t *dRow = dstBase + dy * dest->rowBytes;
+        for(size_t dx = 0; dx < dstW; ++dx) {
+            size_t sx = 0, sy = 0;
+            int inBounds = 0;
+            switch(rot) {
+                case 0: // 0 degrees
+                    sx = dx; sy = dy;
+                    inBounds = (sx < srcW && sy < srcH);
+                    break;
+                case 1: // 90 degrees CCW
+                    if(dx < srcH && dy < srcW) {
+                        sx = srcW - 1u - dy;
+                        sy = dx;
+                        inBounds = 1;
+                    }
+                    break;
+                case 2: // 180 degrees
+                    if(dx < srcW && dy < srcH) {
+                        sx = srcW - 1u - dx;
+                        sy = srcH - 1u - dy;
+                        inBounds = 1;
+                    }
+                    break;
+                case 3: // 90 degrees CW
+                    if(dx < srcH && dy < srcW) {
+                        sx = dy;
+                        sy = srcH - 1u - dx;
+                        inBounds = 1;
+                    }
+                    break;
+            }
+            uint8_t *dp = dRow + dx * 4u;
+            if(inBounds) {
+                const uint8_t *sp = srcBase + sy * srcRowBytes + sx * 4u;
+                memcpy(dp, sp, 4u);
+            } else {
+                memcpy(dp, bg, 4u);
             }
         }
     }
 
+    free(tempSrc);
+    return kvImageNoError;
+}
+
+vImage_Error vImageHorizontalReflect_ARGB8888(const vImage_Buffer *src,
+        const vImage_Buffer *dest, vImage_Flags flags) {
+    (void)flags;
+    if(!src || !dest || !src->data || !dest->data)
+        return kvImageNullPointerArgument;
+    if(src->width != dest->width || src->height != dest->height)
+        return kvImageBufferSizeMismatch;
+    uint8_t *tempSrc = NULL;
+    const uint8_t *srcBase = (const uint8_t *)src->data;
+    size_t srcRowBytes = src->rowBytes;
+    if(LC32BuffersMayOverlap(src, dest)) {
+        tempSrc = LC32CopyBufferPacked(src);
+        if(!tempSrc) return kvImageMemoryAllocationError;
+        srcBase = tempSrc;
+        srcRowBytes = (size_t)src->width * 4u;
+    }
+    const size_t w = (size_t)src->width;
+    const size_t h = (size_t)src->height;
+    uint8_t *dstBase = (uint8_t *)dest->data;
+    for(size_t y = 0; y < h; ++y) {
+        const uint8_t *sRow = srcBase + y * srcRowBytes;
+        uint8_t *dRow = dstBase + y * dest->rowBytes;
+        for(size_t x = 0; x < w; ++x) {
+            memcpy(dRow + x * 4u, sRow + (w - 1u - x) * 4u, 4u);
+        }
+    }
+    free(tempSrc);
+    return kvImageNoError;
+}
+
+vImage_Error vImageVerticalReflect_ARGB8888(const vImage_Buffer *src,
+        const vImage_Buffer *dest, vImage_Flags flags) {
+    (void)flags;
+    if(!src || !dest || !src->data || !dest->data)
+        return kvImageNullPointerArgument;
+    if(src->width != dest->width || src->height != dest->height)
+        return kvImageBufferSizeMismatch;
+    uint8_t *tempSrc = NULL;
+    const uint8_t *srcBase = (const uint8_t *)src->data;
+    size_t srcRowBytes = src->rowBytes;
+    if(LC32BuffersMayOverlap(src, dest)) {
+        tempSrc = LC32CopyBufferPacked(src);
+        if(!tempSrc) return kvImageMemoryAllocationError;
+        srcBase = tempSrc;
+        srcRowBytes = (size_t)src->width * 4u;
+    }
+    const size_t rowCopy = (size_t)src->width * 4u;
+    const size_t h = (size_t)src->height;
+    uint8_t *dstBase = (uint8_t *)dest->data;
+    for(size_t y = 0; y < h; ++y) {
+        memcpy(dstBase + y * dest->rowBytes,
+            srcBase + (h - 1u - y) * srcRowBytes, rowCopy);
+    }
     free(tempSrc);
     return kvImageNoError;
 }
@@ -1584,6 +1997,33 @@ static vImage_Error LC32UnpremultiplyData_AlphaLast8888(
                 dp[1] = (uint8_t)(c1 > 255u ? 255u : c1);
                 dp[2] = (uint8_t)(c2 > 255u ? 255u : c2);
             }
+        }
+    }
+    return kvImageNoError;
+}
+
+vImage_Error vImagePremultiplyData_RGBA8888(const vImage_Buffer *src,
+        const vImage_Buffer *dest, vImage_Flags flags) {
+    (void)flags;
+    if(!src || !dest || !src->data || !dest->data) {
+        return kvImageNullPointerArgument;
+    }
+    if(src->width != dest->width || src->height != dest->height) {
+        return kvImageBufferSizeMismatch;
+    }
+    const uint8_t *srcBase = (const uint8_t *)src->data;
+    uint8_t *dstBase = (uint8_t *)dest->data;
+    for(vImagePixelCount y = 0; y < src->height; ++y) {
+        const uint8_t *sRow = srcBase + (size_t)y * src->rowBytes;
+        uint8_t *dRow = dstBase + (size_t)y * dest->rowBytes;
+        for(vImagePixelCount x = 0; x < src->width; ++x) {
+            const uint8_t *sp = sRow + (size_t)x * 4u;
+            uint8_t *dp = dRow + (size_t)x * 4u;
+            const uint32_t a = sp[3];
+            dp[0] = (uint8_t)((sp[0] * a + 127u) / 255u);
+            dp[1] = (uint8_t)((sp[1] * a + 127u) / 255u);
+            dp[2] = (uint8_t)((sp[2] * a + 127u) / 255u);
+            dp[3] = (uint8_t)a;
         }
     }
     return kvImageNoError;

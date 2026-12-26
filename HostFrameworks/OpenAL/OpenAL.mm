@@ -645,9 +645,48 @@ static void HandleOpenALAudioInterruption(BOOL began) {
 
 @interface LC32OpenALInterruptionObserver : NSObject
 - (void)handleInterruption:(NSNotification *)notification;
+- (void)handleRouteChange:(NSNotification *)notification;
+- (void)handleMediaServicesReset:(NSNotification *)notification;
+- (void)scheduleContextRecovery;
 @end
 
 @implementation LC32OpenALInterruptionObserver
+- (void)scheduleContextRecovery {
+    // Allow iOS Bluetooth HFP/A2DP route transitions and media resets to settle
+    // before suspending, reactivating AVAudioSession, and resuming OpenAL.
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW,
+            static_cast<int64_t>(100 * NSEC_PER_MSEC)),
+        dispatch_get_main_queue(), ^{
+            HandleOpenALAudioInterruption(YES);
+            if(!UseSilentSimulatorContext()) {
+                Class avClass = NSClassFromString(@"AVAudioSession");
+                SEL sharedSel = sel_registerName("sharedInstance");
+                if(avClass && [avClass respondsToSelector:sharedSel]) {
+                    id session = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(
+                        avClass, sharedSel);
+                    SEL activeSel = sel_registerName("setActive:error:");
+                    if(session && [session respondsToSelector:activeSel]) {
+                        NSError *err = nil;
+                        reinterpret_cast<BOOL (*)(id, SEL, BOOL, NSError **)>(
+                            objc_msgSend)(session, activeSel, YES, &err);
+                    }
+                }
+            }
+            HandleOpenALAudioInterruption(NO);
+        });
+}
+
+- (void)handleRouteChange:(NSNotification *)notification {
+    (void)notification;
+    [self scheduleContextRecovery];
+}
+
+- (void)handleMediaServicesReset:(NSNotification *)notification {
+    (void)notification;
+    [self scheduleContextRecovery];
+}
+
 - (void)handleInterruption:(NSNotification *)notification {
     NSDictionary *info = notification.userInfo;
     if(!info) return;
@@ -704,6 +743,24 @@ static void EnsureOpenALInterruptionObserverInstalled() {
         [NSNotificationCenter.defaultCenter addObserver:observer
                                                  selector:@selector(handleInterruption:)
                                                      name:name
+                                                   object:session];
+        id *routeSym = reinterpret_cast<id *>(
+            dlsym(RTLD_DEFAULT, "AVAudioSessionRouteChangeNotification"));
+        NSString *routeName = (routeSym && *routeSym)
+            ? (NSString *)*routeSym
+            : @"AVAudioSessionRouteChangeNotification";
+        [NSNotificationCenter.defaultCenter addObserver:observer
+                                                 selector:@selector(handleRouteChange:)
+                                                     name:routeName
+                                                   object:session];
+        id *resetSym = reinterpret_cast<id *>(
+            dlsym(RTLD_DEFAULT, "AVAudioSessionMediaServicesWereResetNotification"));
+        NSString *resetName = (resetSym && *resetSym)
+            ? (NSString *)*resetSym
+            : @"AVAudioSessionMediaServicesWereResetNotification";
+        [NSNotificationCenter.defaultCenter addObserver:observer
+                                                 selector:@selector(handleMediaServicesReset:)
+                                                     name:resetName
                                                    object:session];
     });
 }

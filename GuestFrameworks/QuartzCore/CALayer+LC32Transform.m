@@ -88,3 +88,39 @@
 }
 
 @end
+
+@implementation CAReplicatorLayer (LC32Transform)
+
+- (CATransform3D)instanceTransform {
+    id value = [self valueForKey:@"instanceTransform"];
+    return [value isKindOfClass:[NSValue class]]
+        ? [value CATransform3DValue]
+        : CATransform3DIdentity;
+}
+
+- (void)setInstanceTransform:(CATransform3D)transform {
+    [self setValue:[NSValue valueWithCATransform3D:transform]
+            forKey:@"instanceTransform"];
+}
+
+@end
+
+@implementation CATextLayer (LC32Font)
+
+- (CFTypeRef)font {
+    static uint64_t hostSelector __attribute__((aligned(8)));
+    const uint64_t selector = LC32CachedHostSelector(
+        &hostSelector, @selector(font), NO);
+    return (__bridge CFTypeRef)LC32ReturnBorrowedGuestObject(
+        LC32InvokeHostObjectSelector(self.host_self, selector, (uint64_t)0));
+}
+
+- (void)setFont:(CFTypeRef)font {
+    static uint64_t hostSelector __attribute__((aligned(8)));
+    const uint64_t selector = LC32CachedHostSelector(
+        &hostSelector, @selector(setFont:), NO);
+    LC32InvokeHostSelector(self.host_self, selector,
+        font ? [(__bridge id)font host_self] : (uint64_t)0, (uint64_t)0);
+}
+
+@end

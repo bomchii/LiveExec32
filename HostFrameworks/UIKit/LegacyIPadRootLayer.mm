@@ -79,6 +79,13 @@ void ApplyClassicIPadRootTransform(UIWindow *window) {
     } @finally {
         window.autoresizesSubviews = prevAutoresize;
     }
+    if (@available(iOS 11.0, *)) {
+        UIViewController *root = window.rootViewController;
+        if (root) {
+            [root setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+            [root setNeedsUpdateOfHomeIndicatorAutoHidden];
+        }
+    }
 }
 
 } // namespace

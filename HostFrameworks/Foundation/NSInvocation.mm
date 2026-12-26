@@ -4,6 +4,70 @@
 #import "../LC32/host_selector_hooks.h"
 
 #include <array>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+// Tracks invocation-owned C-string copies (across 4 KB guest page boundaries)
+// and original guest pointers for NSInvocation getArgument:/setArgument: round-trips.
+@interface LC32InvocationCStringStore : NSObject {
+@public
+    std::mutex mutex;
+    struct Entry {
+        u32 guestPtr = 0;
+        std::string hostCopy;
+    };
+    std::unordered_map<int32_t, Entry> arguments;
+    Entry returnValue;
+}
+@end
+
+@implementation LC32InvocationCStringStore
+@end
+
+static const void *kLC32InvocationCStringStoreKey = &kLC32InvocationCStringStoreKey;
+
+static LC32InvocationCStringStore *LC32GetInvocationCStringStore(
+        NSInvocation *invocation, bool createIfMissing) {
+    if(!invocation) return nil;
+    @synchronized(invocation) {
+        LC32InvocationCStringStore *store =
+            objc_getAssociatedObject(invocation, kLC32InvocationCStringStoreKey);
+        if(!store && createIfMissing) {
+            store = [LC32InvocationCStringStore new];
+            objc_setAssociatedObject(invocation, kLC32InvocationCStringStoreKey,
+                store, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+#if !__has_feature(objc_arc)
+            [store release];
+#endif
+        }
+        return store;
+    }
+}
+
+static bool LC32ReadGuestCStringAcrossPages(u32 guestPtr, std::string &out) {
+    out.clear();
+    if(!guestPtr) return false;
+    constexpr size_t kMaxCStringBytes = 1024 * 1024;
+    u64 addr = guestPtr;
+    while(out.size() < kMaxCStringBytes) {
+        if(addr >= (UINT64_C(1) << 32)) return false;
+        const size_t pageOff = static_cast<size_t>(addr & DYN_PAGE_MASK);
+        const size_t chunkMax = std::min<size_t>(
+            DYN_PAGE_SIZE - pageOff, kMaxCStringBytes - out.size());
+        char *page = get_memory_page_with_permissions(addr, PROT_READ);
+        if(!page) return false;
+        const char *start = page + pageOff;
+        const char *nul = static_cast<const char *>(memchr(start, '\0', chunkMax));
+        if(nul) {
+            out.append(start, static_cast<size_t>(nul - start));
+            return true;
+        }
+        out.append(start, chunkMax);
+        addr += chunkMax;
+    }
+    return false;
+}
 
 // Guest addresses are integer arguments, never native void* values. These
 // methods are reached only by the guest bridge's per-class redirects.
@@ -43,6 +107,7 @@ static bool LC32IsCGFloatStructName(const char *type) {
         "{CGSize=", "{_CGSize=",
         "{CGRect=", "{_CGRect=",
         "{CGAffineTransform=", "{_CGAffineTransform=",
+        "{CATransform3D=", "{_CATransform3D=",
         "{UIEdgeInsets=", "{_UIEdgeInsets=",
         "{CGVector=", "{_CGVector=",
         "{UIOffset=", "{_UIOffset=",
@@ -96,8 +161,17 @@ static bool LC32PrepareStructLayouts(const char *type,
     return LC32PODStructType(type, 0, &guest) != 0;
 }
 
+static bool LC32GuestWriteBufferHasBytes(u32 guestStorage, size_t size) {
+    if(!guestStorage || u64(guestStorage) + size > (UINT64_C(1) << 32))
+        return false;
+    return guest_memory_range_has_permissions(guestStorage, size, PROT_WRITE);
+}
+
 static bool LC32PrepareHostInvocationValue(const char *type, u32 guestStorage,
-        LC32InvocationStorage &hostStorage) {
+        LC32InvocationStorage &hostStorage,
+        NSInvocation *invocation = nil,
+        bool isReturnValue = false,
+        int32_t argumentIndex = 0) {
     if(!guestStorage) return false;
     while(type && *type && strchr("rnNoORVA", *type)) type++;
     if(!type || !*type) return false;
@@ -231,15 +305,31 @@ static bool LC32PrepareHostInvocationValue(const char *type, u32 guestStorage,
         }
         case 'Q': {
             uint64_t value = 0;
-            if(!LC32ReadGuestInvocationValue(guestStorage, value))
+            if(LC32ReadGuestInvocationValue(guestStorage, value)) {
+                LC32StoreHostInvocationValue(hostStorage, value);
+                return nativeSize == sizeof(value);
+            }
+            // Guard native-signature NSUInteger (Q) against 4-byte ARM32 uint
+            // locals whose upper 4 bytes lie past a readable page boundary.
+            uint32_t narrow = 0;
+            if(!LC32ReadGuestInvocationValue(guestStorage, narrow))
                 return false;
+            value = narrow;
             LC32StoreHostInvocationValue(hostStorage, value);
             return nativeSize == sizeof(value);
         }
         case 'q': {
             int64_t value = 0;
-            if(!LC32ReadGuestInvocationValue(guestStorage, value))
+            if(LC32ReadGuestInvocationValue(guestStorage, value)) {
+                LC32StoreHostInvocationValue(hostStorage, value);
+                return nativeSize == sizeof(value);
+            }
+            // Guard native-signature NSInteger (q) against 4-byte ARM32 int
+            // locals whose upper 4 bytes lie past a readable page boundary.
+            int32_t narrow = 0;
+            if(!LC32ReadGuestInvocationValue(guestStorage, narrow))
                 return false;
+            value = narrow;
             LC32StoreHostInvocationValue(hostStorage, value);
             return nativeSize == sizeof(value);
         }
@@ -252,28 +342,78 @@ static bool LC32PrepareHostInvocationValue(const char *type, u32 guestStorage,
         }
         case 'd': {
             double value = 0;
-            if(!LC32ReadGuestInvocationValue(guestStorage, value))
+            if(LC32ReadGuestInvocationValue(guestStorage, value)) {
+                LC32StoreHostInvocationValue(hostStorage, value);
+                return nativeSize == sizeof(value);
+            }
+            // Guard native-signature CGFloat (d) against 4-byte ARM32 float
+            // locals when only 4 readable bytes exist at guestStorage.
+            float narrow = 0.0f;
+            if(!LC32ReadGuestInvocationValue(guestStorage, narrow))
                 return false;
+            value = narrow;
             LC32StoreHostInvocationValue(hostStorage, value);
             return nativeSize == sizeof(value);
         }
-        case '^':
         case '*': {
             uint32_t guestPtr = 0;
             if(!LC32ReadGuestInvocationValue(guestStorage, guestPtr))
                 return false;
             uintptr_t hostPtr = 0;
             if(guestPtr != 0) {
-                if(*type == '^' && type[1] == '@') {
+                std::string copy;
+                if(!LC32ReadGuestCStringAcrossPages(guestPtr, copy))
+                    return false;
+                if(invocation) {
+                    LC32InvocationCStringStore *store =
+                        LC32GetInvocationCStringStore(invocation, true);
+                    std::lock_guard<std::mutex> lock(store->mutex);
+                    auto &entry = isReturnValue
+                        ? store->returnValue
+                        : store->arguments[argumentIndex];
+                    entry.guestPtr = guestPtr;
+                    entry.hostCopy = std::move(copy);
+                    hostPtr = reinterpret_cast<uintptr_t>(entry.hostCopy.c_str());
+                } else {
+                    char *hostPage =
+                        get_memory_page_with_permissions(guestPtr, PROT_READ);
+                    if(hostPage) {
+                        hostPtr = reinterpret_cast<uintptr_t>(
+                            hostPage + (guestPtr & DYN_PAGE_MASK));
+                    }
+                }
+            } else if(invocation) {
+                LC32InvocationCStringStore *store =
+                    LC32GetInvocationCStringStore(invocation, false);
+                if(store) {
+                    std::lock_guard<std::mutex> lock(store->mutex);
+                    if(isReturnValue) {
+                        store->returnValue = {};
+                    } else {
+                        store->arguments.erase(argumentIndex);
+                    }
+                }
+            }
+            LC32StoreHostInvocationValue(hostStorage, hostPtr);
+            return nativeSize == sizeof(void *);
+        }
+        case '^': {
+            uint32_t guestPtr = 0;
+            if(!LC32ReadGuestInvocationValue(guestStorage, guestPtr))
+                return false;
+            uintptr_t hostPtr = 0;
+            if(guestPtr != 0) {
+                if(type[1] == '@') {
                     // An ARM32 object-pointer-to-pointer (e.g. NSError **) holds a
                     // 4-byte guest id slot, not an 8-byte host id. Passing a raw
                     // page pointer would corrupt memory; pass NULL safely.
                     hostPtr = 0;
                 } else {
-                    const int required = (*type == '*') ? PROT_READ : (PROT_READ | PROT_WRITE);
-                    char *hostPage = get_memory_page_with_permissions(guestPtr, required);
-                    if(!hostPage && *type == '^') {
-                        hostPage = get_memory_page_with_permissions(guestPtr, PROT_READ);
+                    char *hostPage = get_memory_page_with_permissions(
+                        guestPtr, PROT_READ | PROT_WRITE);
+                    if(!hostPage) {
+                        hostPage = get_memory_page_with_permissions(
+                            guestPtr, PROT_READ);
                     }
                     if(hostPage) {
                         hostPtr = reinterpret_cast<uintptr_t>(
@@ -297,14 +437,18 @@ static bool LC32PrepareHostInvocationArgument(
     return signature &&
         (NSUInteger)argumentIndex < signature.numberOfArguments &&
         LC32PrepareHostInvocationValue([signature getArgumentTypeAtIndex:
-            (NSUInteger)argumentIndex], guestStorage, hostStorage);
+            (NSUInteger)argumentIndex], guestStorage, hostStorage,
+            invocation, false, argumentIndex);
 }
 
 // NSInvocation's buffers use native ABI sizes even when the original method
 // signature came from guest metadata. Numeric aggregates are copied field by
 // field: ARM32's four-byte double alignment differs from native alignment.
 static bool LC32CopyHostInvocationValueToGuest(const char *type,
-        const LC32InvocationStorage &hostStorage, u32 guestStorage) {
+        const LC32InvocationStorage &hostStorage, u32 guestStorage,
+        NSInvocation *invocation = nil,
+        bool isReturnValue = false,
+        int32_t argumentIndex = 0) {
     while(type && *type && strchr("rnNoORVA", *type)) type++;
     if(!type || !*type) return false;
     if(*type == '{') {
@@ -366,9 +510,54 @@ static bool LC32CopyHostInvocationValueToGuest(const char *type,
         case 's': case 'S': guestSize = 2; break;
         case 'i': case 'I': case 'l': case 'L': case 'f':
             guestSize = 4; break;
-        case 'q': case 'Q': case 'd': guestSize = 8; break;
+        case 'q':
+        case 'Q':
+        case 'd': {
+            if(LC32GuestWriteBufferHasBytes(guestStorage, 8)) {
+                guestSize = 8;
+            } else if(LC32GuestWriteBufferHasBytes(guestStorage, 4)) {
+                // Narrow safely to 4 bytes when a native q/Q/d signature writes
+                // back into a 4-byte ARM32 NSInteger/NSUInteger/CGFloat local.
+                if(*type == 'd') {
+                    double d = 0.0;
+                    memcpy(&d, hostStorage.data(), sizeof(d));
+                    const float f = static_cast<float>(d);
+                    memcpy(&bits, &f, sizeof(f));
+                }
+                guestSize = 4;
+            } else {
+                return false;
+            }
+            break;
+        }
+        case '*': {
+            // Map invocation-owned host C-string copy back to its original
+            // guest pointer for getArgument:/getReturnValue: round-trips.
+            if(invocation && bits > UINT32_MAX) {
+                LC32InvocationCStringStore *store =
+                    LC32GetInvocationCStringStore(invocation, false);
+                if(store) {
+                    std::lock_guard<std::mutex> lock(store->mutex);
+                    if(isReturnValue) {
+                        if(reinterpret_cast<uintptr_t>(
+                               store->returnValue.hostCopy.c_str()) == bits) {
+                            bits = store->returnValue.guestPtr;
+                        }
+                    } else {
+                        auto it = store->arguments.find(argumentIndex);
+                        if(it != store->arguments.end() &&
+                           reinterpret_cast<uintptr_t>(
+                               it->second.hostCopy.c_str()) == bits) {
+                            bits = it->second.guestPtr;
+                        }
+                    }
+                }
+            }
+            if(bits > UINT32_MAX) bits = 0;
+            guestSize = 4;
+            break;
+        }
         case '^':
-        case '*':
             if(bits > UINT32_MAX) bits = 0;
             guestSize = 4;
             break;
@@ -396,13 +585,15 @@ static bool LC32TransferHostInvocationValue(NSInvocation *invocation,
     alignas(16) LC32InvocationStorage storage = {};
     if(!size || size > storage.size()) return false;
     if(selector == @selector(setReturnValue:)) {
-        if(!LC32PrepareHostInvocationValue(type, guestStorage, storage)) return false;
+        if(!LC32PrepareHostInvocationValue(type, guestStorage, storage,
+                                           invocation, true, 0)) return false;
         [invocation setReturnValue:storage.data()];
         return true;
     }
     if(argument) [invocation getArgument:storage.data() atIndex:argumentIndex];
     else [invocation getReturnValue:storage.data()];
-    return LC32CopyHostInvocationValueToGuest(type, storage, guestStorage);
+    return LC32CopyHostInvocationValueToGuest(type, storage, guestStorage,
+        invocation, !argument, argumentIndex);
 }
 
 @implementation NSInvocation (LC32GuestStorage)

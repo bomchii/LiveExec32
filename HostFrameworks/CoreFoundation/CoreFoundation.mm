@@ -241,12 +241,33 @@ const void *DictionaryOperand(
     return SlotHostObject<const void *>(call, valueIndex);
 }
 
+bool CallbackModeRetainsObjects(uint32_t mode) {
+    switch(static_cast<LC32CoreFoundationCallbacksMode>(mode)) {
+        case LC32CoreFoundationCallbacksCFType:
+        case LC32CoreFoundationCallbacksCopyString:
+        case LC32CoreFoundationCallbacksRetainedObjectNoDescriptionOrEqual:
+            return true;
+        case LC32CoreFoundationCallbacksNull:
+        case LC32CoreFoundationCallbacksWeakCFType:
+        case LC32CoreFoundationCallbacksWeakCFTypeNoDescription:
+        case LC32CoreFoundationCallbacksInvalid:
+            return false;
+    }
+    return false;
+}
+
 u32 GuestCollectionOperand(
-        const void *value, uint32_t mode) {
+        id owner, const void *value, uint32_t mode, bool forKeys = false) {
     if(!value || !DictionaryCallbacksModeIsValid(mode)) return 0;
     if(mode == LC32CoreFoundationCallbacksNull) {
         const uintptr_t raw = reinterpret_cast<uintptr_t>(value);
         return raw <= UINT32_MAX ? static_cast<u32>(raw) : 0;
+    }
+    const bool ownerRetains = owner &&
+        (forKeys ? LC32HostCollectionRetainsKeys(owner)
+                 : LC32HostCollectionRetainsValues(owner));
+    if(ownerRetains && CallbackModeRetainsObjects(mode)) {
+        return LC32GuestObjectForBorrowedTaggedMember(owner, (id)value);
     }
     return [(id)value guest_self];
 }
@@ -540,6 +561,8 @@ CFTypeID KnownTypeID(uint32_t typeValue) {
             return CFRunLoopSourceGetTypeID();
         case LC32CoreFoundationTypeRunLoopTimer:
             return CFRunLoopTimerGetTypeID();
+        case static_cast<LC32CoreFoundationKnownType>(22):
+            return CFRunLoopObserverGetTypeID();
         case LC32CoreFoundationTypeSocket:
             return CFSocketGetTypeID();
         case LC32CoreFoundationTypeAllocator:
@@ -939,6 +962,103 @@ void RunLoopSourceClientPerform(void *rawContext) {
     }
 }
 
+enum : uint32_t {
+    kOpRunLoopObserverCreate = 630,
+    kOpRunLoopAddObserver = 631,
+    kOpRunLoopRemoveObserver = 632,
+    kOpRunLoopContainsObserver = 633,
+    kOpRunLoopObserverInvalidate = 634,
+    kOpRunLoopObserverGetActivities = 635,
+    kOpRunLoopObserverDoesRepeat = 636,
+    kOpRunLoopObserverGetOrder = 637,
+    kOpRunLoopObserverIsValid = 638,
+    kOpRunLoopObserverGetContext = 639,
+};
+
+struct RunLoopObserverClientContext {
+    std::atomic<uint32_t> referenceCount{1};
+    std::atomic<u32> guestObserver{0};
+    u32 guestCallback = 0;
+    u32 guestInfo = 0;
+    u32 guestRetain = 0;
+    u32 guestRelease = 0;
+    u32 guestCopyDescription = 0;
+};
+
+struct GuestCFRunLoopObserverContext {
+    uint32_t version;
+    uint32_t info;
+    uint32_t retain;
+    uint32_t release;
+    uint32_t copyDescription;
+};
+
+const void *RetainRunLoopObserverClientContext(const void *rawContext) {
+    RunLoopObserverClientContext *context =
+        const_cast<RunLoopObserverClientContext *>(
+            static_cast<const RunLoopObserverClientContext *>(rawContext));
+    if(context) context->referenceCount.fetch_add(
+        1, std::memory_order_relaxed);
+    return context;
+}
+
+void ReleaseRunLoopObserverClientContext(const void *rawContext) {
+    RunLoopObserverClientContext *context =
+        const_cast<RunLoopObserverClientContext *>(
+            static_cast<const RunLoopObserverClientContext *>(rawContext));
+    if(!context || context->referenceCount.fetch_sub(
+            1, std::memory_order_acq_rel) != 1) {
+        return;
+    }
+
+    if(context->guestRelease) {
+        const u32 arguments[] = {context->guestInfo};
+        if(!InvokeGuestVoidFunction(
+                context->guestRelease, arguments, 1)) {
+            fprintf(stderr,
+                "LC32: could not dispatch CFRunLoopObserver context release "
+                "0x%08x\n", context->guestRelease);
+        }
+    }
+    delete context;
+}
+
+CFStringRef CopyRunLoopObserverClientContextDescription(
+        const void *rawContext) {
+    const RunLoopObserverClientContext *context =
+        static_cast<const RunLoopObserverClientContext *>(rawContext);
+    if(!context) return CFStringCreateCopy(
+        kCFAllocatorDefault, CFSTR("LC32 CFRunLoopObserver client"));
+
+    return CFStringCreateWithFormat(kCFAllocatorDefault, nullptr,
+        CFSTR("LC32 CFRunLoopObserver callback=0x%08x info=0x%08x "
+              "description=0x%08x"),
+        context->guestCallback, context->guestInfo,
+        context->guestCopyDescription);
+}
+
+void RunLoopObserverClientCallback(CFRunLoopObserverRef,
+                                   CFRunLoopActivity activity,
+                                   void *rawContext) {
+    RunLoopObserverClientContext *context =
+        static_cast<RunLoopObserverClientContext *>(rawContext);
+    if(!context || !context->guestCallback) return;
+    const u32 guestObserver = context->guestObserver.load(
+        std::memory_order_acquire);
+    if(!guestObserver) return;
+    const u32 arguments[] = {
+        guestObserver,
+        static_cast<u32>(activity),
+        context->guestInfo,
+    };
+    if(!InvokeGuestVoidFunction(
+            context->guestCallback, arguments, 3)) {
+        fprintf(stderr,
+            "LC32: could not dispatch CFRunLoopObserver callback 0x%08x\n",
+            context->guestCallback);
+    }
+}
+
 struct SocketClientContext {
     std::atomic<uint32_t> referenceCount{1};
     std::atomic<u32> guestSocket{0};
@@ -1224,35 +1344,57 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
         case LC32CoreFoundationOpArrayCreateMutable: {
             if(!RequireSlots(call, 2) || SlotU32(call, 0) > INT32_MAX)
                 return 0;
-            const CFArrayCallBacks *callbacks =
-                ArrayCallbacks(SlotU32(call, 1));
+            const uint32_t mode = SlotU32(call, 1);
+            const CFArrayCallBacks *callbacks = ArrayCallbacks(mode);
             if(callbacks == reinterpret_cast<const CFArrayCallBacks *>(
                     UINTPTR_MAX)) {
                 return 0;
             }
-            return GuestForCreatedObject(CFArrayCreateMutable(
+            CFMutableArrayRef array = CFArrayCreateMutable(
                 kCFAllocatorDefault, static_cast<CFIndex>(SlotU32(call, 0)),
-                callbacks));
+                callbacks);
+            if(array && !CallbackModeRetainsObjects(mode)) {
+                LC32MarkHostCollectionRetainingPolicy(
+                    (id)array, false, false);
+            }
+            return GuestForCreatedObject(array);
         }
         case LC32CoreFoundationOpArrayCreateCopy: {
             if(!RequireSlots(call, 1)) return 0;
             CFArrayRef array = SlotHostObject<CFArrayRef>(call, 0);
-            return array ? GuestForCreatedObject(CFArrayCreateCopy(
-                kCFAllocatorDefault, array)) : 0;
+            if(!array) return 0;
+            CFArrayRef copy = CFArrayCreateCopy(kCFAllocatorDefault, array);
+            if(copy) {
+                LC32CopyHostCollectionRetainingPolicy((id)array, (id)copy);
+                LC32AnchorExistingTaggedMembersOfCollection((id)copy);
+            }
+            return GuestForCreatedObject(copy);
         }
         case LC32CoreFoundationOpArrayCreateMutableCopy: {
             if(!RequireSlots(call, 2) || SlotU32(call, 1) > INT32_MAX)
                 return 0;
             CFArrayRef array = SlotHostObject<CFArrayRef>(call, 0);
-            return array ? GuestForCreatedObject(CFArrayCreateMutableCopy(
-                kCFAllocatorDefault, SlotU32(call, 1), array)) : 0;
+            if(!array) return 0;
+            CFMutableArrayRef copy = CFArrayCreateMutableCopy(
+                kCFAllocatorDefault, SlotU32(call, 1), array);
+            if(copy) {
+                LC32CopyHostCollectionRetainingPolicy((id)array, (id)copy);
+                LC32AnchorExistingTaggedMembersOfCollection((id)copy);
+            }
+            return GuestForCreatedObject(copy);
         }
         case LC32CoreFoundationOpArrayAppendValue: {
             if(!RequireSlots(call, 2)) return 0;
             CFMutableArrayRef array =
                 SlotHostObject<CFMutableArrayRef>(call, 0);
-            if(array) CFArrayAppendValue(array,
-                SlotHostObject<const void *>(call, 1));
+            const void *value = SlotHostObject<const void *>(call, 1);
+            if(array) {
+                CFArrayAppendValue(array, value);
+                if(LC32HostCollectionRetainsValues((id)array)) {
+                    LC32AnchorExistingTaggedMemberToOwner(
+                        (id)array, (id)value);
+                }
+            }
             return 0;
         }
         case LC32CoreFoundationOpArrayInsertValueAtIndex:
@@ -1264,10 +1406,20 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             const CFIndex index = SlotU32(call, 1);
             if(!array || index > CFArrayGetCount(array)) return 0;
             const void *value = SlotHostObject<const void *>(call, 2);
-            if(opcodeValue == LC32CoreFoundationOpArrayInsertValueAtIndex)
+            if(opcodeValue == LC32CoreFoundationOpArrayInsertValueAtIndex) {
                 CFArrayInsertValueAtIndex(array, index, value);
-            else
+                if(LC32HostCollectionRetainsValues((id)array)) {
+                    LC32AnchorExistingTaggedMemberToOwner(
+                        (id)array, (id)value);
+                }
+            } else {
                 CFArraySetValueAtIndex(array, index, value);
+                if(LC32HostCollectionRetainsValues((id)array)) {
+                    LC32AnchorExistingTaggedMemberToOwner(
+                        (id)array, (id)value);
+                    LC32ReconcileTaggedCollectionOwnership((id)array, false);
+                }
+            }
             return 0;
         }
         case LC32CoreFoundationOpArrayGetValueAtIndex: {
@@ -1281,7 +1433,7 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             const void *value = CFArrayGetValueAtIndex(array, index);
             /* NULL callbacks preserve opaque guest addresses verbatim. They
              * are neither native objects nor addresses to be dereferenced. */
-            return GuestCollectionOperand(value, SlotU32(call, 2));
+            return GuestCollectionOperand((id)array, value, SlotU32(call, 2));
         }
         case LC32CoreFoundationOpArrayExchangeValuesAtIndices: {
             if(!RequireSlots(call, 3) || SlotU32(call, 1) > INT32_MAX ||
@@ -1298,19 +1450,28 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
         case LC32CoreFoundationOpDictionaryCreateMutable: {
             if(!RequireSlots(call, 3) || SlotU32(call, 0) > INT32_MAX)
                 return 0;
+            const uint32_t keyMode = SlotU32(call, 1);
+            const uint32_t valueMode = SlotU32(call, 2);
             const CFDictionaryKeyCallBacks *keyCallbacks =
-                DictionaryKeyCallbacks(SlotU32(call, 1));
+                DictionaryKeyCallbacks(keyMode);
             const CFDictionaryValueCallBacks *valueCallbacks =
-                DictionaryValueCallbacks(SlotU32(call, 2));
+                DictionaryValueCallbacks(valueMode);
             if(keyCallbacks == reinterpret_cast<
                     const CFDictionaryKeyCallBacks *>(UINTPTR_MAX) ||
                valueCallbacks == reinterpret_cast<
                     const CFDictionaryValueCallBacks *>(UINTPTR_MAX)) {
                 return 0;
             }
-            return GuestForCreatedObject(CFDictionaryCreateMutable(
+            CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
                 kCFAllocatorDefault, static_cast<CFIndex>(SlotU32(call, 0)),
-                keyCallbacks, valueCallbacks));
+                keyCallbacks, valueCallbacks);
+            if(dict && (!CallbackModeRetainsObjects(keyMode) ||
+                        !CallbackModeRetainsObjects(valueMode))) {
+                LC32MarkHostCollectionRetainingPolicy((id)dict,
+                    CallbackModeRetainsObjects(keyMode),
+                    CallbackModeRetainsObjects(valueMode));
+            }
+            return GuestForCreatedObject(dict);
         }
         case LC32CoreFoundationOpStringCreateCopy: {
             if(!RequireSlots(call, 1)) return 0;
@@ -2793,6 +2954,145 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             CFRunLoopWakeUp(runLoop);
             return 1;
         }
+        case static_cast<LC32CoreFoundationOpcode>(kOpRunLoopObserverCreate): {
+            if(!RequireSlots(call, 8)) return 0;
+            const u32 guestCallback = SlotU32(call, 3);
+            const u32 guestInfo = SlotU32(call, 4);
+            const u32 guestRetain = SlotU32(call, 5);
+            const u32 guestRelease = SlotU32(call, 6);
+            const auto releaseIncomingContext = [&] {
+                if(!guestRelease) return;
+                const u32 arguments[] = {guestInfo};
+                if(!InvokeGuestVoidFunction(
+                        guestRelease, arguments, 1)) {
+                    fprintf(stderr,
+                        "LC32: could not release rejected CFRunLoopObserver "
+                        "context with 0x%08x\n", guestRelease);
+                }
+            };
+            if(!guestCallback) {
+                releaseIncomingContext();
+                return 0;
+            }
+
+            RunLoopObserverClientContext *context =
+                new(std::nothrow) RunLoopObserverClientContext;
+            if(!context) {
+                releaseIncomingContext();
+                return 0;
+            }
+            context->guestCallback = guestCallback;
+            context->guestInfo = guestInfo;
+            context->guestRetain = guestRetain;
+            context->guestRelease = guestRelease;
+            context->guestCopyDescription = SlotU32(call, 7);
+
+            CFRunLoopObserverContext nativeContext = {
+                0,
+                context,
+                RetainRunLoopObserverClientContext,
+                ReleaseRunLoopObserverClientContext,
+                context->guestCopyDescription
+                    ? CopyRunLoopObserverClientContextDescription : nullptr,
+            };
+            CFRunLoopObserverRef observer = CFRunLoopObserverCreate(
+                kCFAllocatorDefault,
+                static_cast<CFOptionFlags>(SlotU32(call, 0)),
+                SlotU32(call, 1) != 0,
+                static_cast<CFIndex>(SlotS32(call, 2)),
+                RunLoopObserverClientCallback, &nativeContext);
+            const u32 guestObserver = GuestForCreatedObject(observer);
+            context->guestObserver.store(
+                guestObserver, std::memory_order_release);
+            ReleaseRunLoopObserverClientContext(context);
+            return guestObserver;
+        }
+        case static_cast<LC32CoreFoundationOpcode>(kOpRunLoopAddObserver): {
+            if(!RequireSlots(call, 3)) return 0;
+            CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 0);
+            CFRunLoopObserverRef observer =
+                SlotHostObject<CFRunLoopObserverRef>(call, 1);
+            CFRunLoopMode mode = SlotHostObject<CFRunLoopMode>(call, 2);
+            if(!runLoop || !observer || !mode) return 0;
+            CFRunLoopAddObserver(runLoop, observer, mode);
+            return 1;
+        }
+        case static_cast<LC32CoreFoundationOpcode>(kOpRunLoopRemoveObserver): {
+            if(!RequireSlots(call, 3)) return 0;
+            CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 0);
+            CFRunLoopObserverRef observer =
+                SlotHostObject<CFRunLoopObserverRef>(call, 1);
+            CFRunLoopMode mode = SlotHostObject<CFRunLoopMode>(call, 2);
+            if(!runLoop || !observer || !mode) return 0;
+            CFRunLoopRemoveObserver(runLoop, observer, mode);
+            return 1;
+        }
+        case static_cast<LC32CoreFoundationOpcode>(kOpRunLoopContainsObserver): {
+            if(!RequireSlots(call, 3)) return 0;
+            CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 0);
+            CFRunLoopObserverRef observer =
+                SlotHostObject<CFRunLoopObserverRef>(call, 1);
+            CFRunLoopMode mode = SlotHostObject<CFRunLoopMode>(call, 2);
+            return runLoop && observer && mode &&
+                CFRunLoopContainsObserver(runLoop, observer, mode);
+        }
+        case static_cast<LC32CoreFoundationOpcode>(kOpRunLoopObserverInvalidate): {
+            if(!RequireSlots(call, 1)) return 0;
+            CFRunLoopObserverRef observer =
+                SlotHostObject<CFRunLoopObserverRef>(call, 0);
+            if(!observer) return 0;
+            CFRunLoopObserverInvalidate(observer);
+            return 1;
+        }
+        case static_cast<LC32CoreFoundationOpcode>(kOpRunLoopObserverGetActivities): {
+            if(!RequireSlots(call, 1)) return 0;
+            CFRunLoopObserverRef observer =
+                SlotHostObject<CFRunLoopObserverRef>(call, 0);
+            if(!observer) return 0;
+            return static_cast<u32>(CFRunLoopObserverGetActivities(observer));
+        }
+        case static_cast<LC32CoreFoundationOpcode>(kOpRunLoopObserverDoesRepeat):
+        case static_cast<LC32CoreFoundationOpcode>(kOpRunLoopObserverIsValid): {
+            if(!RequireSlots(call, 1)) return 0;
+            CFRunLoopObserverRef observer =
+                SlotHostObject<CFRunLoopObserverRef>(call, 0);
+            if(!observer) return 0;
+            return static_cast<uint32_t>(opcodeValue) ==
+                    kOpRunLoopObserverDoesRepeat
+                ? CFRunLoopObserverDoesRepeat(observer)
+                : CFRunLoopObserverIsValid(observer);
+        }
+        case static_cast<LC32CoreFoundationOpcode>(kOpRunLoopObserverGetOrder): {
+            if(!RequireSlots(call, 1)) return 0;
+            CFRunLoopObserverRef observer =
+                SlotHostObject<CFRunLoopObserverRef>(call, 0);
+            if(!observer) return 0;
+            const CFIndex order = CFRunLoopObserverGetOrder(observer);
+            if(order < INT32_MIN) return static_cast<u32>(INT32_MIN);
+            if(order > INT32_MAX) return static_cast<u32>(INT32_MAX);
+            return static_cast<u32>(static_cast<int32_t>(order));
+        }
+        case static_cast<LC32CoreFoundationOpcode>(kOpRunLoopObserverGetContext): {
+            if(!RequireSlots(call, 2)) return 0;
+            CFRunLoopObserverRef observer =
+                SlotHostObject<CFRunLoopObserverRef>(call, 0);
+            const u32 guestContext = SlotU32(call, 1);
+            if(!observer || !guestContext) return 0;
+            CFRunLoopObserverContext nativeContext = {};
+            CFRunLoopObserverGetContext(observer, &nativeContext);
+            auto *clientContext =
+                static_cast<RunLoopObserverClientContext *>(nativeContext.info);
+            GuestCFRunLoopObserverContext outContext = {};
+            if(clientContext) {
+                outContext.version = 0;
+                outContext.info = clientContext->guestInfo;
+                outContext.retain = clientContext->guestRetain;
+                outContext.release = clientContext->guestRelease;
+                outContext.copyDescription =
+                    clientContext->guestCopyDescription;
+            }
+            return WriteGuestValue(guestContext, outContext);
+        }
         case LC32CoreFoundationOpSocketCreate:
         case LC32CoreFoundationOpSocketCreateWithNative: {
             if(!RequireSlots(call, 8)) return 0;
@@ -2971,16 +3271,32 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             const void *key = DictionaryOperand(call, 1, 2);
             if(!dictionary || !key) return 0;
             const void *value = CFDictionaryGetValue(dictionary, key);
-            return GuestCollectionOperand(value, SlotU32(call, 3));
+            return GuestCollectionOperand(
+                (id)dictionary, value, SlotU32(call, 3));
         }
         case LC32CoreFoundationOpDictionarySetValue: {
             if(!RequireSlots(call, 5)) return 0;
             CFMutableDictionaryRef dictionary =
                 SlotHostObject<CFMutableDictionaryRef>(call, 0);
+            const uint32_t keyMode = SlotU32(call, 1);
+            const uint32_t valueMode = SlotU32(call, 3);
             const void *key = DictionaryOperand(call, 1, 2);
             const void *value = DictionaryOperand(call, 3, 4);
-            if(dictionary && key && value)
+            if(dictionary && key && value) {
                 CFDictionarySetValue(dictionary, key, value);
+                if(CallbackModeRetainsObjects(keyMode) &&
+                   LC32HostCollectionRetainsKeys((id)dictionary)) {
+                    LC32AnchorExistingTaggedMemberToOwner(
+                        (id)dictionary, (id)key);
+                }
+                if(CallbackModeRetainsObjects(valueMode) &&
+                   LC32HostCollectionRetainsValues((id)dictionary)) {
+                    LC32AnchorExistingTaggedMemberToOwner(
+                        (id)dictionary, (id)value);
+                }
+                LC32ReconcileTaggedCollectionOwnership(
+                    (id)dictionary, false);
+            }
             return 0;
         }
         case LC32CoreFoundationOpDictionaryRemoveValue: {
@@ -2988,7 +3304,11 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             CFMutableDictionaryRef dictionary =
                 SlotHostObject<CFMutableDictionaryRef>(call, 0);
             const void *key = DictionaryOperand(call, 1, 2);
-            if(dictionary && key) CFDictionaryRemoveValue(dictionary, key);
+            if(dictionary && key) {
+                CFDictionaryRemoveValue(dictionary, key);
+                LC32ReconcileTaggedCollectionOwnership(
+                    (id)dictionary, false);
+            }
             return 0;
         }
         case LC32CoreFoundationOpDictionaryContainsKey: {
@@ -3039,8 +3359,8 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             std::vector<u32> guestObjects(count);
             if(guestKeys) {
                 for(CFIndex index = 0; index < count; ++index) {
-                    guestObjects[index] =
-                        GuestCollectionOperand(keys[index], keyMode);
+                    guestObjects[index] = GuestCollectionOperand(
+                        (id)dictionary, keys[index], keyMode, true);
                     if(keys[index] && !guestObjects[index]) return 0;
                 }
                 if(byteCount && Dynarmic_mem_1write(guestKeys, byteCount,
@@ -3050,8 +3370,8 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             }
             if(guestValues) {
                 for(CFIndex index = 0; index < count; ++index) {
-                    guestObjects[index] =
-                        GuestCollectionOperand(values[index], valueMode);
+                    guestObjects[index] = GuestCollectionOperand(
+                        (id)dictionary, values[index], valueMode);
                     if(values[index] && !guestObjects[index]) return 0;
                 }
                 if(byteCount && Dynarmic_mem_1write(guestValues, byteCount,
@@ -3283,16 +3603,30 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             std::vector<const void *> values;
             if(!ReadGuestHostObjects(SlotU32(call, 0),
                                      SlotU32(call, 1), values)) return 0;
-            return GuestForCreatedObject(CFSetCreate(
+            CFSetRef set = CFSetCreate(
                 kCFAllocatorDefault,
                 values.empty() ? nullptr : values.data(), values.size(),
-                callbacks));
+                callbacks);
+            if(set) {
+                if(!CallbackModeRetainsObjects(mode)) {
+                    LC32MarkHostCollectionRetainingPolicy(
+                        (id)set, false, false);
+                } else {
+                    LC32AnchorExistingTaggedMembersOfCollection((id)set);
+                }
+            }
+            return GuestForCreatedObject(set);
         }
         case LC32CoreFoundationOpSetCreateCopy: {
             if(!RequireSlots(call, 1)) return 0;
             CFSetRef set = SlotHostObject<CFSetRef>(call, 0);
-            return set ? GuestForCreatedObject(CFSetCreateCopy(
-                kCFAllocatorDefault, set)) : 0;
+            if(!set) return 0;
+            CFSetRef copy = CFSetCreateCopy(kCFAllocatorDefault, set);
+            if(copy) {
+                LC32CopyHostCollectionRetainingPolicy((id)set, (id)copy);
+                LC32AnchorExistingTaggedMembersOfCollection((id)copy);
+            }
+            return GuestForCreatedObject(copy);
         }
         case LC32CoreFoundationOpSetCreateMutable: {
             if((call.slotCount != 1 && call.slotCount != 2) ||
@@ -3302,16 +3636,26 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             const CFSetCallBacks *callbacks = SetCallbacks(mode);
             if(callbacks == reinterpret_cast<const CFSetCallBacks *>(
                     UINTPTR_MAX)) return 0;
-            return GuestForCreatedObject(CFSetCreateMutable(
+            CFMutableSetRef set = CFSetCreateMutable(
                 kCFAllocatorDefault, SlotU32(call, 0),
-                callbacks));
+                callbacks);
+            if(set && !CallbackModeRetainsObjects(mode)) {
+                LC32MarkHostCollectionRetainingPolicy((id)set, false, false);
+            }
+            return GuestForCreatedObject(set);
         }
         case LC32CoreFoundationOpSetCreateMutableCopy: {
             if(!RequireSlots(call, 2) ||
                SlotU32(call, 0) > kMaximumSetEntries) return 0;
             CFSetRef set = SlotHostObject<CFSetRef>(call, 1);
-            return set ? GuestForCreatedObject(CFSetCreateMutableCopy(
-                kCFAllocatorDefault, SlotU32(call, 0), set)) : 0;
+            if(!set) return 0;
+            CFMutableSetRef copy = CFSetCreateMutableCopy(
+                kCFAllocatorDefault, SlotU32(call, 0), set);
+            if(copy) {
+                LC32CopyHostCollectionRetainingPolicy((id)set, (id)copy);
+                LC32AnchorExistingTaggedMembersOfCollection((id)copy);
+            }
+            return GuestForCreatedObject(copy);
         }
         case LC32CoreFoundationOpSetGetCount: {
             if(!RequireSlots(call, 1)) return 0;
@@ -3329,7 +3673,10 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
                 SlotHostObject<const void *>(call, 1);
             if(!set || !candidate) return 0;
             const void *value = CFSetGetValue(set, candidate);
-            return value ? [(id)value guest_self] : 0;
+            if(!value) return 0;
+            return LC32HostCollectionRetainsValues((id)set)
+                ? LC32GuestObjectForBorrowedTaggedMember((id)set, (id)value)
+                : [(id)value guest_self];
         }
         case LC32CoreFoundationOpSetGetValues: {
             if(!RequireSlots(call, 2)) return 0;
@@ -3348,10 +3695,14 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
 
             std::vector<const void *> values(count);
             if(count) CFSetGetValues(set, values.data());
+            const bool retains = LC32HostCollectionRetainsValues((id)set);
             std::vector<u32> guestObjects(count);
             for(CFIndex index = 0; index < count; ++index) {
                 if(!values[index] ||
-                   !(guestObjects[index] = [(id)values[index] guest_self])) {
+                   !(guestObjects[index] = retains
+                         ? LC32GuestObjectForBorrowedTaggedMember(
+                               (id)set, (id)values[index])
+                         : [(id)values[index] guest_self])) {
                     return 0;
                 }
             }
@@ -3370,7 +3721,13 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             CFMutableSetRef set =
                 SlotHostObject<CFMutableSetRef>(call, 0);
             const void *value = SlotHostObject<const void *>(call, 1);
-            if(set && value) CFSetAddValue(set, value);
+            if(set && value) {
+                CFSetAddValue(set, value);
+                if(LC32HostCollectionRetainsValues((id)set) &&
+                   CFSetGetValue(set, value) == value) {
+                    LC32AnchorExistingTaggedMemberToOwner((id)set, (id)value);
+                }
+            }
             return 0;
         }
         case LC32CoreFoundationOpSetSetValue: {
@@ -3378,7 +3735,14 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             CFMutableSetRef set =
                 SlotHostObject<CFMutableSetRef>(call, 0);
             const void *value = SlotHostObject<const void *>(call, 1);
-            if(set && value) CFSetSetValue(set, value);
+            if(set && value) {
+                CFSetSetValue(set, value);
+                if(LC32HostCollectionRetainsValues((id)set) &&
+                   CFSetGetValue(set, value) == value) {
+                    LC32AnchorExistingTaggedMemberToOwner((id)set, (id)value);
+                }
+                LC32ReconcileTaggedCollectionOwnership((id)set, false);
+            }
             return 0;
         }
         case LC32CoreFoundationOpSetRemoveValue: {
@@ -3386,14 +3750,20 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             CFMutableSetRef set =
                 SlotHostObject<CFMutableSetRef>(call, 0);
             const void *value = SlotHostObject<const void *>(call, 1);
-            if(set && value) CFSetRemoveValue(set, value);
+            if(set && value) {
+                CFSetRemoveValue(set, value);
+                LC32ReconcileTaggedCollectionOwnership((id)set, false);
+            }
             return 0;
         }
         case LC32CoreFoundationOpSetRemoveAllValues: {
             if(!RequireSlots(call, 1)) return 0;
             CFMutableSetRef set =
                 SlotHostObject<CFMutableSetRef>(call, 0);
-            if(set) CFSetRemoveAllValues(set);
+            if(set) {
+                CFSetRemoveAllValues(set);
+                LC32ReconcileTaggedCollectionOwnership((id)set, true);
+            }
             return 0;
         }
         case LC32CoreFoundationOpAttributedStringCreate: {

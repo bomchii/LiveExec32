@@ -4,6 +4,7 @@
 #include "crash_exception.h"
 #include "guest_mach_messages.h"
 #include "guest_yield_backoff.h"
+#include "LC32GameProfile.h"
 #include <mach/exception_types.h>
 #include <cmath>
 #include <sys/resource.h>
@@ -190,22 +191,26 @@ static kern_return_t WaitForGuestSemaphore(
     }();
     for (;;) {
         bool threadStateInterrupted = false;
-        const kern_return_t result = debugger_aware_host_wait([&] {
-            if (timeout == nullptr) {
-                if (mainThreadWakeMs > 0 && pthread_main_np() != 0) {
-                    return semaphore_timedwait_trap(
-                        semaphore, mainThreadWakeMs / 1000u,
-                        (mainThreadWakeMs % 1000u) * 1000000u);
+        kern_return_t result = KERN_SUCCESS;
+        {
+            GuestVmEpochParkGuard parkGuard;
+            result = debugger_aware_host_wait([&] {
+                if (timeout == nullptr) {
+                    if (mainThreadWakeMs > 0 && pthread_main_np() != 0) {
+                        return semaphore_timedwait_trap(
+                            semaphore, mainThreadWakeMs / 1000u,
+                            (mainThreadWakeMs % 1000u) * 1000000u);
+                    }
+                    return semaphore_wait_trap(semaphore);
                 }
-                return semaphore_wait_trap(semaphore);
-            }
-            const auto remaining = std::max(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    deadline - Clock::now()).count(), int64_t{0});
-            return semaphore_timedwait_trap(
-                semaphore, static_cast<unsigned>(remaining / 1000000000),
-                static_cast<unsigned>(remaining % 1000000000));
-        }, static_cast<kern_return_t>(KERN_ABORTED), &threadStateInterrupted);
+                const auto remaining = std::max(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        deadline - Clock::now()).count(), int64_t{0});
+                return semaphore_timedwait_trap(
+                    semaphore, static_cast<unsigned>(remaining / 1000000000),
+                    static_cast<unsigned>(remaining % 1000000000));
+            }, static_cast<kern_return_t>(KERN_ABORTED), &threadStateInterrupted);
+        }
         // Register inspection/suspension is invisible to the guest wait.
         // Never consume a successful signal twice or swallow unrelated errors,
         // guest interruptions, shutdown, scheduler transitions, or a debugger
@@ -405,6 +410,405 @@ public:
         return IsGuestImmutableTextPage(vaddr);
     }
 
+    /*
+     * Instruction fixes for races that real 2012 hardware happened to win.
+     * The JIT sees the replacement word; guest memory keeps the original, so
+     * the game's own reads of its code are unchanged. Each fix applies only
+     * when the word and its neighbours match the shipped binary exactly.
+     * Ported from kingfisher5656/liveexec32 (Apache-2.0).
+     */
+    struct GuestCodeFix {
+        u32 address;
+        u32 before, original, after;
+        u32 replacement;
+        const char *description;
+        bool (*enabled)() = nullptr; // optional extra condition
+    };
+    /* 9mm on the 16:9 fixed canvas rendering above 2x (LC32GameProfile.h). */
+    static bool NineMMWidescreenCanvasAboveRetina() {
+        using Fn = double (*)();
+        static const Fn phoneLongEdge =
+            reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "LC32UIKitPhoneCanvasLongEdge"));
+        return phoneLongEdge != nullptr &&
+            phoneLongEdge() == 568.0 &&
+            LC32GameProfileCanvasScale() > 2.0;
+    }
+    /* Zen Garden on a 1024-point-tall iPad, on the iPad's own screen. */
+    static bool ZenGardenNativeIPadSplash() {
+        using Fn = bool (*)();
+        static const Fn ipadClassicHeight =
+            reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "LC32UIKitIPadScreenIsClassicHeight"));
+        static const Fn guestGetsClassicIPad =
+            reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "LC32UIKitGuestGetsClassicIPadScreen"));
+        return ipadClassicHeight != nullptr &&
+            guestGetsClassicIPad != nullptr &&
+            ipadClassicHeight() &&
+            !guestGetsClassicIPad();
+    }
+    static bool GuestCodeSpanMatches(u32 address, const u32 *words,
+                                     size_t count) {
+        for (size_t index = 0; index < count; ++index) {
+            u32 word = 0;
+            if (!read_guest_memory_with_permissions(
+                    address + 4 * static_cast<u32>(index), &word,
+                    sizeof(word), PROT_EXEC) || word != words[index])
+                return false;
+        }
+        return true;
+    }
+    /* Prince of Persia Classic fullPathFromRelativePath, shipped (iPhone). */
+    static bool PrinceOfPersiaClassicPathCodeIntact() {
+        static const u32 shipped[] = {
+            0x466fb580, 0x9002b083, 0xf72f9802, 0xf7fffff5,
+            0x9000fe73, 0x90019800, 0xb0039801};
+        return GuestCodeSpanMatches(0x110d3498, shipped,
+            sizeof(shipped) / sizeof(shipped[0]));
+    }
+    /* The same function in Prince of Persia Classic HD (iPad). */
+    static bool PrinceOfPersiaClassicHDPathCodeIntact() {
+        static const u32 shipped[] = {
+            0x466fb580, 0x9002b083, 0xf7299802, 0xf7fff969,
+            0x9000fe73, 0x90019800, 0xb0039801};
+        return GuestCodeSpanMatches(0x110dab7c, shipped,
+            sizeof(shipped) / sizeof(shipped[0]));
+    }
+    /* PvZ2 (Chinese 1.0.3) Wwise CAkSrcAAC async task base ctor + both callers. */
+    static bool PvZ2AsyncAACTaskCodeIntact() {
+        static const u32 baseCtor[] = {
+            0x91033008, 0xe8842102, 0x46280003, 0xece8f291};
+        static const u32 baseExCaller[] = {
+            0x25024606, 0x4630b1ce, 0xfc1ef7ff, 0x5090f64c, 0x002ef2c0,
+            0x68004478, 0x60303008, 0x676663f4, 0x7c2168e0};
+        static const u32 hwDecCaller[] = {
+            0x25024606, 0x4630b1d6, 0xff94f7fd, 0x40a4f24b, 0x002ef2c0,
+            0x68004478, 0x60303008, 0xf8c463f4, 0x68e06094};
+        return GuestCodeSpanMatches(0x112d77d8, baseCtor,
+                sizeof(baseCtor) / sizeof(baseCtor[0])) &&
+            GuestCodeSpanMatches(0x112d7f68, baseExCaller,
+                sizeof(baseExCaller) / sizeof(baseExCaller[0])) &&
+            GuestCodeSpanMatches(0x112d987c, hwDecCaller,
+                sizeof(hwDecCaller) / sizeof(hwDecCaller[0]));
+    }
+    /* PvZ2 (International 3.0.1) Wwise CAkSrcAAC async task base ctor + both callers. */
+    static bool PvZ2_301AsyncAACTaskCodeIntact() {
+        static const u32 baseCtor[] = {
+            0x91033008, 0xe8842102, 0x46280003, 0xee9ef362};
+        static const u32 baseExCaller[] = {
+            0x25024606, 0x4630b1ce, 0xfc1ef7ff, 0x2034f246, 0x0043f2c0,
+            0x68004478, 0x60303008, 0x676663f4, 0x7c2168e0};
+        static const u32 hwDecCaller[] = {
+            0x25024606, 0x4630b1d6, 0xff94f7fd, 0x104cf644, 0x0043f2c0,
+            0x68004478, 0x60303008, 0xf8c463f4, 0x68e06094};
+        return GuestCodeSpanMatches(0x1146e228, baseCtor,
+                sizeof(baseCtor) / sizeof(baseCtor[0])) &&
+            GuestCodeSpanMatches(0x1146e9b8, baseExCaller,
+                sizeof(baseExCaller) / sizeof(baseExCaller[0])) &&
+            GuestCodeSpanMatches(0x114702cc, hwDecCaller,
+                sizeof(hwDecCaller) / sizeof(hwDecCaller[0]));
+    }
+    /* Monster Hunter Freedom Unite's wait for its display list, shipped. */
+    static bool MonsterHunterDrawSyncCodeIntact() {
+        static const u32 shipped[] = {
+            0xb1507960, 0x0534f104, 0xf1194628, 0x4628ed5a, 0xed5ef119,
+            0x28007960, 0x6fe0d1f6, 0x67e03801};
+        return GuestCodeSpanMatches(0x112a5d88, shipped,
+            sizeof(shipped) / sizeof(shipped[0]));
+    }
+    /* Snoopy's Street Fair 1.28.2 BeelineAnalyticsString UTF-8 conversion, shipped. */
+    static bool SnoopysFairBeelineToCStringCodeIntact() {
+        static const u32 shipped[] = {
+            0xf646ee98, 0xf2c071f2, 0xe9d40115, 0x44792300, 0x1400f240,
+            0x4400f6c9, 0x68096812, 0x0283eb02, 0x940000b3, 0xee84f01c};
+        return GuestCodeSpanMatches(0x116edbd0, shipped,
+            sizeof(shipped) / sizeof(shipped[0]));
+    }
+    u32 SubstituteGuestCode(u32 vaddr, u32 word) {
+        static const GuestCodeFix fixes[] = {
+            /* Modern Combat 4 1.2.1 */
+            {0x1158eb24, 0x68810f1c, 0xdd242900, 0x21dcf641, 0xe0242900,
+             "Modern Combat 4 resource attach always takes its lock"},
+            {0x110bab2c, 0xfedef79c, 0x68a84605, 0x0001f020, 0xd00d0005,
+             "Modern Combat 4 mission entity check skips missing entities"},
+            {0x110bab30, 0x68a84605, 0x0001f020, 0xd1092808, 0x084068a8,
+             "Modern Combat 4 mission entity check skips missing entities"},
+            {0x110bab34, 0x0001f020, 0xd1092808, 0xf79c4628, 0xd1092804,
+             "Modern Combat 4 mission entity check skips missing entities"},
+            {0x110113f0, 0xbf004770, 0xaf01b590, 0xf646b086, 0xaf014770,
+             "Modern Combat 4 trophy unlocks skip the banner that crashes"},
+            {0x1145c21c, 0xf4608a4d, 0xf2c7aa1f, 0xf460b74d, 0xf3c0aa30,
+             "Modern Combat 4 3D binaural resampler uses 0x7fff phase mask"},
+            /* Gangstar Rio 1.4.11 (#102) */
+            {0x110ee214, 0x02c4f896, 0xd0222800, 0x781cf506, 0xe0222800,
+             "Gangstar Rio world streaming skips its stale mapped pointer"},
+            {0x110ee334, 0xf896d021, 0xb19002c4, 0x9c069d05, 0xe01202c4,
+             "Gangstar Rio world streaming skips its stale mapped pointer"},
+            /* 9mm 1.0.3 */
+            {0x11105094, 0xbf00bdb0, 0xaf01b590, 0x8b02ed2d, 0x47702001,
+             "9mm uses its 16:9 layouts on the 3x widescreen canvas",
+             NineMMWidescreenCanvasAboveRetina},
+            /* Ace Combat Xi 1.1.3 */
+            {0x0005d464, 0xe1a03723, 0xe785300c, 0xe59f30c0, 0xe785b00c,
+             "Ace Combat Xi skips its startup memory purge"},
+            /* Epic Zen Garden 1.1.0 */
+            {0x0058e6d0, 0xc800f07c, 0xf9e6f000, 0xd116280c, 0xbf002000,
+             "Zen Garden takes its iPad launch image on this iPad",
+             ZenGardenNativeIPadSplash},
+            {0x0058ea4c, 0xf07b4621, 0x2003ce42, 0xed9fe6cc, 0x2000ce42,
+             "Zen Garden shows its iPad launch image upright",
+             ZenGardenNativeIPadSplash},
+            /* Prince of Persia Classic 2.0.1 (iPhone & iPad HD) */
+            {0x110d349c, 0x466fb580, 0x9002b083, 0xf72f9802, 0xb120b083,
+             "Prince of Persia Classic keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicPathCodeIntact},
+            {0x110d34a0, 0x9002b083, 0xf72f9802, 0xf7fffff5, 0x292f7801,
+             "Prince of Persia Classic keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicPathCodeIntact},
+            {0x110d34a4, 0xf72f9802, 0xf7fffff5, 0x9000fe73, 0xf72fbf18,
+             "Prince of Persia Classic keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicPathCodeIntact},
+            {0x110d34a8, 0xf7fffff5, 0x9000fe73, 0x90019800, 0xf7fffff3,
+             "Prince of Persia Classic keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicPathCodeIntact},
+            {0x110d34ac, 0x9000fe73, 0x90019800, 0xb0039801, 0x9001fe71,
+             "Prince of Persia Classic keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicPathCodeIntact},
+            {0x110dab80, 0x466fb580, 0x9002b083, 0xf7299802, 0xb120b083,
+             "Prince of Persia Classic HD keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicHDPathCodeIntact},
+            {0x110dab84, 0x9002b083, 0xf7299802, 0xf7fff969, 0x292f7801,
+             "Prince of Persia Classic HD keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicHDPathCodeIntact},
+            {0x110dab88, 0xf7299802, 0xf7fff969, 0x9000fe73, 0xf729bf18,
+             "Prince of Persia Classic HD keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicHDPathCodeIntact},
+            {0x110dab8c, 0xf7fff969, 0x9000fe73, 0x90019800, 0xf7fff967,
+             "Prince of Persia Classic HD keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicHDPathCodeIntact},
+            {0x110dab90, 0x9000fe73, 0x90019800, 0xb0039801, 0x9001fe71,
+             "Prince of Persia Classic HD keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicHDPathCodeIntact},
+            /* Plants vs. Zombies 2 Chinese 1.0.3 (Wwise CAkSrcAAC race) */
+            {0x112d77dc, 0x91033008, 0xe8842102, 0x46280003, 0xf8c42102,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d77e0, 0xe8842102, 0x46280003, 0xece8f291, 0x46281004,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d7f6c, 0x25024606, 0x4630b1ce, 0xfc1ef7ff, 0xf64cb1ce,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d7f70, 0x4630b1ce, 0xfc1ef7ff, 0x5090f64c, 0xf2c05096,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d7f74, 0xfc1ef7ff, 0x5090f64c, 0x002ef2c0, 0x4478002e,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d7f78, 0x5090f64c, 0x002ef2c0, 0x68004478, 0x30086800,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d7f7c, 0x002ef2c0, 0x68004478, 0x60303008, 0x63f46030,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d7f80, 0x68004478, 0x60303008, 0x676663f4, 0xf7ff4630,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d7f84, 0x60303008, 0x676663f4, 0x7c2168e0, 0x6766fc15,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d9880, 0x25024606, 0x4630b1d6, 0xff94f7fd, 0xf24bb1d6,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d9884, 0x4630b1d6, 0xff94f7fd, 0x40a4f24b, 0xf2c040aa,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d9888, 0xff94f7fd, 0x40a4f24b, 0x002ef2c0, 0x4478002e,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d988c, 0x40a4f24b, 0x002ef2c0, 0x68004478, 0x30086800,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d9890, 0x002ef2c0, 0x68004478, 0x60303008, 0x63f46030,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d9894, 0x68004478, 0x60303008, 0xf8c463f4, 0xf7fd4630,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d9898, 0x60303008, 0xf8c463f4, 0x68e06094, 0xf8c4ff8b,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            /* Plants vs. Zombies 2 International 3.0.1 (Wwise CAkSrcAAC race) */
+            {0x1146e22c, 0x91033008, 0xe8842102, 0x46280003, 0xf8c42102,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x1146e230, 0xe8842102, 0x46280003, 0xee9ef362, 0x46281004,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x1146e9bc, 0x25024606, 0x4630b1ce, 0xfc1ef7ff, 0xf246b1ce,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x1146e9c0, 0x4630b1ce, 0xfc1ef7ff, 0x2034f246, 0xf2c0203a,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x1146e9c4, 0xfc1ef7ff, 0x2034f246, 0x0043f2c0, 0x44780043,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x1146e9c8, 0x2034f246, 0x0043f2c0, 0x68004478, 0x30086800,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x1146e9cc, 0x0043f2c0, 0x68004478, 0x60303008, 0x63f46030,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x1146e9d0, 0x68004478, 0x60303008, 0x676663f4, 0xf7ff4630,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x1146e9d4, 0x60303008, 0x676663f4, 0x7c2168e0, 0x6766fc15,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x114702d0, 0x25024606, 0x4630b1d6, 0xff94f7fd, 0xf644b1d6,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x114702d4, 0x4630b1d6, 0xff94f7fd, 0x104cf644, 0xf2c01052,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x114702d8, 0xff94f7fd, 0x104cf644, 0x0043f2c0, 0x44780043,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x114702dc, 0x104cf644, 0x0043f2c0, 0x68004478, 0x30086800,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x114702e0, 0x0043f2c0, 0x68004478, 0x60303008, 0x63f46030,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x114702e4, 0x68004478, 0x60303008, 0xf8c463f4, 0xf7fd4630,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x114702e8, 0x60303008, 0xf8c463f4, 0x68e06094, 0xf8c4ff8b,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            /* PvZ2 (Chinese 1.0.3) system version buffer NUL room */
+            {0x1151baf4, 0x0c0cf850, 0xf0203003, 0xebad0003, 0xf0203004,
+             "PvZ2 system version buffer has room for its terminating zero"},
+            /* Time Tangle 1.0.1 */
+            {0x116a4f68, 0xe3500000, 0x0a000003, 0xe28d0088, 0xea000003,
+             "Time Tangle turns its view by the iOS 7 rules it was built for"},
+            /* LEGO Ninjago: Skybound 12.6.38 */
+            {0x1112ec58, 0x458268e8, 0xf0e2d303, 0xf0e2d52b, 0xe095d303,
+             "LEGO Skybound Cache-Control parser stops after max-age"},
+            /* Monster Hunter Freedom Unite 1.00.11 */
+            {0x112a5d8c, 0xb1507960, 0x0534f104, 0xf1194628, 0xedacf119,
+             "Monster Hunter Freedom Unite yields while it waits for drawing",
+             MonsterHunterDrawSyncCodeIntact},
+            {0x112a5d90, 0x0534f104, 0xf1194628, 0x4628ed5a, 0x0034f104,
+             "Monster Hunter Freedom Unite yields while it waits for drawing",
+             MonsterHunterDrawSyncCodeIntact},
+            {0x112a5d94, 0xf1194628, 0x4628ed5a, 0xed5ef119, 0xed58f119,
+             "Monster Hunter Freedom Unite yields while it waits for drawing",
+             MonsterHunterDrawSyncCodeIntact},
+            {0x112a5d98, 0x4628ed5a, 0xed5ef119, 0x28007960, 0x0034f104,
+             "Monster Hunter Freedom Unite yields while it waits for drawing",
+             MonsterHunterDrawSyncCodeIntact},
+            {0x112a5d9c, 0xed5ef119, 0x28007960, 0x6fe0d1f6, 0xed5cf119,
+             "Monster Hunter Freedom Unite yields while it waits for drawing",
+             MonsterHunterDrawSyncCodeIntact},
+            {0x112a5da0, 0x28007960, 0x6fe0d1f6, 0x67e03801, 0x6fe0e7f2,
+             "Monster Hunter Freedom Unite yields while it waits for drawing",
+             MonsterHunterDrawSyncCodeIntact},
+            /* Snoopy's Street Fair 1.28.2 */
+            {0x116edbd4, 0xf646ee98, 0xf2c071f2, 0xe9d40115, 0xf2c071f4,
+             "Snoopy's Street Fair guards NULL buffer in BeelineAnalyticsString UTF-8 conversion",
+             SnoopysFairBeelineToCStringCodeIntact},
+            {0x116edbd8, 0xf2c071f2, 0xe9d40115, 0x44792300, 0xcc0c0115,
+             "Snoopy's Street Fair guards NULL buffer in BeelineAnalyticsString UTF-8 conversion",
+             SnoopysFairBeelineToCStringCodeIntact},
+            {0x116edbdc, 0xe9d40115, 0x44792300, 0x1400f240, 0x68094479,
+             "Snoopy's Street Fair guards NULL buffer in BeelineAnalyticsString UTF-8 conversion",
+             SnoopysFairBeelineToCStringCodeIntact},
+            {0x116edbe8, 0x4400f6c9, 0x68096812, 0x0283eb02, 0xb1129400,
+             "Snoopy's Street Fair guards NULL buffer in BeelineAnalyticsString UTF-8 conversion",
+             SnoopysFairBeelineToCStringCodeIntact},
+            {0x116edbec, 0x68096812, 0x0283eb02, 0x940000b3, 0xeb026812,
+             "Snoopy's Street Fair guards NULL buffer in BeelineAnalyticsString UTF-8 conversion",
+             SnoopysFairBeelineToCStringCodeIntact},
+            {0x116edbf0, 0x0283eb02, 0x940000b3, 0xee84f01c, 0x00b30283,
+             "Snoopy's Street Fair guards NULL buffer in BeelineAnalyticsString UTF-8 conversion",
+             SnoopysFairBeelineToCStringCodeIntact},
+            /* N.O.V.A. 2 HD 1.4.9 */
+            {0x000bb734, 0xe30412f0, 0xe3a03001, 0xe3401047, 0xe3a03000,
+             "N.O.V.A. 2 HD queues first-movie handleDisplayConnect: asynchronously"},
+            {0x000ba868, 0xe30413dc, 0xe3a03001, 0xe3401047, 0xe3a03000,
+             "N.O.V.A. 2 HD queues orientationFix asynchronously"},
+            /* Mirror's Edge 1.5.7 (iPhone) & 1.1.52 (iPad) */
+            {0x110d7204, 0xed6af178, 0xf6424602, 0xf2c050b2, 0xf6422204,
+             "Mirror's Edge uses UTF-8 in Mayhem::Request::HandleError"},
+            {0x110d72f0, 0xf1786810, 0x4602ecf4, 0x40c4f642, 0x2204ecf4,
+             "Mirror's Edge uses UTF-8 in Mayhem::Request::HandleError"},
+            {0x110d7330, 0xecd4f178, 0xf6424602, 0xf2c04086, 0xf6422204,
+             "Mirror's Edge uses UTF-8 in Mayhem::Request::HandleError"},
+            {0x000be828, 0xe1a0100a, 0xe1a02000, 0xe1a00008, 0xe3a02004,
+             "Mirror's Edge for iPad uses UTF-8 in Mayhem::Request::HandleError"},
+            {0x000be978, 0xe1a0100a, 0xe1a02000, 0xe1a00008, 0xe3a02004,
+             "Mirror's Edge for iPad uses UTF-8 in Mayhem::Request::HandleError"},
+            {0x000be9c8, 0xe1a01006, 0xe1a02000, 0xe1a00004, 0xe3a02004,
+             "Mirror's Edge for iPad uses UTF-8 in Mayhem::Request::HandleError"},
+            /* Spore Origins 1.0.78 */
+            {0x00089388, 0x2e00e1b5, 0xe1afd100, 0x465948e3, 0xe1af46c0,
+             "Spore Origins skips dead-server EAMTX getMessage popups"},
+            {0x0008bdac, 0x0001a066, 0xaf02b5b0, 0x49114c10, 0xaf024770,
+             "Spore Origins skips dead-server EAMTX showMessages alerts"},
+            /* ZombieSmash 2.2 (#109) */
+            {0x110bcc10, 0xf010e924, 0xd00d0fff, 0x20b6f242, 0xbf000fff,
+             "ZombieSmash flushQueue:nil stops spinning at delay 0.0"},
+        };
+        constexpr size_t fixCount = sizeof(fixes) / sizeof(fixes[0]);
+        static std::atomic<bool> logged[fixCount];
+        static const bool fixesEnabled = [] {
+            const char *value = getenv("LC32_CODE_FIXES");
+            const bool enabled = !value || strcmp(value, "0") != 0;
+            if (!enabled)
+                fprintf(stderr, "LC32: code fixes disabled (LC32_CODE_FIXES=0)\n");
+            return enabled;
+        }();
+        if (!fixesEnabled) return word;
+        struct FixBloomFilter {
+            uint64_t mask1 = 0;
+            uint64_t mask2 = 0;
+            static constexpr uint64_t Bit1(u32 addr) {
+                return UINT64_C(1) << (((addr >> 2) ^ (addr >> 10)) & 63u);
+            }
+            static constexpr uint64_t Bit2(u32 addr) {
+                return UINT64_C(1) << (((addr >> 6) ^ (addr >> 16)) & 63u);
+            }
+        };
+        static const FixBloomFilter fixFilter = [] {
+            FixBloomFilter filter;
+            for (const GuestCodeFix &fix : fixes) {
+                filter.mask1 |= FixBloomFilter::Bit1(fix.address);
+                filter.mask2 |= FixBloomFilter::Bit2(fix.address);
+            }
+            return filter;
+        }();
+        if ((fixFilter.mask1 & FixBloomFilter::Bit1(vaddr)) == 0 ||
+                (fixFilter.mask2 & FixBloomFilter::Bit2(vaddr)) == 0) {
+            return word;
+        }
+        for (size_t index = 0; index < fixCount; ++index) {
+            const GuestCodeFix &fix = fixes[index];
+            if (vaddr != fix.address || word != fix.original) continue;
+            u32 before = 0, after = 0;
+            if (!read_guest_memory_with_permissions(vaddr - 4, &before,
+                    sizeof(before), PROT_EXEC) ||
+                !read_guest_memory_with_permissions(vaddr + 4, &after,
+                    sizeof(after), PROT_EXEC) ||
+                before != fix.before || after != fix.after) continue;
+            if (fix.enabled && !fix.enabled()) continue;
+            if (!logged[index].exchange(true))
+                fprintf(stderr, "LC32: code fix at 0x%08x: %s\n", vaddr,
+                    fix.description);
+            return fix.replacement;
+        }
+        return word;
+    }
+
     std::optional<uint32_t> MemoryReadCode(u32 vaddr) override {
 #if TRACE_BRANCH
         static u32 lastRead;
@@ -419,7 +823,7 @@ public:
                 PROT_EXEC)) {
             return std::nullopt;
         }
-        return result;
+        return SubstituteGuestCode(vaddr, result);
     }
     u16 MemoryReadThumbCode(u32 vaddr) {
         u16 code = 0;
@@ -3026,12 +3430,15 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                  * read. Cooperative mode retains the historical nocancel
                  * behavior.
                  */
-                cpu->Regs()[0] = guest_read(
-                    NativeGuestThreadsEnabled()
-                        ? SYS_read
-                        : SYS_read_nocancel,
-                    cpu->Regs()[0], cpu->Regs()[1],
-                    cpu->Regs()[2]);
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] = guest_read(
+                        NativeGuestThreadsEnabled()
+                            ? SYS_read
+                            : SYS_read_nocancel,
+                        cpu->Regs()[0], cpu->Regs()[1],
+                        cpu->Regs()[2]);
+                }
                 break;
             case SYS_write: // 4
             case SYS_write_nocancel:
@@ -3395,11 +3802,14 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 break;
             case SYS_readv:
             case SYS_readv_nocancel:
-                cpu->Regs()[0] = static_cast<u32>(guest_readv(
-                    NativeGuestThreadsEnabled()
-                        ? SYS_readv : NR,
-                    static_cast<int>(cpu->Regs()[0]),
-                    cpu->Regs()[1], static_cast<int>(cpu->Regs()[2])));
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] = static_cast<u32>(guest_readv(
+                        NativeGuestThreadsEnabled()
+                            ? SYS_readv : NR,
+                        static_cast<int>(cpu->Regs()[0]),
+                        cpu->Regs()[1], static_cast<int>(cpu->Regs()[2])));
+                }
                 break;
             case SYS_writev:
             case SYS_writev_nocancel:
@@ -3442,12 +3852,15 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 break;
             case SYS_recvmsg: // 27
             case SYS_recvmsg_nocancel: // 401
-                cpu->Regs()[0] = static_cast<u32>(guest_recvmsg(
-                    NativeGuestThreadsEnabled()
-                        ? SYS_recvmsg : SYS_recvmsg_nocancel,
-                    static_cast<int>(cpu->Regs()[0]),
-                    cpu->Regs()[1],
-                    static_cast<int>(cpu->Regs()[2])));
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] = static_cast<u32>(guest_recvmsg(
+                        NativeGuestThreadsEnabled()
+                            ? SYS_recvmsg : SYS_recvmsg_nocancel,
+                        static_cast<int>(cpu->Regs()[0]),
+                        cpu->Regs()[1],
+                        static_cast<int>(cpu->Regs()[2])));
+                }
                 break;
             case SYS_mkdir: // 136
                 cpu->Regs()[0] = guest_mkdir(
@@ -3727,9 +4140,12 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 break;
             }
             case SYS_psynch_mutexwait:
-                cpu->Regs()[0] = GuestPsynchMutexWait(
-                    cpu->Regs()[0], cpu->Regs()[1],
-                    cpu->Regs()[2], cpu->Regs()[5]);
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] = GuestPsynchMutexWait(
+                        cpu->Regs()[0], cpu->Regs()[1],
+                        cpu->Regs()[2], cpu->Regs()[5]);
+                }
                 break;
             case SYS_psynch_mutexdrop:
                 cpu->Regs()[0] = GuestPsynchMutexDrop(
@@ -4045,19 +4461,25 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 break;
             case SYS_kevent: // 363
                 /* r4/r5 hold arguments five and six in the armv7 SVC ABI. */
-                cpu->Regs()[0] = guest_kevent(
-                    static_cast<int>(cpu->Regs()[0]),
-                    cpu->Regs()[1], static_cast<int>(cpu->Regs()[2]),
-                    cpu->Regs()[3], static_cast<int>(cpu->Regs()[4]),
-                    cpu->Regs()[5]);
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] = guest_kevent(
+                        static_cast<int>(cpu->Regs()[0]),
+                        cpu->Regs()[1], static_cast<int>(cpu->Regs()[2]),
+                        cpu->Regs()[3], static_cast<int>(cpu->Regs()[4]),
+                        cpu->Regs()[5]);
+                }
                 break;
             case SYS_kevent64: // 369
                 /* r4/r5/r6 hold nevents, flags, and timeout in armv7 SVC ABI. */
-                cpu->Regs()[0] = guest_kevent64(
-                    static_cast<int>(cpu->Regs()[0]),
-                    cpu->Regs()[1], static_cast<int>(cpu->Regs()[2]),
-                    cpu->Regs()[3], static_cast<int>(cpu->Regs()[4]),
-                    cpu->Regs()[5], cpu->Regs()[6]);
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] = guest_kevent64(
+                        static_cast<int>(cpu->Regs()[0]),
+                        cpu->Regs()[1], static_cast<int>(cpu->Regs()[2]),
+                        cpu->Regs()[3], static_cast<int>(cpu->Regs()[4]),
+                        cpu->Regs()[5], cpu->Regs()[6]);
+                }
                 break;
             case SYS_bsdthread_register:
                 cpu->Regs()[0] = guest_bsdthread_register(cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2], cpu->Regs()[3], cpu->Regs()[4], cpu->Regs()[5] | ((u64)cpu->Regs()[6] << 32));
@@ -4110,10 +4532,13 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                         return_with_carry_direct(EFAULT, true);
                     break;
                 }
-                cpu->Regs()[0] = guest_kevent_qos(
-                    cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2],
-                    cpu->Regs()[3], cpu->Regs()[4], cpu->Regs()[5],
-                    cpu->Regs()[6], flags);
+                {
+                    GuestVmEpochParkGuard parkGuard;
+                    cpu->Regs()[0] = guest_kevent_qos(
+                        cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2],
+                        cpu->Regs()[3], cpu->Regs()[4], cpu->Regs()[5],
+                        cpu->Regs()[6], flags);
+                }
                 break;
             }
             case SYS_bsdthread_ctl:

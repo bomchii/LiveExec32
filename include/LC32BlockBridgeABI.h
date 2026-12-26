@@ -49,7 +49,29 @@ typedef enum LC32GuestBlockValueKind {
     LC32GuestBlockValueUnsigned64 = 6,
     LC32GuestBlockValueRange = 7,
     LC32GuestBlockValueCharPointer = 8,
+    LC32GuestBlockValueObjectPointer = 9,
+    LC32GuestBlockValueFloat = 10,
+    LC32GuestBlockValueDouble = 11,
+    LC32GuestBlockValueCMTime = 12,
+    LC32GuestBlockValueCGPoint = 13,
+    LC32GuestBlockValueCGSize = 14,
+    LC32GuestBlockValueCGRect = 15,
+    LC32GuestBlockValueCGAffineTransform = 16,
+    LC32GuestBlockValueUIEdgeInsets = 17,
 } LC32GuestBlockValueKind;
+
+/*
+ * Used with LC32ReadGuestBlockCallbackPayload / LC32WriteGuestBlockCallbackResultPayload
+ * via LC32InvokeHostCRet32 for 24-byte values (CMTime with non-zero epoch,
+ * CGAffineTransform) without growing LC32GuestBlockCallbackDescriptor past 160 bytes.
+ */
+typedef struct LC32GuestBlockPayloadRequest {
+    uint64_t completionToken;
+    uint32_t argumentIndex; /* UINT32_MAX selects the return payload */
+    uint32_t byteSize;
+    uint32_t guestAddress;
+    uint32_t reserved;
+} LC32GuestBlockPayloadRequest;
 
 typedef struct LC32GuestBlockCallbackArgument {
     uint32_t kind;

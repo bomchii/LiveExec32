@@ -87,9 +87,38 @@ u32 LC32GuestObjectForOwnedHostObjectAddress(u64 object);
 // Borrowed conversion; the native autorelease lifetime and reverse-mapping
 // pin supply ownership, without adding a paired guest/native autorelease.
 u32 LC32GuestObjectForBorrowedHostResult(id object);
+// Borrowed conversion for a tagged-pointer member owned by a retaining host
+// container/owner (NSDictionary/NSArray/NSSet/NSOrderedSet/NSBundle or
+// retaining CF collection; callers verify retaining policy first). Keeps one
+// durable +1 guest reference per distinct tagged value attached to hostOwner,
+// released on mutation reconciliation or when hostOwner deallocates. Falls back
+// to LC32GuestObjectForBorrowedHostResult for non-tagged values or invalid owners.
+u32 LC32GuestObjectForBorrowedTaggedMember(id hostOwner, id object);
+// If object is a tagged pointer that already has a live guest proxy, anchors
+// one durable +1 guest reference to hostOwner without creating new proxies.
+void LC32AnchorExistingTaggedMemberToOwner(id hostOwner, id object);
+// Scans a retaining host collection and anchors any tagged members that
+// already have a live guest proxy, without creating new proxies.
+void LC32AnchorExistingTaggedMembersOfCollection(id hostCollection);
+// Reconciles hostCollection's anchored tagged proxies against its current
+// members (or clears all immediately when clearAll is true).
+void LC32ReconcileTaggedCollectionOwnership(id hostCollection, bool clearAll);
+// Records/queries whether a CF collection uses retaining callbacks so ObjC/CF
+// borrowed conversions and scans skip weak or raw-pointer (NULL-callback) slots.
+void LC32MarkHostCollectionRetainingPolicy(id hostCollection,
+                                          bool retainsKeys,
+                                          bool retainsValues);
+void LC32CopyHostCollectionRetainingPolicy(id sourceCollection,
+                                          id destinationCollection);
+bool LC32HostCollectionRetainsKeys(id hostCollection);
+bool LC32HostCollectionRetainsValues(id hostCollection);
 // Anchors a borrowed (+0) host object to owner's lifetime so its proxy stays
 // alive while owner lives. Safe with nil, self-anchoring, and tagged pointers.
 void LC32KeepBorrowedResultWithOwner(id result, id owner);
+// Copies the last caught host NSException diagnostic context (if any) into
+// buffer and clears it when clearAfterCopy is true.
+size_t LC32CopyLastHostExceptionContext(char *buffer, size_t capacity,
+                                        bool clearAfterCopy);
 // SVC 1019 host half. A non-sentinel result is an opaque pending-retain token.
 LC32HostWeakRetainResult LC32TryRetainHostWeakReference(u32 guest_object);
 // SVC 1021 commits or rolls back the token's exact native +1.

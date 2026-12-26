@@ -5,6 +5,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 
 namespace {
 
@@ -96,10 +97,18 @@ NSArray<NSString *> *LC32NormalizePreferredLanguagesForLegacySDK(
     return normalized.count > 0 ? normalized : languages;
 }
 
+bool LC32ForcePOSIXLocaleEnabled() {
+    const char *env = getenv("LC32_FORCE_POSIX_LOCALE");
+    return env && env[0] && strcmp(env, "0") != 0 &&
+        strcasecmp(env, "false") != 0 && strcasecmp(env, "no") != 0;
+}
+
 } // namespace
 
 @interface NSLocale (LC32LegacyPreferredLanguages)
 + (NSArray<NSString *> *)lc32_guestPreferredLanguages;
++ (NSLocale *)lc32_guestCurrentLocale;
++ (NSLocale *)lc32_guestAutoupdatingCurrentLocale;
 @end
 
 @implementation NSLocale (LC32LegacyPreferredLanguages)
@@ -108,6 +117,30 @@ NSArray<NSString *> *LC32NormalizePreferredLanguagesForLegacySDK(
     LC32RegisterHostSelectorHook(
         object_getClass(self), @selector(preferredLanguages),
         {@selector(lc32_guestPreferredLanguages), nullptr});
+    LC32RegisterHostSelectorHook(
+        object_getClass(self), @selector(currentLocale),
+        {@selector(lc32_guestCurrentLocale), nullptr});
+    LC32RegisterHostSelectorHook(
+        object_getClass(self), @selector(autoupdatingCurrentLocale),
+        {@selector(lc32_guestAutoupdatingCurrentLocale), nullptr});
+}
+
++ (NSLocale *)lc32_guestCurrentLocale {
+    if(LC32ForcePOSIXLocaleEnabled()) {
+        return [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    }
+    const SEL selector = @selector(currentLocale);
+    return ((NSLocale *(*)(id, SEL))LC32NativeHostMethod(
+        self, selector))(self, selector);
+}
+
++ (NSLocale *)lc32_guestAutoupdatingCurrentLocale {
+    if(LC32ForcePOSIXLocaleEnabled()) {
+        return [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    }
+    const SEL selector = @selector(autoupdatingCurrentLocale);
+    return ((NSLocale *(*)(id, SEL))LC32NativeHostMethod(
+        self, selector))(self, selector);
 }
 
 + (NSArray<NSString *> *)lc32_guestPreferredLanguages {

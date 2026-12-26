@@ -1811,6 +1811,29 @@ static bool LC32CopyTeamIdentifierFromApplicationIdentifier(
     return true;
 }
 
+static int LC32ARMSubtypePriority(cpu_subtype_t subtype) {
+    switch(subtype & ~CPU_SUBTYPE_MASK) {
+        case CPU_SUBTYPE_ARM_V7S:
+            return 5;
+        case CPU_SUBTYPE_ARM_V7:
+            return 4;
+        case CPU_SUBTYPE_ARM_V6:
+            return 3;
+        case CPU_SUBTYPE_ARM_ALL:
+            return 2;
+        default:
+            return 1;
+    }
+}
+
+static void LC32AddMissingEntitlementCallback(
+        const void *key, const void *value, void *context) {
+    CFMutableDictionaryRef destination = (CFMutableDictionaryRef)context;
+    if(!CFDictionaryContainsKey(destination, key)) {
+        CFDictionarySetValue(destination, key, value);
+    }
+}
+
 static bool LC32CreateSigningMetadata(
         int targetFD, const LC32MachOImage *targetImage,
         int shimFD, const LC32MachOSlice *shimSlice,
@@ -1866,6 +1889,8 @@ static bool LC32CreateSigningMetadata(
         goto cleanup;
     }
 
+    int bestEntitlementsPriority = -1;
+    int bestIdentifierPriority = -1;
     for(uint32_t index = 0; index < targetImage->count; index++) {
         LC32FreeCodeSignatureMetadata(&targetMetadata);
         if(!LC32ReadCodeSignatureMetadata(targetFD,
@@ -1873,6 +1898,8 @@ static bool LC32CreateSigningMetadata(
                 errorBuffer, errorBufferCapacity)) {
             goto cleanup;
         }
+        const int slicePriority = LC32ARMSubtypePriority(
+            targetImage->slices[index].cpuSubtype);
         if(firstTargetEntitlements == NULL) {
             firstTargetEntitlements = CFDictionaryCreateMutableCopy(
                 kCFAllocatorDefault, 0, targetMetadata.entitlements);
@@ -1881,27 +1908,48 @@ static bool LC32CreateSigningMetadata(
                     "could not copy the ARM32 entitlements");
                 goto cleanup;
             }
+            bestEntitlementsPriority = slicePriority;
         } else if(!CFEqual(
                 firstTargetEntitlements, targetMetadata.entitlements)) {
-            LC32SetError(errorBuffer, errorBufferCapacity,
-                "ARM32 slices use conflicting entitlements");
-            goto cleanup;
+            /* Universal armv6+armv7 binaries can carry different entitlements
+             * across slices. Prefer the highest-priority ARM32 slice and
+             * union any keys only present on lower-priority slices. */
+            if(slicePriority > bestEntitlementsPriority) {
+                CFMutableDictionaryRef preferred = CFDictionaryCreateMutableCopy(
+                    kCFAllocatorDefault, 0, targetMetadata.entitlements);
+                if(preferred == NULL) {
+                    LC32SetError(errorBuffer, errorBufferCapacity,
+                        "could not copy the preferred ARM32 entitlements");
+                    goto cleanup;
+                }
+                CFDictionaryApplyFunction(
+                    firstTargetEntitlements,
+                    LC32AddMissingEntitlementCallback,
+                    preferred);
+                CFRelease(firstTargetEntitlements);
+                firstTargetEntitlements = preferred;
+                bestEntitlementsPriority = slicePriority;
+            } else {
+                CFDictionaryApplyFunction(
+                    targetMetadata.entitlements,
+                    LC32AddMissingEntitlementCallback,
+                    firstTargetEntitlements);
+            }
         }
 
         if(targetMetadata.identifier != NULL) {
-            if(targetIdentifier != NULL && strcmp(targetIdentifier,
-                    targetMetadata.identifier) != 0) {
-                LC32SetError(errorBuffer, errorBufferCapacity,
-                    "ARM32 slices use conflicting identifiers");
-                goto cleanup;
-            }
-            if(targetIdentifier == NULL) {
-                targetIdentifier = strdup(targetMetadata.identifier);
-                if(targetIdentifier == NULL) {
+            if(targetIdentifier == NULL ||
+                    (slicePriority > bestIdentifierPriority &&
+                     strcmp(targetIdentifier, targetMetadata.identifier) != 0)) {
+                char *replacement = strdup(targetMetadata.identifier);
+                if(replacement == NULL) {
                     LC32SetError(errorBuffer, errorBufferCapacity,
                         "could not copy the ARM32 identifier");
                     goto cleanup;
                 }
+                free(targetIdentifier);
+                targetIdentifier = replacement;
+                bestIdentifierPriority = slicePriority;
             }
         }
     }
@@ -2732,6 +2780,7 @@ LC32MachOInjectionResult LC32InjectArm64ExecutableSlice(
     bool hasARM32Executable = false;
     bool hasEncryptedARM32Executable = false;
     bool targetSDKIsSet = false;
+    int targetSDKPriority = -1;
     uint32_t targetSDK = 0;
     for(uint32_t index = 0; index < targetSliceCount; index++) {
         const LC32MachOSlice *slice = &targetImage.slices[index];
@@ -2749,13 +2798,19 @@ LC32MachOInjectionResult LC32InjectArm64ExecutableSlice(
             goto cleanup;
         }
         const uint32_t sliceSDK = LC32EffectiveShimSDK(slice);
-        if(targetSDKIsSet && targetSDK != sliceSDK) {
-            LC32SetError(errorBuffer, errorBufferCapacity,
-                "ARM32 slices use conflicting iOS SDK versions");
-            goto cleanup;
+        const int slicePriority = LC32ARMSubtypePriority(slice->cpuSubtype);
+        /* Universal armv6+armv7 binaries commonly record different SDK
+         * versions per slice. Prefer the highest-priority ARM32 slice
+         * (armv7s > armv7 > armv6 > arm_all), breaking ties by max non-zero
+         * SDK version. */
+        if(!targetSDKIsSet ||
+                (slicePriority > targetSDKPriority && sliceSDK != 0) ||
+                (targetSDK == 0 && sliceSDK != 0) ||
+                (slicePriority == targetSDKPriority && sliceSDK > targetSDK)) {
+            targetSDK = sliceSDK;
+            targetSDKPriority = slicePriority;
+            targetSDKIsSet = true;
         }
-        targetSDK = sliceSDK;
-        targetSDKIsSet = true;
         hasARM32Executable = true;
         hasEncryptedARM32Executable |= slice->encrypted;
     }
