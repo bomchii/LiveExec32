@@ -10,79 +10,79 @@
 
 static inline id LC32GKGetObject(id self, uint64_t *cache, SEL cmd) {
     return LC32ReturnBorrowedGuestObject(LC32InvokeHostObjectSelector(
-        self.host_self, LC32CachedHostSelector(cache, cmd, NO), (uint64_t)0));
+        [self host_self], LC32CachedHostSelector(cache, cmd, NO), (uint64_t)0));
 }
 
 static inline void LC32GKSetObject(id self, uint64_t *cache, SEL cmd, id val) {
     LC32InvokeHostSelector(
-        self.host_self, LC32CachedHostSelector(cache, cmd, NO),
+        [self host_self], LC32CachedHostSelector(cache, cmd, NO),
         [val host_self], (uint64_t)0);
 }
 
 static inline BOOL LC32GKGetBool(id self, uint64_t *cache, SEL cmd) {
     return LC32InvokeHostSelector(
-        self.host_self, LC32CachedHostSelector(cache, cmd, NO),
+        [self host_self], LC32CachedHostSelector(cache, cmd, NO),
         (uint64_t)0) != 0;
 }
 
 static inline void LC32GKSetBool(id self, uint64_t *cache, SEL cmd, BOOL val) {
     LC32InvokeHostSelector(
-        self.host_self, LC32CachedHostSelector(cache, cmd, NO),
+        [self host_self], LC32CachedHostSelector(cache, cmd, NO),
         (uint64_t)(val ? 1 : 0), (uint64_t)0);
 }
 
 static inline int64_t LC32GKGetInt64(id self, uint64_t *cache, SEL cmd) {
     return (int64_t)LC32InvokeHostSelector(
-        self.host_self, LC32CachedHostSelector(cache, cmd, NO), (uint64_t)0);
+        [self host_self], LC32CachedHostSelector(cache, cmd, NO), (uint64_t)0);
 }
 
 static inline void LC32GKSetInt64(id self, uint64_t *cache, SEL cmd, int64_t val) {
     LC32InvokeHostSelector(
-        self.host_self, LC32CachedHostSelector(cache, cmd, NO),
+        [self host_self], LC32CachedHostSelector(cache, cmd, NO),
         (uint64_t)val, (uint64_t)0);
 }
 
 static inline uint64_t LC32GKGetUInt64(id self, uint64_t *cache, SEL cmd) {
     return LC32InvokeHostSelector(
-        self.host_self, LC32CachedHostSelector(cache, cmd, NO), (uint64_t)0);
+        [self host_self], LC32CachedHostSelector(cache, cmd, NO), (uint64_t)0);
 }
 
 static inline void LC32GKSetUInt64(id self, uint64_t *cache, SEL cmd, uint64_t val) {
     LC32InvokeHostSelector(
-        self.host_self, LC32CachedHostSelector(cache, cmd, NO),
+        [self host_self], LC32CachedHostSelector(cache, cmd, NO),
         val, (uint64_t)0);
 }
 
 static inline NSInteger LC32GKGetInteger(id self, uint64_t *cache, SEL cmd) {
     return (NSInteger)LC32InvokeHostSelector(
-        self.host_self, LC32CachedHostSelector(cache, cmd, NO), (uint64_t)0);
+        [self host_self], LC32CachedHostSelector(cache, cmd, NO), (uint64_t)0);
 }
 
 static inline void LC32GKSetInteger(id self, uint64_t *cache, SEL cmd, NSInteger val) {
     LC32InvokeHostSelector(
-        self.host_self, LC32CachedHostSelector(cache, cmd, NO),
+        [self host_self], LC32CachedHostSelector(cache, cmd, NO),
         (uint64_t)(int64_t)val, (uint64_t)0);
 }
 
 static inline NSUInteger LC32GKGetUInteger(id self, uint64_t *cache, SEL cmd) {
     return (NSUInteger)LC32InvokeHostSelector(
-        self.host_self, LC32CachedHostSelector(cache, cmd, NO), (uint64_t)0);
+        [self host_self], LC32CachedHostSelector(cache, cmd, NO), (uint64_t)0);
 }
 
 static inline void LC32GKSetUInteger(id self, uint64_t *cache, SEL cmd, NSUInteger val) {
     LC32InvokeHostSelector(
-        self.host_self, LC32CachedHostSelector(cache, cmd, NO),
+        [self host_self], LC32CachedHostSelector(cache, cmd, NO),
         (uint64_t)val, (uint64_t)0);
 }
 
 static inline double LC32GKGetDouble(id self, uint64_t *cache, SEL cmd) {
     return LC32HostFloatingResult(LC32InvokeHostSelector(
-        self.host_self, LC32CachedHostSelector(cache, cmd, NO), (uint64_t)0));
+        [self host_self], LC32CachedHostSelector(cache, cmd, NO), (uint64_t)0));
 }
 
 static inline void LC32GKSetDouble(id self, uint64_t *cache, SEL cmd, double val) {
     LC32InvokeHostSelector(
-        self.host_self, LC32CachedHostSelector(cache, cmd, NO),
+        [self host_self], LC32CachedHostSelector(cache, cmd, NO),
         val, (uint64_t)0);
 }
 

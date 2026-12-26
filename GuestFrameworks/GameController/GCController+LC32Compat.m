@@ -126,7 +126,8 @@ static const void *kLC32TiltHookedKey = &kLC32TiltHookedKey;
        [_extendedGamepad respondsToSelector:@selector(setValueChangedHandler:)]) {
         if(_valueChangedHandler) {
             LC32GCGamepadProxy *weakSelf = self;
-            void (^bridge)(id, id) = ^(id extGamepad, id element) {
+            GCExtendedGamepadValueChangedHandler bridge =
+                ^(GCExtendedGamepad *extGamepad, GCControllerElement *element) {
                 (void)extGamepad;
 #if LC32_HAS_ACCEL_ROTATION_HEADER
                 if(LC32TiltFromGamepadEnabled() &&
@@ -146,7 +147,7 @@ static const void *kLC32TiltHookedKey = &kLC32TiltHookedKey;
                 void (^cb)(id, id) = weakSelf ? weakSelf->_valueChangedHandler : NULL;
                 if(cb) cb(weakSelf, element);
             };
-            [_extendedGamepad setValueChangedHandler:bridge];
+            [(GCExtendedGamepad *)_extendedGamepad setValueChangedHandler:bridge];
         } else {
             [_extendedGamepad setValueChangedHandler:nil];
         }
@@ -183,12 +184,13 @@ static void LC32InstallGamepadTiltHook(GCController *controller, id extGamepad) 
     }
     objc_setAssociatedObject(controller, kLC32TiltHookedKey,
         @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    void (^tiltHandler)(id, float, float) = ^(id dpad, float xValue, float yValue) {
+    GCControllerDirectionPadValueChangedHandler tiltHandler =
+        ^(GCControllerDirectionPad *dpad, float xValue, float yValue) {
         (void)dpad;
         LC32SetGamepadTilt((double)xValue, (double)yValue, -1.0,
                            (xValue != 0.0f || yValue != 0.0f));
     };
-    [leftStick setValueChangedHandler:tiltHandler];
+    [(GCControllerDirectionPad *)leftStick setValueChangedHandler:tiltHandler];
 #else
     (void)controller;
     (void)extGamepad;
@@ -261,7 +263,8 @@ static void LC32InstallGamepadTiltHook(GCController *controller, id extGamepad) 
     objc_setAssociatedObject(self, kLC32MenuHookedKey,
         @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     GCController *controllerRef = self;
-    void (^menuHandler)(id, float, BOOL) = ^(id button, float value, BOOL pressed) {
+    GCControllerButtonValueChangedHandler menuHandler =
+        ^(GCControllerButtonInput *button, float value, BOOL pressed) {
         (void)button;
         (void)value;
         if(!pressed) return;
@@ -271,7 +274,7 @@ static void LC32InstallGamepadTiltHook(GCController *controller, id extGamepad) 
             saved(controllerRef);
         }
     };
-    [buttonMenu setPressedChangedHandler:menuHandler];
+    [(GCControllerButtonInput *)buttonMenu setPressedChangedHandler:menuHandler];
 }
 
 @end
