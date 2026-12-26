@@ -1,5 +1,11 @@
 
 #include "dynarmic_internal.h"
+#include "jit_launch.h"
+#include "jit_translations.h"
+
+#include <cassert>
+#include <utility>
+#include <oaknut/configurable_code_block.hpp>
 
 void InvalidateAllGuestJits(
         u32 address, size_t size) {
@@ -373,43 +379,934 @@ private:
     void *token = nullptr;
 };
 
-static NativeGuestJit *CreateNativeGuestJit(
-        const context32 &initial, size_t processorId) {
-    auto *runtime = new NativeGuestJit();
-    runtime->processorId = processorId;
-    runtime->callbacks =
+/*
+ * On iOS 26 every new JIT region is prepared by the attached JIT debugger
+ * (oaknut's JIT26PrepareRegion traps with brk #0xf00d for it). Once that
+ * connection is gone, e.g. after the app was in the background, the next
+ * guest pthread's fresh code cache kills the process with SIGTRAP. Keep the
+ * JIT of an exited guest thread for the next thread that gets its processor
+ * id (ids are handed out lowest-first), and share a single oaknut::CodeSlab
+ * (256 KiB chunks) across all JITs when dual mapping is enabled.
+ */
+struct PooledNativeGuestJit {
+    Dynarmic::A32::Jit *jit = nullptr;
+    DynarmicCpsr *cpsr = nullptr;
+    DynarmicCallbacks32 *callbacks = nullptr;
+};
+static std::mutex pooledNativeGuestJitMutex;
+static PooledNativeGuestJit pooledNativeGuestJits[MaxNativeGuestProcessors];
+static constexpr size_t PrimaryPrewarmedNativeGuestJits = LC32Launch::History::primary;
+static constexpr size_t GrowingPrewarmedNativeGuestJits = 32;
+static constexpr size_t DedicatedWorkqueueJits =
+    MaxNativeGuestWorkqueueWorkers + 1;  // 4 ordinary + event manager
+static constexpr size_t FirstDedicatedWorkqueueId =
+    MaxNativeGuestProcessors - DedicatedWorkqueueJits;
+static_assert(FirstDedicatedWorkqueueId > GrowingPrewarmedNativeGuestJits,
+    "dedicated workqueue IDs must not overlap prewarmed pthread IDs");
+static constexpr size_t MaxLowCodeSlotReservation = 80;
+static std::atomic<size_t> dedicatedWorkqueueJitsReady{0};
+
+static std::mutex jit26TracedMonitorMutex;
+static pthread_t jit26TracedMonitorThread = {};
+static bool jit26TracedMonitorStarted = false;
+
+static double NativeJitElapsedSeconds() {
+    static const auto start = std::chrono::steady_clock::now();
+    return std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - start).count();
+}
+
+static bool NativeGuestJitUsesDualMapping() {
+    const char *dual = getenv("DYNARMIC_DUAL_MAPPED");
+    return dual != nullptr
+        ? dual[0] != '\0' && strcmp(dual, "0") != 0
+        : oaknut::detail::RequiresDualMapping();
+}
+
+static bool NativeGuestJitsNeedDebuggerPrepare() {
+    // Only dual-mapped code blocks on iOS 26+ TXM execute JIT26PrepareRegion.
+    return NativeGuestThreadsEnabled() &&
+        NativeGuestJitUsesDualMapping() &&
+        oaknut::detail::UsesJIT26PrepareRegion();
+}
+
+static bool NativeGuestWorkqueuePartitionOverride() {
+    const char *value = getenv("LC32_JIT_WQ_PARTITION");
+    return value != nullptr && value[0] != '\0' && strcmp(value, "0") != 0;
+}
+
+static bool NativeGuestWorkqueuePartitionEnabled() {
+    return NativeGuestThreadsEnabled() &&
+        (NativeGuestJitsNeedDebuggerPrepare() ||
+         NativeGuestWorkqueuePartitionOverride());
+}
+
+static int HostProcessTraced() {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+    struct kinfo_proc info = {};
+    size_t size = sizeof(info);
+    if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0 ||
+            size < sizeof(info)) {
+        return -1;
+    }
+    return (info.kp_proc.p_flag & P_TRACED) != 0 ? 1 : 0;
+}
+
+static double HostProcessFootprintMB() {
+    task_vm_info_data_t vm = {};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO,
+            reinterpret_cast<task_info_t>(&vm), &count) != KERN_SUCCESS) {
+        return -1.0;
+    }
+    return static_cast<double>(vm.phys_footprint) / (1024.0 * 1024.0);
+}
+
+static void ObserveSharedSlabUsageForLaunch();
+
+static void *RunJit26TracedMonitor(void *) {
+    int lastTraced = HostProcessTraced();
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(nativeLifecycleMutex);
+            nativeLifecycleCondition.wait_for(
+                lock, std::chrono::seconds(5), [] {
+                    return nativeLifecycleState != NativeLifecycleState::Running ||
+                        nativeShutdownRequested.load(std::memory_order_acquire);
+                });
+            if (nativeLifecycleState != NativeLifecycleState::Running ||
+                    nativeShutdownRequested.load(std::memory_order_acquire)) {
+                break;
+            }
+        }
+        ObserveSharedSlabUsageForLaunch();
+        LC32Launch::MonitorTick();
+        LC32Translations::MonitorTick();
+        if (!NativeGuestJitsNeedDebuggerPrepare() && !LC32Launch::Active() &&
+                !LC32Launch::Measuring() && !LC32Translations::Active()) {
+            break;
+        }
+        const int traced = HostProcessTraced();
+        if (traced != lastTraced) {
+            fprintf(stderr,
+                "LC32: host traced changed %d -> %d footprint=%.0f MB t=%.1fs\n",
+                lastTraced, traced, HostProcessFootprintMB(),
+                NativeJitElapsedSeconds());
+            lastTraced = traced;
+        }
+    }
+    return nullptr;
+}
+
+void StartJit26TracedMonitorIfNeeded() {
+    if (!NativeGuestJitsNeedDebuggerPrepare() && !LC32Launch::Active() &&
+            !LC32Launch::Measuring() && !LC32Translations::Active()) {
+        return;
+    }
+    (void)NativeJitElapsedSeconds();
+    std::lock_guard<std::mutex> lock(jit26TracedMonitorMutex);
+    if (jit26TracedMonitorStarted) {
+        return;
+    }
+    pthread_t thread;
+    if (pthread_create(&thread, nullptr, RunJit26TracedMonitor, nullptr) == 0) {
+        jit26TracedMonitorThread = thread;
+        jit26TracedMonitorStarted = true;
+    }
+}
+
+void StopJit26TracedMonitor() {
+    pthread_t thread = {};
+    bool started = false;
+    {
+        std::lock_guard<std::mutex> lock(jit26TracedMonitorMutex);
+        started = jit26TracedMonitorStarted;
+        thread = jit26TracedMonitorThread;
+        jit26TracedMonitorStarted = false;
+    }
+    if (started) {
+        (void)pthread_join(thread, nullptr);
+    }
+}
+
+static bool BuildNativeGuestJitParts(
+        size_t processorId, size_t codeCacheSize,
+        PooledNativeGuestJit &parts, bool isPrewarm);
+
+// Per-JIT cache size override when CodeSlab is disabled or for worker caps.
+// Respects LC32_JIT_CACHE_MB (4-128) and Wave 11A's LC32_JIT_CODE_CACHE_MB (16-128).
+static size_t NativeGuestJitCacheSize() {
+    size_t size = 32 * 1024 * 1024;
+    if (const char *mb = getenv("LC32_JIT_CACHE_MB")) {
+        char *end = nullptr;
+        const long value = strtol(mb, &end, 10);
+        if (end != mb && *end == '\0' && value >= 4 && value <= 128) {
+            size = static_cast<size_t>(value) * 1024 * 1024;
+            return size;
+        }
+    }
+    if (const char *env = getenv("LC32_JIT_CODE_CACHE_MB")) {
+        char *end = nullptr;
+        const unsigned long parsed = strtoul(env, &end, 10);
+        if (end != env && *end == '\0') {
+            size = std::max<size_t>(
+                16, std::min<size_t>(128, static_cast<size_t>(parsed))) *
+                1024 * 1024;
+        }
+    }
+    return size;
+}
+
+static constexpr size_t InitialWorkerJitCacheSize = size_t{8} << 20;
+static constexpr size_t SecondaryWorkerJitCacheSize = size_t{6} << 20;
+static constexpr long DefaultSpareJitCaches = 2;
+static void *mainJitGrowthReservation = nullptr;
+static size_t mainJitGrowthSize = 0;
+static std::mutex sharedSlabStatsMutex;
+static std::shared_ptr<oaknut::CodeSlab> sharedMainJitSlab;
+static std::shared_ptr<oaknut::CodeSlab> sharedWorkerJitSlab;
+static size_t activeSlabMainMiB = 0;
+static size_t activeSlabWorkerMiB = 0;
+static bool activeSlabManualOverride = false;
+
+void ResetSharedNativeGuestJitSlabs() {
+    std::lock_guard<std::mutex> lock(sharedSlabStatsMutex);
+    sharedMainJitSlab.reset();
+    sharedWorkerJitSlab.reset();
+    activeSlabMainMiB = 0;
+    activeSlabWorkerMiB = 0;
+    activeSlabManualOverride = false;
+}
+
+static void ObserveSharedSlabUsageForLaunch() {
+    std::shared_ptr<oaknut::CodeSlab> mainSlab;
+    std::shared_ptr<oaknut::CodeSlab> workerSlab;
+    size_t mainMiB = 0;
+    size_t workerMiB = 0;
+    bool manualOverride = false;
+    {
+        std::lock_guard<std::mutex> lock(sharedSlabStatsMutex);
+        mainSlab = sharedMainJitSlab;
+        workerSlab = sharedWorkerJitSlab;
+        mainMiB = activeSlabMainMiB;
+        workerMiB = activeSlabWorkerMiB;
+        manualOverride = activeSlabManualOverride;
+    }
+    if (mainSlab == nullptr || manualOverride) return;
+    const auto mStats = mainSlab->GetStats();
+    size_t peakChunks = mStats.peak_used_chunks;
+    bool exhausted = mStats.exhausted_allocations > 0;
+    if (workerSlab != nullptr && workerSlab != mainSlab) {
+        const auto wStats = workerSlab->GetStats();
+        peakChunks += wStats.peak_used_chunks;
+        exhausted = exhausted || wStats.exhausted_allocations > 0;
+    }
+    const size_t peakBytes = peakChunks * oaknut::CodeSlab::kChunkSize;
+    const size_t peakMiB = (peakBytes + (1u << 20) - 1u) >> 20;
+    LC32Launch::ObserveSlab(mainMiB, workerMiB, peakMiB, exhausted);
+}
+
+static bool NativeGuestJitSlabEnabled() {
+    static const bool enabled = [] {
+        if (!NativeGuestThreadsEnabled() || !NativeGuestJitUsesDualMapping()) {
+            return false;
+        }
+        const char *flag = getenv("LC32_JIT_SLAB");
+        if (flag != nullptr && flag[0] != '\0') {
+            return strcmp(flag, "0") != 0;
+        }
+        // Respect explicit legacy pool/prewarm overrides for A/B diagnostics.
+        if (getenv("LC32_JIT_PTHREAD_PREWARM") || getenv("LC32_JIT_WQ_PREWARM") ||
+                getenv("LC32_JIT_SPARE_CACHES") || getenv("LC32_JIT_LOW_SLOTS")) {
+            return false;
+        }
+        const char *grow = getenv("LC32_JIT_CACHE_GROW");
+        if (grow != nullptr && (grow[0] == '0' || grow[0] == '2')) {
+            return false;
+        }
+        return true;
+    }();
+    return enabled;
+}
+
+static size_t ParseClampedSizeEnv(
+        const char *name, size_t fallback, size_t minValue, size_t maxValue,
+        bool *wasSet = nullptr) {
+    if (wasSet != nullptr) {
+        *wasSet = false;
+    }
+    const char *value = getenv(name);
+    if (value == nullptr || value[0] == '\0') {
+        return fallback;
+    }
+    char *end = nullptr;
+    const long parsed = strtol(value, &end, 10);
+    if (end == value || *end != '\0') {
+        return fallback;
+    }
+    if (wasSet != nullptr) {
+        *wasSet = true;
+    }
+    return static_cast<size_t>(std::clamp<long>(
+        parsed, static_cast<long>(minValue), static_cast<long>(maxValue)));
+}
+
+static bool SimulatingDetachedJit26() {
+    const char *test = getenv("LC32_JIT_CACHE_GROW");
+    return test != nullptr && test[0] == '2';
+}
+
+static bool NativeGuestJitCachesGrow() {
+    static const bool grow = [] {
+        const char *value = getenv("LC32_JIT_CACHE_GROW");
+        if (value != nullptr && value[0] != '\0') return value[0] != '0';
+        return NativeGuestJitsNeedDebuggerPrepare();
+    }();
+    return grow;
+}
+
+static bool PrepareNativeGuestJitCacheGrowth(size_t size) {
+    const bool dualMapped = NativeGuestJitUsesDualMapping();
+    if (dualMapped && oaknut::UseSpareForNextDualCodeBlock(size)) {
+        fprintf(stderr,
+            "LC32: a guest JIT cache grows into %zu MiB prepared at launch\n",
+            size >> 20);
+        return true;
+    }
+    const bool needsDebugger =
+        dualMapped && oaknut::detail::UsesJIT26PrepareRegion();
+    const int traced = SimulatingDetachedJit26() ? 0
+        : needsDebugger ? HostProcessTraced() : 1;
+    bool possible = traced == 1;
+    if (possible && dualMapped) {
+        void *reservation = nullptr;
+        if (pthread_main_np() && size == mainJitGrowthSize)
+            reservation = std::exchange(mainJitGrowthReservation, nullptr);
+        if (!oaknut::ReserveNextDualCodeBlock(reservation, size))
+            possible = !needsDebugger;
+    }
+    static std::atomic<unsigned> refusals{0};
+    if (!possible && refusals.fetch_add(1) < 4) {
+        fprintf(stderr,
+            "LC32: a guest JIT cache cannot grow to %zu MiB (traced=%d)\n",
+            size >> 20, traced);
+    }
+    return possible;
+}
+
+static void ApplyGrowingJitCache(
+        Dynarmic::A32::UserConfig &config, size_t initialSize) {
+    if (!NativeGuestJitCachesGrow() || initialSize >= config.code_cache_size)
+        return;
+    config.code_cache_max_size = config.code_cache_size;
+    config.code_cache_size = initialSize;
+    config.prepare_code_cache_growth = PrepareNativeGuestJitCacheGrowth;
+}
+
+static size_t InitialWorkerCacheSizeForId(
+        size_t processorId, size_t fullSize, bool prewarm) {
+    if (!NativeGuestJitCachesGrow()) {
+        return fullSize;
+    }
+    const size_t initial =
+        (processorId >= FirstDedicatedWorkqueueId ||
+         processorId <= PrimaryPrewarmedNativeGuestJits)
+            ? InitialWorkerJitCacheSize
+            : SecondaryWorkerJitCacheSize;
+    const size_t planned = LC32Launch::Active() && processorId < FirstDedicatedWorkqueueId
+        ? LC32Launch::PthreadMiB(processorId, initial >> 20) << 20 : initial;
+    if (prewarm && LC32Launch::CompactWorkers()) {
+        assert(planned >= (size_t{3} << 20) && planned < fullSize);
+        return planned - Dynarmic::A32::UserConfig::compact_savings;
+    }
+    return std::min(fullSize, planned);
+}
+
+void ApplyMainGuestJitCacheSize(Dynarmic::A32::UserConfig &config) {
+    if (NativeGuestJitSlabEnabled()) {
+        if (LC32Launch::Configure(NativeGuestJitsNeedDebuggerPrepare(), true, /*allowAllGames=*/true)) {
+            config.report_code_cache_usage = LC32Launch::Observe;
+        }
+        size_t mainSlabMiB = LC32Launch::SlabMainMiB();
+        size_t workerSlabMiB = LC32Launch::SlabWorkerMiB();
+        bool overrideSet = false;
+        const size_t slabOverride = ParseClampedSizeEnv("LC32_JIT_SLAB_MB", 0, 1, 128, &overrideSet);
+        if (overrideSet) {
+            mainSlabMiB = slabOverride;
+            workerSlabMiB = 0;
+        } else if (NativeGuestJitCacheSize() >= (size_t{64} << 20)) {
+            if (mainSlabMiB < 128) mainSlabMiB = 128;
+        }
+        try {
+            const size_t mainTotalChunks =
+                (mainSlabMiB << 20) / oaknut::CodeSlab::kChunkSize;
+            const size_t desiredMainReserve = workerSlabMiB ? 4 : 32;
+            const size_t mainReserve =
+                std::min(desiredMainReserve, mainTotalChunks / 4);
+            auto mainSlab = std::make_shared<oaknut::CodeSlab>(
+                mainSlabMiB << 20, mainReserve);
+            auto workerSlab = workerSlabMiB > 0
+                ? std::make_shared<oaknut::CodeSlab>(workerSlabMiB << 20, 32)
+                : mainSlab;
+            {
+                std::lock_guard<std::mutex> lock(sharedSlabStatsMutex);
+                sharedMainJitSlab = mainSlab;
+                sharedWorkerJitSlab = workerSlab;
+                activeSlabMainMiB = mainSlabMiB;
+                activeSlabWorkerMiB = workerSlabMiB;
+                activeSlabManualOverride = overrideSet;
+            }
+            config.code_slab = mainSlab;
+            config.code_slab_max_bytes = mainSlabMiB << 20;
+            config.code_cache_size = mainSlabMiB << 20;
+            mainJitGrowthSize = 0;
+            fprintf(stderr,
+                "LC32LAUNCH slab main=%zu MiB worker=%zu MiB chunks=%zu reserve=%zu dual=%d\n",
+                mainSlabMiB, workerSlabMiB,
+                mainSlab->GetStats().total_chunks +
+                    (workerSlabMiB ? workerSlab->GetStats().total_chunks : 0),
+                mainReserve,
+                mainSlab->is_dual_mapped() ? 1 : 0);
+            return;
+        } catch (const std::bad_alloc &) {
+            fprintf(stderr,
+                "LC32: shared code slab (%zu MiB) allocation failed, falling back to per-JIT caches\n",
+                mainSlabMiB);
+            ResetSharedNativeGuestJitSlabs();
+        }
+    }
+    const bool eligible = NativeGuestThreadsEnabled() && NativeGuestJitCachesGrow() &&
+        NativeGuestJitUsesDualMapping() && NativeGuestWorkqueuePartitionEnabled() &&
+        NativeGuestJitCacheSize() == (size_t{32} << 20) &&
+        !getenv("LC32_JIT_PTHREAD_PREWARM") && !getenv("LC32_JIT_WQ_PREWARM") &&
+        !getenv("LC32_JIT_SPARE_CACHES") && !getenv("LC32_JIT_LOW_SLOTS");
+    if (LC32Launch::Configure(NativeGuestJitsNeedDebuggerPrepare(), eligible)) {
+        config.report_code_cache_usage = LC32Launch::Observe;
+    }
+    size_t mainMiB = LC32Launch::MainMiB();
+    if (mainMiB == 128 && NativeGuestJitsNeedDebuggerPrepare() &&
+            !oaknut::ReserveNextLowDualCodeBlock(mainMiB << 20)) {
+        fprintf(stderr, "LC32: no low mapping for learned main cache, using 64 MiB\n");
+        mainMiB = 64;
+    }
+    ApplyGrowingJitCache(config, mainMiB << 20);
+    mainJitGrowthSize = config.code_cache_max_size;
+}
+
+static size_t DedicatedWorkqueueJitCacheSize() {
+    return std::min(NativeGuestJitCacheSize(), size_t{16} << 20);
+}
+
+static size_t DedicatedWorkqueuePrewarmTarget() {
+    return ParseClampedSizeEnv(
+        "LC32_JIT_WQ_PREWARM", DedicatedWorkqueueJits, 0,
+        DedicatedWorkqueueJits);
+}
+
+static bool NativeGuestPthreadPrewarmOverride(size_t &overrideCount) {
+    bool wasSet = false;
+    const size_t parsed = ParseClampedSizeEnv(
+        "LC32_JIT_PTHREAD_PREWARM", 0, 0,
+        FirstDedicatedWorkqueueId - 1, &wasSet);
+    if (wasSet) {
+        overrideCount = parsed;
+    }
+    return wasSet;
+}
+
+static size_t PthreadPrewarmTarget() {
+    size_t overrideCount = 0;
+    if (NativeGuestPthreadPrewarmOverride(overrideCount)) {
+        return overrideCount;
+    }
+    return NativeGuestJitCachesGrow()
+        ? GrowingPrewarmedNativeGuestJits
+        : PrimaryPrewarmedNativeGuestJits;
+}
+
+static bool NativeGuestPthreadPrewarmEnabled() {
+    size_t unused = 0;
+    return NativeGuestThreadsEnabled() &&
+        (NativeGuestJitsNeedDebuggerPrepare() || LC32Launch::Active() ||
+         NativeGuestPthreadPrewarmOverride(unused));
+}
+
+static long SpareJitCacheTarget(size_t size) {
+    if (!NativeGuestJitCachesGrow() || !NativeGuestJitUsesDualMapping() ||
+            size <= SecondaryWorkerJitCacheSize) {
+        return 0;
+    }
+    return static_cast<long>(ParseClampedSizeEnv(
+        "LC32_JIT_SPARE_CACHES",
+        static_cast<size_t>(DefaultSpareJitCaches), 0, 8));
+}
+
+static void ReserveMainGuestJitGrowthAddressSpace() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        (void)NativeJitElapsedSeconds();
+        if (mainJitGrowthSize != 0 && NativeGuestJitUsesDualMapping()) {
+            mainJitGrowthReservation =
+                oaknut::ReserveLowDualCodeBlock(mainJitGrowthSize);
+        }
+    });
+}
+
+void ReserveNativeGuestJitAddressSpace() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        ReserveMainGuestJitGrowthAddressSpace();
+        if (!NativeGuestThreadsEnabled() || !NativeGuestJitUsesDualMapping()) {
+            return;
+        }
+        const size_t size = NativeGuestJitCacheSize();
+        long slots = 0;
+        if (oaknut::detail::UsesJIT26PrepareRegion()) {
+            if (NativeGuestJitCachesGrow()) {
+                const size_t pthreadShortfall =
+                    NativeGuestPthreadPrewarmEnabled() &&
+                        PthreadPrewarmTarget() < GrowingPrewarmedNativeGuestJits
+                    ? GrowingPrewarmedNativeGuestJits - PthreadPrewarmTarget()
+                    : 0;
+                const size_t wqShortfall =
+                    NativeGuestWorkqueuePartitionEnabled() &&
+                        DedicatedWorkqueuePrewarmTarget() < DedicatedWorkqueueJits
+                    ? DedicatedWorkqueueJits - DedicatedWorkqueuePrewarmTarget()
+                    : 0;
+                const size_t planned = 12 + pthreadShortfall + wqShortfall;
+                slots = static_cast<long>(std::clamp<size_t>(
+                    planned, 12, MaxLowCodeSlotReservation));
+            } else {
+                const size_t planned =
+                    PthreadPrewarmTarget() + DedicatedWorkqueuePrewarmTarget() +
+                    static_cast<size_t>(SpareJitCacheTarget(size)) + 9;
+                slots = static_cast<long>(std::clamp<size_t>(
+                    std::max<size_t>(48, planned), 40, MaxLowCodeSlotReservation));
+            }
+        }
+        slots = static_cast<long>(ParseClampedSizeEnv(
+            "LC32_JIT_LOW_SLOTS", static_cast<size_t>(slots), 0,
+            MaxLowCodeSlotReservation));
+        if (slots <= 0) return;
+        const size_t reserved = oaknut::ReserveLowDualCodeBlockSlots(
+            size, static_cast<size_t>(slots));
+        fprintf(stderr,
+            "LC32: reserved %zu of %ld guest thread JIT regions "
+            "(%zu MiB each) below 64 GiB\n",
+            reserved, slots, size >> 20);
+    });
+}
+
+size_t NativeGuestWorkqueueOrdinaryLimit() {
+    const size_t ready =
+        dedicatedWorkqueueJitsReady.load(std::memory_order_acquire);
+    if (ready >= 2 && ready < DedicatedWorkqueueJits) {
+        return std::min(MaxNativeGuestWorkqueueWorkers, ready - 1);
+    }
+    return MaxNativeGuestWorkqueueWorkers;
+}
+
+static bool TakePooledNativeGuestJit(
+        size_t processorId, PooledNativeGuestJit &parts) {
+    if (processorId >= MaxNativeGuestProcessors) return false;
+    std::lock_guard<std::mutex> lock(pooledNativeGuestJitMutex);
+    PooledNativeGuestJit &slot = pooledNativeGuestJits[processorId];
+    if (slot.jit == nullptr) return false;
+    parts = slot;
+    slot = PooledNativeGuestJit{};
+    return true;
+}
+
+static size_t CountPooledNativeGuestJits() {
+    std::lock_guard<std::mutex> lock(pooledNativeGuestJitMutex);
+    size_t count = 0;
+    for (const auto &slot : pooledNativeGuestJits) {
+        if (slot.jit != nullptr) ++count;
+    }
+    return count;
+}
+
+extern "C" void LC32SlabStatsForProfile(void) {
+    std::shared_ptr<oaknut::CodeSlab> mainSlab;
+    std::shared_ptr<oaknut::CodeSlab> workerSlab;
+    {
+        std::lock_guard<std::mutex> lock(sharedSlabStatsMutex);
+        mainSlab = sharedMainJitSlab;
+        workerSlab = sharedWorkerJitSlab;
+    }
+    if (mainSlab == nullptr) return;
+    const auto mainStats = mainSlab->GetStats();
+    const size_t mainUsed = mainStats.total_chunks - mainStats.free_chunks;
+    const size_t pooled = CountPooledNativeGuestJits();
+    if (workerSlab != nullptr && workerSlab != mainSlab) {
+        const auto wStats = workerSlab->GetStats();
+        const size_t wUsed = wStats.total_chunks - wStats.free_chunks;
+        fprintf(stderr,
+            "LC32PROF   code slabs: main %zu/%zu chunks (peak %zu, %.1f/%.0f MB), "
+            "worker %zu/%zu chunks (peak %zu, %.1f/%.0f MB), pooled workers %zu\n",
+            mainUsed, mainStats.total_chunks, mainStats.peak_used_chunks,
+            double(mainUsed * oaknut::CodeSlab::kChunkSize) / 1048576.0,
+            double(mainStats.slab_bytes) / 1048576.0,
+            wUsed, wStats.total_chunks, wStats.peak_used_chunks,
+            double(wUsed * oaknut::CodeSlab::kChunkSize) / 1048576.0,
+            double(wStats.slab_bytes) / 1048576.0,
+            pooled);
+    } else {
+        fprintf(stderr,
+            "LC32PROF   code slab: %zu/%zu chunks used (peak %zu, %.1f/%.0f MB, "
+            "free %zu), pooled workers %zu\n",
+            mainUsed, mainStats.total_chunks, mainStats.peak_used_chunks,
+            double(mainUsed * oaknut::CodeSlab::kChunkSize) / 1048576.0,
+            double(mainStats.slab_bytes) / 1048576.0,
+            mainStats.free_chunks, pooled);
+    }
+}
+
+static bool PoolNativeGuestJit(
+        size_t processorId, const PooledNativeGuestJit &parts) {
+    if (processorId >= MaxNativeGuestProcessors) return false;
+    std::lock_guard<std::mutex> lock(pooledNativeGuestJitMutex);
+    PooledNativeGuestJit &slot = pooledNativeGuestJits[processorId];
+    if (slot.jit != nullptr) return false;
+    slot = parts;
+    return true;
+}
+
+static void PrepareSpareJitCaches(size_t size) {
+    const long count = SpareJitCacheTarget(size);
+    if (count <= 0) {
+        return;
+    }
+    long built = 0;
+    while (built < count &&
+            (!NativeGuestJitsNeedDebuggerPrepare() ||
+             HostProcessTraced() == 1) &&
+            oaknut::AddSpareDualCodeBlock(size)) {
+        ++built;
+    }
+    fprintf(stderr,
+        "LC32: prepared %ld of %ld spare JIT caches (%zu MiB each)\n",
+        built, count, size >> 20);
+}
+
+static void PrewarmNativeGuestJits() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::shared_ptr<oaknut::CodeSlab> workerSlab;
+        {
+            std::lock_guard<std::mutex> lock(sharedSlabStatsMutex);
+            workerSlab = sharedWorkerJitSlab;
+        }
+        if (workerSlab != nullptr) {
+            return;
+        }
+        const bool needPthreadPrewarm = NativeGuestPthreadPrewarmEnabled();
+        const bool needWorkqueuePrewarm = NativeGuestWorkqueuePartitionEnabled();
+        if (!needPthreadPrewarm && !needWorkqueuePrewarm) {
+            return;
+        }
+
+        const size_t workqueueTarget =
+            needWorkqueuePrewarm ? DedicatedWorkqueuePrewarmTarget() : 0;
+        const size_t pthreadTarget =
+            needPthreadPrewarm ? PthreadPrewarmTarget() : 0;
+        const size_t plannedRegions = workqueueTarget + pthreadTarget;
+        if (plannedRegions > 0) {
+            fprintf(stderr,
+                "LC32: prewarming %zu JIT26 regions, traced=%d\n",
+                plannedRegions, HostProcessTraced());
+        }
+
+        size_t pthreadBuilt = 0;
+        size_t workqueueBuilt = 0;
+        size_t prewarmedBytes = 0;
+        const size_t pthreadCacheSize = NativeGuestJitCacheSize();
+        const size_t workqueueCacheSize = DedicatedWorkqueueJitCacheSize();
+        const bool needsDebugger = NativeGuestJitsNeedDebuggerPrepare();
+
+        if (needWorkqueuePrewarm) {
+            for (size_t i = 0; i < workqueueTarget; ++i) {
+                if (needsDebugger && HostProcessTraced() != 1) {
+                    break;
+                }
+                const size_t id = FirstDedicatedWorkqueueId + i;
+                PooledNativeGuestJit parts;
+                if (!BuildNativeGuestJitParts(
+                        id, workqueueCacheSize, parts, /*isPrewarm=*/true)) {
+                    break;
+                }
+                if (!PoolNativeGuestJit(id, parts)) {
+                    delete parts.cpsr;
+                    delete parts.jit;
+                    DestroyDynarmicCallbacks32(parts.callbacks);
+                    continue;
+                }
+                ++workqueueBuilt;
+                prewarmedBytes +=
+                    InitialWorkerCacheSizeForId(id, workqueueCacheSize, true);
+            }
+            dedicatedWorkqueueJitsReady.store(
+                workqueueBuilt, std::memory_order_release);
+        }
+
+        LC32Launch::Mark("workqueues-ready");
+        PrepareSpareJitCaches(pthreadCacheSize);
+        LC32Launch::Mark("spares-ready");
+
+        if (needPthreadPrewarm) {
+            for (size_t id = 1;
+                    id <= pthreadTarget &&
+                        id < FirstDedicatedWorkqueueId;
+                    ++id) {
+                if (needsDebugger && HostProcessTraced() != 1) {
+                    break;
+                }
+                PooledNativeGuestJit parts;
+                if (!BuildNativeGuestJitParts(
+                        id, pthreadCacheSize, parts, /*isPrewarm=*/true)) {
+                    break;
+                }
+                if (!PoolNativeGuestJit(id, parts)) {
+                    delete parts.cpsr;
+                    delete parts.jit;
+                    DestroyDynarmicCallbacks32(parts.callbacks);
+                    continue;
+                }
+                ++pthreadBuilt;
+                prewarmedBytes +=
+                    InitialWorkerCacheSizeForId(id, pthreadCacheSize, true);
+            }
+        }
+
+        fprintf(stderr,
+            "LC32: prewarmed %zu guest thread JITs and %zu workqueue JITs (%g MiB)\n",
+            pthreadBuilt, workqueueBuilt, double(prewarmedBytes) / (1 << 20));
+        LC32Launch::Mark("pthreads-ready");
+        if (needWorkqueuePrewarm && workqueueBuilt <= 1) {
+            fprintf(stderr,
+                "LC32: warning: only %zu dedicated workqueue JIT(s) prewarmed; "
+                "falling back to on-demand workqueue JIT creation\n",
+                workqueueBuilt);
+        } else if (needWorkqueuePrewarm &&
+                workqueueBuilt < DedicatedWorkqueueJits) {
+            fprintf(stderr,
+                "LC32: warning: only %zu of %zu dedicated workqueue JITs prewarmed "
+                "(%zu ordinary + 1 event manager)\n",
+                workqueueBuilt, DedicatedWorkqueueJits, workqueueBuilt - 1);
+        }
+    });
+}
+
+void PrewarmNativeGuestJitsIfNeeded() {
+    if (NativeGuestWorkqueuePartitionEnabled() ||
+            NativeGuestPthreadPrewarmEnabled()) {
+        PrewarmNativeGuestJits();
+    }
+}
+
+void InitializeNativeGuestJitPools() {
+    std::shared_ptr<oaknut::CodeSlab> workerSlab;
+    {
+        std::lock_guard<std::mutex> lock(sharedSlabStatsMutex);
+        workerSlab = sharedWorkerJitSlab;
+    }
+    if (workerSlab != nullptr) {
+        if (NativeGuestWorkqueuePartitionEnabled()) {
+            dedicatedWorkqueueJitsReady.store(
+                DedicatedWorkqueueJits, std::memory_order_release);
+        }
+        return;
+    }
+    ReserveMainGuestJitGrowthAddressSpace();
+    if (NativeGuestJitCachesGrow()) {
+        PrewarmNativeGuestJitsIfNeeded();
+        ReserveNativeGuestJitAddressSpace();
+    } else {
+        ReserveNativeGuestJitAddressSpace();
+        PrewarmNativeGuestJitsIfNeeded();
+    }
+}
+
+static bool BuildNativeGuestJitParts(
+        size_t processorId, size_t codeCacheSize,
+        PooledNativeGuestJit &parts, bool isPrewarm) {
+    std::shared_ptr<oaknut::CodeSlab> workerSlab;
+    std::shared_ptr<oaknut::CodeSlab> mainSlab;
+    {
+        std::lock_guard<std::mutex> lock(sharedSlabStatsMutex);
+        workerSlab = sharedWorkerJitSlab;
+        mainSlab = sharedMainJitSlab;
+    }
+    if (workerSlab != nullptr) {
+        parts.callbacks =
+            CreateDynarmicCallbacks32(sharedHandle.memory);
+
+        Dynarmic::A32::UserConfig config;
+        config.callbacks =
+            DynarmicCallbacks32UserCallbacks(parts.callbacks);
+        const auto &ignoredCoprocessor =
+            ArmDynarmicSharedIgnoredCoprocessor();
+        for (size_t cp = 0; cp < 15; ++cp) {
+            config.coprocessors[cp] = ignoredCoprocessor;
+        }
+        auto workerCp15 = DynarmicCallbacks32CP15(parts.callbacks);
+        config.coprocessors[15] = workerCp15;
+        config.cp15_uro_ptr = &workerCp15->uro;
+        config.cp15_uprw_ptr = &workerCp15->uprw;
+        config.processor_id = processorId;
+        LC32Translations::Attach(config);
+        config.skip_constant_memory_reads = (config.translation_cache != nullptr);
+        if (LC32Launch::Active() && processorId < FirstDedicatedWorkqueueId) {
+            config.report_code_cache_usage = LC32Launch::Observe;
+        }
+        config.global_monitor = sharedHandle.monitor;
+        config.always_little_endian = true;
+        config.wall_clock_cntpct = true;
+        config.check_halt_on_memory_access = true;
+        config.define_unpredictable_behaviour = true;
+        const auto wStats = workerSlab->GetStats();
+        const size_t usableSlabBytes =
+            wStats.total_chunks > wStats.reserved_floor_chunks
+                ? (wStats.total_chunks - wStats.reserved_floor_chunks) *
+                      oaknut::CodeSlab::kChunkSize
+                : oaknut::CodeSlab::kChunkSize;
+        const bool dedicatedWorkerSlab = (workerSlab != mainSlab);
+        const size_t workerMaxBytes =
+            (dedicatedWorkerSlab || wStats.slab_bytes < (size_t{128} << 20))
+                ? usableSlabBytes
+                : std::min(usableSlabBytes,
+                           std::max(codeCacheSize, (wStats.slab_bytes * 3) / 4));
+        config.code_slab = workerSlab;
+        config.code_slab_max_bytes =
+            std::max(oaknut::CodeSlab::kChunkSize, workerMaxBytes);
+        config.code_cache_size = config.code_slab_max_bytes;
+
+        DynarmicCallbacks32SetPageTable(
+            parts.callbacks,
+            sharedHandle.num_page_table_entries,
+            sharedHandle.page_table);
+        if (sharedHandle.page_table != nullptr) {
+            config.page_table = reinterpret_cast<
+                std::array<std::uint8_t *,
+                    Dynarmic::A32::UserConfig::NUM_PAGE_TABLE_ENTRIES> *>(
+                        sharedHandle.page_table);
+            config.absolute_offset_page_table = false;
+            config.detect_misaligned_access_via_page_table =
+                16 | 32 | 64 | 128;
+            config.only_detect_misalignment_via_page_table_on_page_boundary =
+                true;
+        }
+
+        try {
+            parts.jit = new Dynarmic::A32::Jit(config);
+            parts.cpsr = new DynarmicCpsr(parts.jit);
+        } catch (const std::exception &exception) {
+            fprintf(stderr,
+                "LC32: slab worker JIT id=%zu creation failed: %s\n",
+                processorId, exception.what());
+            if (parts.jit != nullptr) {
+                delete parts.jit;
+            }
+            DestroyDynarmicCallbacks32(parts.callbacks);
+            parts = PooledNativeGuestJit{};
+            return false;
+        }
+        return true;
+    }
+    const size_t initialSize =
+        InitialWorkerCacheSizeForId(processorId, codeCacheSize, isPrewarm);
+    const bool dualMapped = NativeGuestJitUsesDualMapping();
+    const bool needsDebugger = NativeGuestJitsNeedDebuggerPrepare();
+    const bool simulateDetached = SimulatingDetachedJit26();
+    const int traced = simulateDetached ? 0
+        : needsDebugger ? HostProcessTraced() : 1;
+    const bool disallowTrap =
+        !isPrewarm && (simulateDetached || (needsDebugger && traced != 1));
+
+    struct PendingSpareGuard {
+        bool armed = false;
+        ~PendingSpareGuard() {
+            if (armed) {
+                oaknut::ReturnUnusedSpareForNextDualCodeBlock();
+            }
+        }
+    } pendingSpareGuard;
+
+    struct PendingLowBlockGuard {
+        bool armed = false;
+        ~PendingLowBlockGuard() {
+            if (armed) {
+                oaknut::CancelNextDualCodeBlockReservation();
+            }
+        }
+    } pendingLowBlockGuard;
+
+    bool usingFullSizeSpare = false;
+    if (disallowTrap) {
+        if (dualMapped && oaknut::UseSpareForNextDualCodeBlock(codeCacheSize)) {
+            usingFullSizeSpare = true;
+            pendingSpareGuard.armed = true;
+            fprintf(stderr,
+                "LC32: worker JIT id=%zu using %zu MiB spare prepared at launch "
+                "(traced=%d t=%.1fs)\n",
+                processorId, codeCacheSize >> 20, traced,
+                NativeJitElapsedSeconds());
+        } else {
+            fprintf(stderr,
+                "LC32: refusing fresh worker JIT id=%zu "
+                "(traced=%d, no %zu MiB spare available, t=%.1fs)\n",
+                processorId, traced, codeCacheSize >> 20,
+                NativeJitElapsedSeconds());
+            return false;
+        }
+    } else if (isPrewarm && dualMapped && needsDebugger) {
+        if (!oaknut::ReserveNextLowDualCodeBlock(initialSize)) {
+            fprintf(stderr,
+                "LC32: stopping JIT26 prewarm at id=%zu: no %g MiB region below 64 GiB\n",
+                processorId, double(initialSize) / (1 << 20));
+            return false;
+        }
+        pendingLowBlockGuard.armed = true;
+    } else if (!isPrewarm && needsDebugger) {
+        fprintf(stderr,
+            "LC32: fresh worker JIT id=%zu size=%zu MiB traced=%d t=%.1fs\n",
+            processorId, initialSize >> 20, traced,
+            NativeJitElapsedSeconds());
+    }
+    parts.callbacks =
         CreateDynarmicCallbacks32(sharedHandle.memory);
 
     Dynarmic::A32::UserConfig config;
     config.callbacks =
-        DynarmicCallbacks32UserCallbacks(runtime->callbacks);
+        DynarmicCallbacks32UserCallbacks(parts.callbacks);
     const auto &ignoredCoprocessor =
         ArmDynarmicSharedIgnoredCoprocessor();
     for (size_t cp = 0; cp < 15; ++cp) {
         config.coprocessors[cp] = ignoredCoprocessor;
     }
-    config.coprocessors[15] = DynarmicCallbacks32CP15(runtime->callbacks);
+    auto legacyWorkerCp15 = DynarmicCallbacks32CP15(parts.callbacks);
+    config.coprocessors[15] = legacyWorkerCp15;
+    config.cp15_uro_ptr = &legacyWorkerCp15->uro;
+    config.cp15_uprw_ptr = &legacyWorkerCp15->uprw;
     config.processor_id = processorId;
+    LC32Translations::Attach(config);
+    config.skip_constant_memory_reads = (config.translation_cache != nullptr);
+    if (LC32Launch::Active() && processorId < FirstDedicatedWorkqueueId) {
+        config.report_code_cache_usage = LC32Launch::Observe;
+    }
     config.global_monitor = sharedHandle.monitor;
     config.always_little_endian = true;
     config.wall_clock_cntpct = true;
     config.check_halt_on_memory_access = true;
     config.define_unpredictable_behaviour = true;
-    // Default to 64 MiB per JIT; allow tuning via LC32_JIT_CODE_CACHE_MB
-    // clamped to [16, 128].
-    size_t codeCacheMB = 64;
-    if (const char *env = getenv("LC32_JIT_CODE_CACHE_MB")) {
-        char *end = nullptr;
-        const unsigned long parsed = strtoul(env, &end, 10);
-        if (end != env && *end == '\0') {
-            codeCacheMB = std::max<size_t>(
-                16, std::min<size_t>(128, static_cast<size_t>(parsed)));
-        }
+    config.code_cache_size = codeCacheSize;
+    config.compact_code_cache = isPrewarm && LC32Launch::CompactWorkers();
+    if (!usingFullSizeSpare) {
+        ApplyGrowingJitCache(config, initialSize);
     }
-    config.code_cache_size = codeCacheMB * 1024 * 1024;
 
     DynarmicCallbacks32SetPageTable(
-        runtime->callbacks,
+        parts.callbacks,
         sharedHandle.num_page_table_entries,
         sharedHandle.page_table);
     if (sharedHandle.page_table != nullptr) {
@@ -425,21 +1322,41 @@ static NativeGuestJit *CreateNativeGuestJit(
     }
 
     try {
-        runtime->jit =
-            new Dynarmic::A32::Jit(config);
-        runtime->cpsr =
-            new DynarmicCpsr(runtime->jit);
+        parts.jit = new Dynarmic::A32::Jit(config);
+        parts.cpsr = new DynarmicCpsr(parts.jit);
     } catch (const std::exception &exception) {
         fprintf(stderr,
             "LC32: native guest JIT creation failed: %s\n",
             exception.what());
-        if (runtime->jit != nullptr) {
-            delete runtime->jit;
+        if (parts.jit != nullptr) {
+            delete parts.jit;
         }
-        DestroyDynarmicCallbacks32(runtime->callbacks);
+        DestroyDynarmicCallbacks32(parts.callbacks);
+        parts = PooledNativeGuestJit{};
+        return false;
+    }
+    return true;
+}
+
+static NativeGuestJit *CreateNativeGuestJit(
+        const context32 &initial, size_t processorId,
+        size_t codeCacheSize, bool allowFreshBuild) {
+    PrewarmNativeGuestJits();
+    auto *runtime = new NativeGuestJit();
+    runtime->processorId = processorId;
+    PooledNativeGuestJit parts;
+    if (TakePooledNativeGuestJit(processorId, parts)) {
+        parts.jit->Reset();
+        parts.jit->ClearCacheNow();
+    } else if (!allowFreshBuild ||
+            !BuildNativeGuestJitParts(
+                processorId, codeCacheSize, parts, /*isPrewarm=*/false)) {
         delete runtime;
         return nullptr;
     }
+    runtime->jit = parts.jit;
+    runtime->cpsr = parts.cpsr;
+    runtime->callbacks = parts.callbacks;
 
     DynarmicCallbacks32BindJit(
         runtime->callbacks, runtime->jit,
@@ -448,7 +1365,9 @@ static NativeGuestJit *CreateNativeGuestJit(
     runtime->jit->ExtRegs() = initial.extRegs;
     runtime->jit->SetCpsr(initial.cpsr);
     runtime->jit->SetFpscr(initial.fpscr);
-    DynarmicCallbacks32CP15(runtime->callbacks)->uro = initial.uro;
+    auto cp15 = DynarmicCallbacks32CP15(runtime->callbacks);
+    cp15->uro = initial.uro;
+    cp15->uprw = 0;
     runtime->jit->ClearExclusiveState();
     RegisterGuestVmEpochParticipant(
         &runtime->vmEpochParticipant);
@@ -482,17 +1401,29 @@ void DestroyNativeGuestJit(
         sharedHandle.monitor->ClearProcessor(
             runtime->processorId);
     }
+    UnregisterGuestVmEpochParticipant(
+        &runtime->vmEpochParticipant);
+    if (runtime->jit != nullptr) {
+        runtime->jit->ClearExclusiveState();
+        runtime->jit->ClearCacheNow();
+        constexpr u32 nonInvalidationHalts =
+            ~static_cast<u32>(Dynarmic::HaltReason::CacheInvalidation);
+        runtime->jit->ClearHalt(
+            static_cast<Dynarmic::HaltReason>(nonInvalidationHalts));
+    }
+    if (runtime->jit == nullptr || !PoolNativeGuestJit(runtime->processorId,
+            PooledNativeGuestJit{runtime->jit, runtime->cpsr,
+                                 runtime->callbacks})) {
+        delete runtime->cpsr;
+        delete runtime->jit;
+        DestroyDynarmicCallbacks32(runtime->callbacks);
+    }
     {
         std::lock_guard<std::recursive_mutex> lock(
             guestThreadMutex);
         guestProcessorIdsInUse &=
             ~(uint64_t{1} << runtime->processorId);
     }
-    UnregisterGuestVmEpochParticipant(
-        &runtime->vmEpochParticipant);
-    delete runtime->cpsr;
-    delete runtime->jit;
-    DestroyDynarmicCallbacks32(runtime->callbacks);
     delete runtime;
 }
 
@@ -827,6 +1758,40 @@ bool StartNativeGuestWorkqueueWorker(
      * processor ID available before this worker reserves another one. */
     ReapExitedNativeGuestJits();
 
+    const bool partitioned = NativeGuestWorkqueuePartitionEnabled();
+    if (partitioned) {
+        PrewarmNativeGuestJits();
+    }
+    const size_t dedicatedReady = partitioned
+        ? dedicatedWorkqueueJitsReady.load(std::memory_order_acquire)
+        : 0;
+    const bool useDedicatedReadyPool = partitioned && dedicatedReady >= 2;
+    const bool isEventManagerJob =
+        job.hasDelivery && job.delivery.eventManager;
+    std::shared_ptr<oaknut::CodeSlab> workerSlab;
+    {
+        std::lock_guard<std::mutex> lock(sharedSlabStatsMutex);
+        workerSlab = sharedWorkerJitSlab;
+    }
+    const bool allowFreshBuild =
+        !useDedicatedReadyPool || workerSlab != nullptr;
+    const size_t codeCacheSize = partitioned
+        ? DedicatedWorkqueueJitCacheSize()
+        : NativeGuestJitCacheSize();
+    size_t firstId = partitioned ? FirstDedicatedWorkqueueId : 1;
+    size_t endId = MaxNativeGuestProcessors;
+    if (useDedicatedReadyPool) {
+        const size_t managerId =
+            FirstDedicatedWorkqueueId + dedicatedReady - 1;
+        if (isEventManagerJob) {
+            firstId = managerId;
+            endId = managerId + 1;
+        } else {
+            firstId = FirstDedicatedWorkqueueId;
+            endId = managerId;
+        }
+    }
+
     gdb_thread_id_t debuggerId = 0;
     size_t processorId = 0;
     u32 signalMask = 0;
@@ -840,8 +1805,8 @@ bool StartNativeGuestWorkqueueWorker(
                 break;
             }
         }
-        for (size_t candidate = 1;
-                candidate < MaxNativeGuestProcessors;
+        for (size_t candidate = firstId;
+                candidate < endId;
                 ++candidate) {
             const uint64_t bit = uint64_t{1} << candidate;
             if ((guestProcessorIdsInUse & bit) == 0) {
@@ -978,7 +1943,8 @@ bool StartNativeGuestWorkqueueWorker(
     initial.uro = pthreadAddress + guest_bsdthread_tsd_offset;
 
     NativeGuestJit *runtime =
-        CreateNativeGuestJit(initial, processorId);
+        CreateNativeGuestJit(
+            initial, processorId, codeCacheSize, allowFreshBuild);
     if (runtime == nullptr) {
         releasePort();
         releaseAllocation();
@@ -1150,8 +2116,11 @@ u32 GuestBsdthreadCreate(
         thread.debuggerId =
             guestNextDebuggerThreadId++;
         if (NativeGuestThreadsEnabled()) {
+            const size_t pthreadEndId = NativeGuestWorkqueuePartitionEnabled()
+                ? FirstDedicatedWorkqueueId
+                : MaxNativeGuestProcessors;
             for (size_t candidate = 1;
-                    candidate < MaxNativeGuestProcessors;
+                    candidate < pthreadEndId;
                     ++candidate) {
                 const uint64_t bit =
                     uint64_t{1} << candidate;
@@ -1227,7 +2196,8 @@ u32 GuestBsdthreadCreate(
     if (NativeGuestThreadsEnabled()) {
         NativeGuestJit *runtime =
             CreateNativeGuestJit(
-                thread.saved, processorId);
+                thread.saved, processorId,
+                NativeGuestJitCacheSize(), /*allowFreshBuild=*/true);
         if (runtime == nullptr) {
             {
                 std::lock_guard<std::recursive_mutex> lock(

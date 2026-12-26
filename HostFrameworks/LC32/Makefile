@@ -61,6 +61,7 @@ DYNARMIC_CMAKE_POLICY_FLAGS :=
 endif
 
 LiveExec32Shared_FILES = \
+	lc32_profile.cpp jit_launch.cpp jit_snapshot.cpp jit_translations.mm \
 	LiveExec32Shared.cpp guest_bootstrap.cpp debugger_server.cpp \
 	crash_exception.mm guest_dispatch.mm guest_timer_queue.cpp guest_timers.cpp guest_yield_backoff.cpp \
 	arm_dynarmic_cp15.cpp dynarmic.cpp dynarmic_syscalls.cpp \
@@ -81,17 +82,19 @@ LiveExec32Shared_FILES = \
 	../CloudKit/CloudKit.mm \
 	../AudioToolbox/AudioToolbox.mm \
 	../Accelerate/Accelerate.mm \
-	../OpenAL/OpenAL.mm ../OpenGLES/OpenGLES.mm ../UIKit/UIKit.mm \
+	../OpenAL/OpenAL.mm ../OpenGLES/OpenGLES.mm ../Metal/Metal.mm ../UIKit/UIKit.mm \
 	../UIKit/LegacyAutoLayout.mm ../UIKit/LegacyFonts.mm ../UIKit/LegacyAlerts.mm \
 	../UIKit/LegacyRotation.mm ../UIKit/LegacyNibLoading.mm ../UIKit/LegacyNibClasses.mm ../UIKit/GuestSelectorHooks.mm \
 	../UIKit/GuestScreenMetrics.mm ../UIKit/GuestStatusBar.mm ../UIKit/ClassicPresentation.mm \
 	../UIKit/LegacyMoviePlayer.mm ../UIKit/LegacyTraitLayout.mm \
 	../UIKit/ModernPhoneCanvas.mm ../UIKit/LegacyIPadRootLayer.mm ../UIKit/LegacyPasteboard.mm
 LiveExec32Shared_CFLAGS = \
-	-I. -I$(DYNARMIC_ROOT)/src -I../../include -DDYNARMIC_MASTER \
+	-I. -I$(DYNARMIC_SRC_DIR)/src -I$(DYNARMIC_SRC_DIR)/externals/oaknut/include -I../../include -DDYNARMIC_MASTER \
 	-I../../External/mini-gdbstub/include -DLC32_DEBUG_LOGS=$(LC32_DEBUG_LOGS) \
 	-include "$(LC32_GUEST_OVERRIDE_HEADER)"
 LiveExec32Shared_CCFLAGS = -std=c++17
+jit_translations.mm_CFLAGS = -fobjc-arc
+../Metal/Metal.mm_CFLAGS = -fobjc-arc
 crash_exception.mm_CFLAGS = -fobjc-arc
 ../UIKit/LegacyFonts.mm_CFLAGS = -fobjc-arc
 ../UIKit/LegacyAlerts.mm_CFLAGS = -fobjc-arc
@@ -112,7 +115,7 @@ LiveExec32Shared_LDFLAGS = -L../../External/mini-gdbstub/build -Wl,-weak-lMobile
 LiveExec32Shared_LIBRARIES = gdbstub
 LiveExec32Shared_FRAMEWORKS = \
 	Accelerate AudioToolbox CFNetwork CoreFoundation CoreMedia CoreText CoreVideo Foundation GameKit IOKit \
-	ImageIO OpenAL OpenGLES QuartzCore Security UIKit
+	ImageIO Metal OpenAL OpenGLES QuartzCore Security UIKit
 LiveExec32Shared_PUBLIC_HEADERS = LiveExec32Shared.h
 LiveExec32Shared_RESOURCE_DIRS = Resources
 LiveExec32Shared_INSTALL_PATH = @rpath

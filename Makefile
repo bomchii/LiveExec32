@@ -33,6 +33,7 @@ LiveExec32_LDFLAGS = \
 	-Wl,-rpath,@executable_path/Frameworks \
 	-Wl,-rpath,@loader_path/Frameworks \
 	-Wl,-rpath,@loader_path/.jbroot/Applications/LiveExec32.app/Frameworks \
+	-Wl,-rpath,@loader_path/.jbroot/usr/lib \
 	-Wl,-rpath,/var/jb/Applications/LiveExec32.app/Frameworks \
 	-Wl,-rpath,/var/jb/usr/lib
 LiveExec32_RESOURCE_DIRS = Resources

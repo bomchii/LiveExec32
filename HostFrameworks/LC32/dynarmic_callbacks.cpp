@@ -8,6 +8,8 @@
 #include <cmath>
 #include <sys/resource.h>
 
+extern "C" uint32_t LC32_Metal_DispatchInline(uint32_t opcode, uint32_t guestCall, uint32_t stack);
+
 #ifndef SYS_sigreturn
 #define SYS_sigreturn 184
 #endif
@@ -4277,6 +4279,16 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
             }
             case 1002: { // LC32InvokeHostCRet32
                 if(cpu->IsExecuting()) {
+                    const u64 target = (u64)cpu->Regs()[0] |
+                        ((u64)cpu->Regs()[1] << 32);
+                    /* Metal state/draw calls never run guest code (the guest
+                     * picks this entry only for inline opcodes). */
+                    if (target == (u64)&LC32_Metal_DispatchInline) {
+                        cpu->Regs()[0] = LC32_Metal_DispatchInline(
+                            cpu->Regs()[2], cpu->Regs()[3],
+                            cpu->Regs()[Reg::SP]);
+                        break;
+                    }
                     // Get out of the callback first, since host may call other guest functions
                     cpu->HaltExecution(LC32HaltReasonSVC);
                     return;

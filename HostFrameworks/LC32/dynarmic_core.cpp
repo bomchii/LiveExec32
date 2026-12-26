@@ -2,6 +2,9 @@
 #include "darwin_file_syscalls.h"
 #include "guest_dispatch.h"
 #include "guest_timers.h"
+#include "jit_launch.h"
+#include "jit_translations.h"
+#include "lc32_profile.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -22,7 +25,16 @@ static Dynarmic::HaltReason RunGuestJit(
         try {
             GuestVmEpochGuard guard(
                 CurrentGuestVmEpochParticipant());
-            reason = jit->Run();
+            const uint64_t profileStart = LC32ProfileNow();
+            {
+                LC32Launch::Sample launchSample(
+                    nativeGuestRuntime ? LC32Launch::Work::WorkerRun
+                                       : LC32Launch::Work::MainRun);
+                reason = jit->Run();
+            }
+            if (LC32ProfileActive) {
+                LC32ProfileAddRun(mach_absolute_time() - profileStart);
+            }
         } catch (const std::exception &e) {
             const u32 pc = jit ? jit->Regs()[Reg::PC] : 0;
             fprintf(stderr,
@@ -64,7 +76,11 @@ static Dynarmic::HaltReason StepGuestJit(
     try {
         GuestVmEpochGuard guard(
             CurrentGuestVmEpochParticipant());
+        const uint64_t profileStart = LC32ProfileNow();
         Dynarmic::HaltReason reason = jit->Step();
+        if (LC32ProfileActive) {
+            LC32ProfileAddRun(mach_absolute_time() - profileStart);
+        }
         if (guestFaultRedirectPending) {
             guestFaultRedirectPending = false;
             jit->ClearHalt(LC32HaltReasonSVC);
@@ -152,6 +168,14 @@ bool Dynarmic_nativeInitialize() {
         abort();
         return 0;
     }
+    struct StartupAbortGuard {
+        bool armed = true;
+        ~StartupAbortGuard() {
+            if (armed) {
+                LC32Translations::FinishStartup();
+            }
+        }
+    } startupAbortGuard;
     sharedHandle.monitor =
         new Dynarmic::ExclusiveMonitor(
             MaxNativeGuestProcessors);
@@ -167,7 +191,10 @@ bool Dynarmic_nativeInitialize() {
         for (size_t cp = 0; cp < 15; ++cp) {
             config.coprocessors[cp] = ignoredCoprocessor;
         }
-        config.coprocessors[15] = DynarmicCallbacks32CP15(callbacks);
+        auto mainCp15 = DynarmicCallbacks32CP15(callbacks);
+        config.coprocessors[15] = mainCp15;
+        config.cp15_uro_ptr = &mainCp15->uro;
+        config.cp15_uprw_ptr = &mainCp15->uprw;
         config.processor_id = 0;
         config.global_monitor = sharedHandle.monitor;
         config.always_little_endian = true;
@@ -202,7 +229,12 @@ bool Dynarmic_nativeInitialize() {
         }
 
         sharedHandle.cb = callbacks;
+        LC32Translations::StartStartup(config, NativeGuestThreadsEnabled());
+        config.skip_constant_memory_reads = (config.translation_cache != nullptr);
+        LC32Launch::Mark("main-jit-start");
+        ApplyMainGuestJitCacheSize(config);
         threadHandle.jit = new Dynarmic::A32::Jit(config);
+        LC32Launch::Mark("main-jit-ready");
         threadHandle.cpsr = new DynarmicCpsr(threadHandle.jit);
         threadHandle.cb = callbacks;
         sharedHandle.fs = new LC32Filesystem();
@@ -212,11 +244,20 @@ bool Dynarmic_nativeInitialize() {
         RegisterGuestVmEpochParticipant(
             &mainGuestVmParticipant);
     }
+    InitializeNativeGuestJitPools();
+    LC32Launch::Mark("pools-ready");
+    LC32Launch::Mark("runtime-ready");
     nativeLifecycleState =
         NativeLifecycleState::Running;
+    startupAbortGuard.armed = false;
     lifecycleLock.unlock();
     nativeLifecycleCondition.notify_all();
     return true;
+}
+
+void Dynarmic_finishStartup() {
+    LC32Translations::FinishStartup();
+    StartJit26TracedMonitorIfNeeded();
 }
 
 static void ReleaseMemoryBackingReference(
@@ -281,7 +322,10 @@ void Dynarmic_nativeDestroy() {
             NativeLifecycleState::ShuttingDown;
         nativeShutdownRequested.store(
             true, std::memory_order_release);
+        nativeLifecycleCondition.notify_all();
     }
+    LC32Translations::FinishStartup();
+    StopJit26TracedMonitor();
     // Disable native run-loop delivery after publishing shutdown, before
     // destroying the guest JIT and its callback address space.
     LC32RemoveGuestMainQueueSource();
@@ -330,6 +374,7 @@ void Dynarmic_nativeDestroy() {
     delete cpsr;
     delete jit;
     DestroyDynarmicCallbacks32(cb);
+    ResetSharedNativeGuestJitSlabs();
     delete sharedHandle.fs;
     sharedHandle.fs = nullptr;
 

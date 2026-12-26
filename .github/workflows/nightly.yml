@@ -220,6 +220,9 @@ jobs:
         gmake package PACKAGE_FORMAT=deb
         THEOS_PACKAGE_SCHEME=rootless
 
+    - name: Build RootHide jailbreak package
+      run: bash Scripts/package-roothide-deb.sh packages/*_iphoneos-arm64.deb
+
     - name: Save extracted guest ramdisk
       if: steps.ramdisk-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6

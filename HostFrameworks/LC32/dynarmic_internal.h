@@ -737,6 +737,14 @@ void DrainDebuggerMachCalls();
 void ScheduleMainGuestWorkqueueTransition();
 void DestroyNativeGuestJit(NativeGuestJit *runtime);
 void JoinNativeGuestJit(NativeGuestJit *runtime);
+void ReserveNativeGuestJitAddressSpace();
+void ApplyMainGuestJitCacheSize(Dynarmic::A32::UserConfig &config);
+void PrewarmNativeGuestJitsIfNeeded();
+void InitializeNativeGuestJitPools();
+void StartJit26TracedMonitorIfNeeded();
+void StopJit26TracedMonitor();
+void ResetSharedNativeGuestJitSlabs();
+size_t NativeGuestWorkqueueOrdinaryLimit();
 bool StartNativeGuestWorkqueueWorker(const GuestWorkqueueJob &job);
 
 u32 GuestBsdthreadCreate(

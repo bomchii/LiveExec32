@@ -1,6 +1,8 @@
 #import "LC32SettingsViewController.h"
+#include "../../include/LC32JBRoot.h"
 
 #import <dlfcn.h>
+#import <limits.h>
 #import <stdint.h>
 #import <stdlib.h>
 #import <unistd.h>
@@ -10,8 +12,17 @@ typedef int (*LC32CSOpsFn)(pid_t pid, unsigned int ops, void *useraddr, size_t u
 
 static NSString *const kLC32EnvFilename = @"LiveExec32.env";
 static NSString *const kLC32GamesDirectoryName = @"LiveExec32-Games";
-static NSString *const kLC32JailbreakAppPath = @"/var/jb/Applications/LiveExec32.app";
-static NSString *const kLC32JailbreakPrefsDir = @"/var/jb/var/mobile/Library/Preferences";
+static NSString *LC32ResolvedJailbreakPath(const char *relativePath) {
+    char buffer[PATH_MAX] = {0};
+    const char *resolved = LC32ResolveJBRootPath(relativePath, buffer, sizeof(buffer));
+    if (resolved != NULL && resolved[0] != '\0') {
+        NSString *path = [NSString stringWithUTF8String:resolved];
+        if (path.length > 0) {
+            return path;
+        }
+    }
+    return [NSString stringWithFormat:@"/var/jb%s", relativePath];
+}
 
 static const unsigned int kLC32CSOpsStatus = 0;
 static const uint32_t kLC32CSDebugged = 0x10000000u;
@@ -105,6 +116,10 @@ static NSArray<LC32SettingSpec *> *LC32SwitchSpecs(void) {
                                      label:@"Legacy Font Folder"],
             [LC32SettingSpec switchWithKey:@"LC32_IPAD_CLASSIC_SCREEN"
                                      label:@"iPad Classic Screen"],
+            [LC32SettingSpec switchWithKey:@"LC32_METAL"
+                                     label:@"Enable Metal Bridge"],
+            [LC32SettingSpec switchWithKey:@"LC32_GKSESSION_LAN"
+                                     label:@"LAN Wi-Fi GKSession"],
         ];
     });
     return specs;
@@ -136,6 +151,9 @@ static NSArray<LC32SettingSpec *> *LC32PickerSpecs(void) {
             [LC32SettingSpec pickerWithKey:@"LC32_GL_RENDERER"
                                      label:@"GL Renderer String"
                                    options:@[@"default", @"host", @"PowerVR SGX 554", @"PowerVR SGX 543", @"Apple A7 GPU"]],
+            [LC32SettingSpec pickerWithKey:@"LC32_JIT_TRANSLATIONS"
+                                     label:@"JIT Translation Cache"
+                                   options:@[@"shared", @"disk", @"off"]],
         ];
     });
     return specs;
@@ -184,10 +202,14 @@ static NSString *LC32DistributionModeString(void) {
     if (LC32IsLiveContainerMode()) {
         return @"LiveContainer";
     }
+    if (LC32IsRootHideEnvironment()) {
+        return @"Jailbreak (RootHide)";
+    }
 #ifdef LC32_JAILBREAK_PACKAGE
     return @"Jailbreak (.deb)";
 #else
-    if ([[NSFileManager defaultManager] fileExistsAtPath:kLC32JailbreakAppPath]) {
+    NSString *jbAppPath = LC32ResolvedJailbreakPath("/Applications/LiveExec32.app");
+    if ([[NSFileManager defaultManager] fileExistsAtPath:jbAppPath]) {
         return @"Jailbreak (.deb)";
     }
     return @"Standalone";
@@ -236,10 +258,11 @@ static NSString *LC32VersionString(void) {
     }
 
     BOOL isDir = NO;
-    if ([fm fileExistsAtPath:kLC32JailbreakPrefsDir isDirectory:&isDir] &&
+    NSString *jbPrefsDir = LC32ResolvedJailbreakPath("/var/mobile/Library/Preferences");
+    if ([fm fileExistsAtPath:jbPrefsDir isDirectory:&isDir] &&
         isDir &&
-        [fm isWritableFileAtPath:kLC32JailbreakPrefsDir]) {
-        return kLC32JailbreakPrefsDir;
+        [fm isWritableFileAtPath:jbPrefsDir]) {
+        return jbPrefsDir;
     }
 
     NSString *libraryDir = NSSearchPathForDirectoriesInDomains(

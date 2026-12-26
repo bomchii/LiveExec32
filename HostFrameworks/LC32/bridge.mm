@@ -267,6 +267,11 @@ static id LC32RetainOwnedHostObject(id object) {
     return objc_retain(object);
 }
 
+extern "C" uint64_t LC32MetalBufferMappingSeq(id object);
+extern "C" void LC32MetalRetireBufferGuestMappingIfSeqMatches(
+        id object, uint64_t expectedSeq);
+extern "C" u32 LC32MetalGuestProxyClass(id object);
+
 static void LC32ReleaseOwnedHostObject(id object) {
     if(!object) return;
     Method releaseMethod = class_getInstanceMethod(
@@ -1567,10 +1572,19 @@ static u32 LC32FinishGuestMappingTeardown(
      * second raw-address SVC. The pending weak promotion keeps ordinary peers
      * alive through this operation; NSAutoreleasePool deliberately relies on
      * its paired ownership and has no extra promotion. */
+    const uint64_t metalMappingSeq = pending.retainedHostObject != 0
+        ? LC32MetalBufferMappingSeq(hostObject) : 0;
     {
         LC32GuestHostCallQuiescence quiescence;
         LC32ReleaseOwnedHostObject(hostObject);
         quiescence.finish();
+    }
+    /* Only retire a Metal buffer's guest mapping if releasing the guest's +1
+     * left pending.retainedHostObject as the final reference; if a native
+     * container still retains the buffer, keep its guest pages mapped. */
+    if(metalMappingSeq != 0 && CFGetRetainCount((CFTypeRef)hostObject) == 1) {
+        LC32MetalRetireBufferGuestMappingIfSeqMatches(
+            hostObject, metalMappingSeq);
     }
     /* If the paired release left only the promotion token, dropping it may run
      * native teardown and guest callbacks. FinalHostRelease remains indexed
@@ -6435,12 +6449,18 @@ LC32DeferredGuestPinReleases() {
 }
 
 static thread_local bool LC32DrainingGuestPinReleases;
+/* Set while a host call runs inline from inside the guest JIT (Metal state
+ * and draw calls). No guest code may run then, so releases are queued. */
+static thread_local int LC32InlineHostCallDepth;
+
+extern "C" void LC32EnterInlineHostCall(void) { ++LC32InlineHostCallDepth; }
+extern "C" void LC32LeaveInlineHostCall(void) { --LC32InlineHostCallDepth; }
 
 static void LC32ReleaseGuestReference(
         u32 guestObject, LC32GuestReleaseKind kind,
         id hostObjectToKeepAlive = nil,
         u64 weakRegistryGeneration = 0) {
-    if(threadHandle.jit && threadHandle.cb) {
+    if(threadHandle.jit && threadHandle.cb && !LC32InlineHostCallDepth) {
         if(kind == LC32GuestReleaseKind::LifetimePin) {
             LC32RefreshHostWeakMappingRetiringOwner(
                 guestObject, weakRegistryGeneration);
@@ -6535,7 +6555,7 @@ extern "C" void LC32ReleaseGuestBlock(u32 guestBlock) {
 }
 
 static void LC32DrainDeferredGuestPinReleases() {
-    if(LC32DrainingGuestPinReleases ||
+    if(LC32DrainingGuestPinReleases || LC32InlineHostCallDepth ||
             !threadHandle.jit || !threadHandle.cb) {
         return;
     }
@@ -7390,6 +7410,14 @@ static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass) {
             ptr = guest_objc_getClass(class_getName(matchedHostClass));
             if(ptr) break;
             matchedHostClass = class_getSuperclass(matchedHostClass);
+        }
+        /* Native Metal objects have private classes; give them the guest
+         * proxy class of the Metal protocol they implement. */
+        if(ptr && matchedHostClass == [NSObject class] &&
+                !object_isClass(self)) {
+            if(const u32 metalClass = LC32MetalGuestProxyClass(self)) {
+                ptr = metalClass;
+            }
         }
     }
     if(!ptr) {

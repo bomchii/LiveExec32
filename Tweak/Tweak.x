@@ -3,6 +3,7 @@
 #import <installd/MIExecutableBundle.h>
 #import <MobileCoreServices/LSApplicationProxy.h>
 #import <libroot.h>
+#import "../include/LC32JBRoot.h"
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -160,8 +161,9 @@ static BOOL LC32InjectArm64ExecutableSliceWithError(
     const char *targetPath = executablePath.fileSystemRepresentation;
     const char *bundleIdentifier = bundleIdentifierString.UTF8String;
     char shimPathBuffer[PATH_MAX] = {0};
-    const char *shimPath = libroot_dyn_jbrootpath(
-        "/Applications/LiveExec32.app/LiveExec32", shimPathBuffer);
+    const char *shimPath = LC32ResolveJBRootPath(
+        "/Applications/LiveExec32.app/LiveExec32",
+        shimPathBuffer, sizeof(shimPathBuffer));
 
     if(targetPath == NULL || targetPath[0] == '\0') {
         injectionResult = LC32MachOInjectionFailed;

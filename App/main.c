@@ -2,6 +2,7 @@
 #include <crt_externs.h>
 #include <errno.h>
 #include <libroot.h>
+#include "../include/LC32JBRoot.h"
 #include <limits.h>
 #include <mach-o/loader.h>
 #include <mach-o/dyld.h>
@@ -34,8 +35,14 @@ static bool FormatFrameworkPath(
 
 static bool ResolveInstalledFrameworkPath(
         char *path, size_t capacity, const char *name) {
+    char installedFrameworksBuffer[PATH_MAX];
     const char *installedFrameworksPath =
-        JBROOT_PATH_CSTRING("/Applications/LiveExec32.app/Frameworks");
+        getenv("LC32_TEST_INSTALLED_FRAMEWORKS");
+    if(installedFrameworksPath == NULL) {
+        installedFrameworksPath = LC32ResolveJBRootPath(
+            "/Applications/LiveExec32.app/Frameworks",
+            installedFrameworksBuffer, sizeof(installedFrameworksBuffer));
+    }
     return installedFrameworksPath != NULL &&
         FormatFrameworkPath(path, capacity, installedFrameworksPath, name);
 }
@@ -149,8 +156,9 @@ static bool ConfigureInjectedEnvironment(
     }
 
     char rootPath[PATH_MAX];
-    if(!bundledRuntime && libroot_dyn_jbrootpath(
-            "/Applications/LiveExec32.app/LiveExec32", runtimeLauncherPath) == NULL) {
+    if(!bundledRuntime && LC32ResolveJBRootPath(
+            "/Applications/LiveExec32.app/LiveExec32",
+            runtimeLauncherPath, PATH_MAX) == NULL) {
         fprintf(stderr,
             "LC32: could not resolve the installed launcher path\n");
         return false;

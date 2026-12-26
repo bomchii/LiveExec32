@@ -41,6 +41,9 @@
 #include "arm_dynarmic_cp15.h"
 #include "debugger_server.h"
 #include "guest_bootstrap.h"
+#include "jit_launch.h"
+#include "jit_translations.h"
+#include "../../include/LC32JBRoot.h"
 
 extern "C" void LC32ConfigureLegacyAppTransportSecurity(
     uint32_t guestSDKVersion);
@@ -1835,6 +1838,26 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     // NativeGuestThreadsRequested() caches this setting during initialization.
     ConfigureGuestThreadMode(argv[0]);
 
+    const auto launchStart = LC32Launch::Clock::now();
+    char resolvedPreExecPath[PATH_MAX];
+    const char *preExecPath = argv[1];
+    std::string preGuestHome = configuredGuestHome.empty() ?
+        "/var/mobile" : configuredGuestHome;
+    if (realpath(preExecPath, resolvedPreExecPath) != NULL) {
+        preExecPath = resolvedPreExecPath;
+        const std::string preExecStr(preExecPath);
+        const std::string docsApps = "/Documents/Applications/";
+        const size_t appsPos = preExecStr.find(docsApps);
+        if (configuredGuestHome.empty() &&
+                appsPos != std::string::npos && appsPos != 0) {
+            preGuestHome = preExecStr.substr(0, appsPos);
+        }
+    }
+    const std::string preBundleID =
+        LC32ReadBundleIdentifierFromExecPath(preExecPath);
+    LC32Launch::Begin(launchStart, preGuestHome, preBundleID, preExecPath);
+    LC32Translations::Configure(preGuestHome, preBundleID, preExecPath);
+
     // initialize page table, callback, Jit objects, paths
     if (!Dynarmic_nativeInitialize()) {
         fprintf(stderr, "Failed to initialize Dynarmic.\n");
@@ -1918,13 +1941,24 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
         }
     }
     if (LC32IsSafeBundleIdentifier(bundleID)) {
-        LC32ApplyEnvFileIfPresent(
-            "/var/jb/var/mobile/Library/Preferences/LiveExec32-Games/" + bundleID + ".env", &envFileKeys);
+        char jbGameEnvPath[PATH_MAX];
+        const std::string relGameEnv =
+            "/var/mobile/Library/Preferences/LiveExec32-Games/" + bundleID + ".env";
+        if (LC32ResolveJBRootPath(
+                relGameEnv.c_str(), jbGameEnvPath, sizeof(jbGameEnvPath)) != nullptr) {
+            LC32ApplyEnvFileIfPresent(jbGameEnvPath, &envFileKeys);
+        }
         LC32ApplyEnvFileIfPresent(
             "/private/var/idroid/lc32-env/" + bundleID + ".env", &envFileKeys);
     }
-    LC32ApplyEnvFileIfPresent(
-        "/var/jb/var/mobile/Library/Preferences/LiveExec32.env", &envFileKeys);
+    {
+        char jbGlobalEnvPath[PATH_MAX];
+        if (LC32ResolveJBRootPath(
+                "/var/mobile/Library/Preferences/LiveExec32.env",
+                jbGlobalEnvPath, sizeof(jbGlobalEnvPath)) != nullptr) {
+            LC32ApplyEnvFileIfPresent(jbGlobalEnvPath, &envFileKeys);
+        }
+    }
     LC32ApplyEnvFileIfPresent(
         "/private/var/idroid/lc32-env/global.env", &envFileKeys);
     LC32ApplyBuiltInBundleQuirks(bundleID);
@@ -2231,6 +2265,7 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     LC32_DEBUG_PRINTF("LC32: stack ptr now 0x%x\n", dyldStackPtr);
     
     LC32StartHangWatchdogIfConfigured();
+    Dynarmic_finishStartup();
 
     // Go!
     Dynarmic_reg_1write(13, dyldStackPtr);

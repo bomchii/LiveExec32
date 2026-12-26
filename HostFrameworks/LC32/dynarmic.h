@@ -280,6 +280,7 @@ u32 LC32GuestCallbackExecutorCreationResult(u32 error, u32 unused1,
                                             u32 unused2);
 
 bool Dynarmic_nativeInitialize();
+void Dynarmic_finishStartup();
 void Dynarmic_nativeDestroy();
 int Dynarmic_munmap(u64 address, u64 size);
 u32 Dynarmic_direct_mmap(u32 address, u64 size, int protection, int flags, void *src, u64 off);
