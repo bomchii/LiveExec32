@@ -1588,12 +1588,6 @@ static BOOL LC32MethodHasIndirectObjectBuffer(NSString *className,
     if([self.className isEqualToString:@"AVAudioBuffer"]) {
         [string appendString:@"@dynamic audioBufferList, mutableAudioBufferList;\n"];
     }
-    if([self.className isEqualToString:@"JSContext"]) {
-        [string appendString:@"@dynamic JSGlobalContextRef;\n"];
-    }
-    if([self.className isEqualToString:@"JSValue"]) {
-        [string appendString:@"@dynamic JSValueRef;\n"];
-    }
     NSArray<NSString *> *methodKeys =
         [self.methods.allKeys sortedArrayUsingSelector:@selector(compare:)];
     NSMutableArray<NSString *> *methodSources =
