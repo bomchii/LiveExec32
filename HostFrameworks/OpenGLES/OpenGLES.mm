@@ -1132,6 +1132,41 @@ bool PreferGLES2ContextEnabled() {
     return enabled;
 }
 
+bool NoGLES3Enabled() {
+    static const bool enabled = []() {
+        const char *value = getenv("LC32_NO_GLES3");
+        return value && strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+bool ForceGLES1ContextEnabled() {
+    static const bool enabled = []() {
+        const char *value = getenv("LC32_FORCE_GLES1_CONTEXT");
+        return value && strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+const char *SpoofedGLRendererString() {
+    static const char *sRenderer = []() -> const char * {
+        const char *env = getenv("LC32_GL_RENDERER");
+        if(env && env[0] != '\0') {
+            if(strcmp(env, "host") == 0 || strcmp(env, "0") == 0) {
+                return nullptr;
+            }
+            return env;
+        }
+        const char *hw = getenv("LC32_HW_MACHINE");
+        if(hw && hw[0] != '\0') {
+            if(strncmp(hw, "iPad", 4) == 0) return "PowerVR SGX 554";
+            return "PowerVR SGX 543";
+        }
+        return nullptr;
+    }();
+    return sRenderer;
+}
+
 int ConfiguredLimitFps() {
     static const int fps = []() -> int {
         const char *value = getenv("LC32_MAX_FPS");
@@ -3283,17 +3318,23 @@ uint32_t DispatchMapBuffer(const LC32OpenGLESCall &call, bool range) {
             length <= static_cast<size_t>(nativeLength) -
                 static_cast<size_t>(offset);
         if(guestPointer && validAccess && writes && !reads &&
-           !invalidates && rangeInBounds) {
+           (!invalidates || (access & GL_MAP_INVALIDATE_BUFFER_BIT_EXT)) &&
+           rangeInBounds) {
             GLvoid *snapshot = glMapBufferRangeEXT(target, offset,
                 signedLength, GL_MAP_READ_BIT_EXT);
-            if(!snapshot) return 0;
-            const bool copied = WriteGuestBytes(guestPointer, snapshot,
-                length);
-            const GLboolean unmapped = glUnmapBufferOES(target);
-            if(!copied) return 0;
-            if(unmapped == GL_FALSE) {
-                SetBridgeError(GL_INVALID_OPERATION);
+            if(snapshot) {
+                const bool copied = WriteGuestBytes(guestPointer, snapshot,
+                    length);
+                const GLboolean unmapped = glUnmapBufferOES(target);
+                if(!copied) return 0;
+                if(unmapped == GL_FALSE) {
+                    SetBridgeError(GL_INVALID_OPERATION);
+                    return 0;
+                }
+            } else if(!invalidates) {
                 return 0;
+            } else {
+                (void)glGetError();
             }
         }
         nativePointer = glMapBufferRangeEXT(target, offset, signedLength,
@@ -4726,8 +4767,12 @@ void UploadPalettedFallback(GLenum target, GLint level, GLenum format,
         ? (1 - static_cast<int64_t>(level))
         : 1;
     const size_t remainingAfterPalette = imageSize - paletteBytes;
+    const bool allowEmpty1x1Paletted4 =
+        (width == 1 && height == 1 && numLevels == 1 &&
+         info.indexBits == 4u && remainingAfterPalette == 0);
     if(numLevels <= 0 ||
-       static_cast<uint64_t>(numLevels) > remainingAfterPalette) {
+       (!allowEmpty1x1Paletted4 &&
+        static_cast<uint64_t>(numLevels) > remainingAfterPalette)) {
         SetBridgeError(GL_INVALID_VALUE);
         return;
     }
@@ -6237,11 +6282,67 @@ bool EnsureGlslExtensionEnabled(std::string &src, const char *extName) {
     return true;
 }
 
+bool DeduplicateGlslExtensions(std::string &src) {
+    if(src.find("#extension") == std::string::npos) return false;
+    std::unordered_set<std::string> seen;
+    std::string out;
+    out.reserve(src.size());
+    bool modified = false;
+    int condDepth = 0;
+    size_t pos = 0;
+    while(pos < src.size()) {
+        size_t lineEnd = src.find('\n', pos);
+        const bool hasNewline = (lineEnd != std::string::npos);
+        const size_t segEnd = hasNewline ? lineEnd : src.size();
+        const std::string line = src.substr(pos, segEnd - pos);
+
+        size_t i = 0;
+        while(i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+        bool dropLine = false;
+        if(i < line.size() && line[i] == '#') {
+            size_t d = i + 1;
+            while(d < line.size() && (line[d] == ' ' || line[d] == '\t')) ++d;
+            size_t dEnd = d;
+            while(dEnd < line.size() && IsGlslIdentChar(line[dEnd])) ++dEnd;
+            const std::string directive = line.substr(d, dEnd - d);
+            if(directive == "if" || directive == "ifdef" || directive == "ifndef") {
+                ++condDepth;
+            } else if(directive == "endif") {
+                if(condDepth > 0) --condDepth;
+            } else if(directive == "extension" && condDepth == 0) {
+                size_t n = dEnd;
+                while(n < line.size() && (line[n] == ' ' || line[n] == '\t')) ++n;
+                size_t nEnd = n;
+                while(nEnd < line.size() && IsGlslIdentChar(line[nEnd])) ++nEnd;
+                if(nEnd > n) {
+                    const std::string extName = line.substr(n, nEnd - n);
+                    if(extName != "all" && !seen.insert(extName).second) {
+                        dropLine = true;
+                        modified = true;
+                    }
+                }
+            }
+        }
+        if(!dropLine) {
+            out.append(line);
+        }
+        if(hasNewline) {
+            out.push_back('\n');
+            pos = lineEnd + 1;
+        } else {
+            break;
+        }
+    }
+    if(modified) src.swap(out);
+    return modified;
+}
+
 bool PatchGlslShaderSource(std::string &source, bool isFragment) {
     std::string stripped = StripGlslComments(source);
     bool modified = (stripped != source);
     if(modified) source.swap(stripped);
     modified = HoistGlslExtensions(source) || modified;
+    modified = DeduplicateGlslExtensions(source) || modified;
     if(isFragment) {
         if(!IsGlslES300OrHigher(source) &&
            (GlslContainsIdentifier(source, "dFdx") ||
@@ -7088,7 +7189,13 @@ bool PatchFragmentShaderShadowSamplers(std::string &src,
 }
 
 - (instancetype)lc32_initWithAPI:(EAGLRenderingAPI)api {
-    if(PreferGLES2ContextEnabled() && api == kEAGLRenderingAPIOpenGLES1) {
+    if(NoGLES3Enabled() && api == kEAGLRenderingAPIOpenGLES3) {
+        [self release];
+        return nil;
+    }
+    if(ForceGLES1ContextEnabled() && api != kEAGLRenderingAPIOpenGLES1) {
+        api = kEAGLRenderingAPIOpenGLES1;
+    } else if(PreferGLES2ContextEnabled() && api == kEAGLRenderingAPIOpenGLES1) {
         api = kEAGLRenderingAPIOpenGLES2;
     }
     return [self lc32_initWithAPI:api];
@@ -7096,7 +7203,13 @@ bool PatchFragmentShaderShadowSamplers(std::string &src,
 
 - (instancetype)lc32_initWithAPI:(EAGLRenderingAPI)api
                       sharegroup:(EAGLSharegroup *)sharegroup {
-    if(PreferGLES2ContextEnabled() && api == kEAGLRenderingAPIOpenGLES1) {
+    if(NoGLES3Enabled() && api == kEAGLRenderingAPIOpenGLES3) {
+        [self release];
+        return nil;
+    }
+    if(ForceGLES1ContextEnabled() && api != kEAGLRenderingAPIOpenGLES1) {
+        api = kEAGLRenderingAPIOpenGLES1;
+    } else if(PreferGLES2ContextEnabled() && api == kEAGLRenderingAPIOpenGLES1) {
         api = kEAGLRenderingAPIOpenGLES2;
     }
     return [self lc32_initWithAPI:api sharegroup:sharegroup];
@@ -7347,6 +7460,12 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                 const size_t length = extensions.size() + 1;
                 return length <= UINT32_MAX ? static_cast<uint32_t>(length) : 0;
             }
+            if(U(0) == GL_RENDERER) {
+                if(const char *spoofed = SpoofedGLRendererString()) {
+                    const size_t length = strlen(spoofed) + 1;
+                    return length <= UINT32_MAX ? static_cast<uint32_t>(length) : 0;
+                }
+            }
             const GLubyte *value = glGetString(U(0));
             if(!value) return 0;
             size_t length = strlen(reinterpret_cast<const char *>(value)) + 1;
@@ -7361,6 +7480,14 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                 if(length > U(2) || length > UINT32_MAX ||
                    !WriteGuestBytes(U(1), extensions.c_str(), length)) return 0;
                 return static_cast<uint32_t>(length);
+            }
+            if(U(0) == GL_RENDERER) {
+                if(const char *spoofed = SpoofedGLRendererString()) {
+                    const size_t length = strlen(spoofed) + 1;
+                    if(length > U(2) || length > UINT32_MAX ||
+                       !WriteGuestBytes(U(1), spoofed, length)) return 0;
+                    return static_cast<uint32_t>(length);
+                }
             }
             const GLubyte *value = glGetString(U(0));
             if(!value) return 0;

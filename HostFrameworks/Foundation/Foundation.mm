@@ -9,10 +9,13 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <limits.h>
 #include <mutex>
 #include <string>
+#include <strings.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace {
@@ -176,24 +179,50 @@ bool LC32GetSpoofedOSVersion(NSOperatingSystemVersion *outVersion) {
     return true;
 }
 
-NSArray<NSString *> *LC32GetSpoofedPreferredLanguages() {
-    const char *env = getenv("LC32_PREFERRED_LANGUAGES");
-    if(!env || !env[0]) return nil;
-    NSString *raw = [NSString stringWithUTF8String:env];
-    if(!raw || raw.length == 0) return nil;
-    NSArray<NSString *> *components =
-        [raw componentsSeparatedByString:@","];
-    NSMutableArray<NSString *> *result = [NSMutableArray array];
-    NSCharacterSet *whitespace =
-        [NSCharacterSet whitespaceAndNewlineCharacterSet];
-    for(NSString *item in components) {
-        NSString *trimmed =
-            [item stringByTrimmingCharactersInSet:whitespace];
-        if(trimmed.length > 0) {
-            [result addObject:trimmed];
-        }
+bool LC32EnvFlagEnabled(const char *name) {
+    const char *env = getenv(name);
+    return env && env[0] && strcmp(env, "0") != 0 &&
+        strcasecmp(env, "false") != 0 && strcasecmp(env, "no") != 0;
+}
+
+BOOL LC32IsOfflineModeEnabled() {
+    return LC32EnvFlagEnabled("LC32_OFFLINE_MODE");
+}
+
+BOOL LC32TrustExpiredCertsEnabled() {
+    return LC32EnvFlagEnabled("LC32_TRUST_EXPIRED_CERTS");
+}
+
+BOOL LC32IsLoopbackHost(NSString *host) {
+    if(!host || host.length == 0) return NO;
+    NSString *lower = host.lowercaseString;
+    return [lower isEqualToString:@"127.0.0.1"] ||
+           [lower isEqualToString:@"localhost"] ||
+           [lower isEqualToString:@"::1"] ||
+           [lower isEqualToString:@"[::1]"];
+}
+
+NSDictionary<NSFileAttributeKey, id> *LC32ClampFileProtectionAttributes(
+        NSDictionary<NSFileAttributeKey, id> *attributes) {
+    if(!attributes) return nil;
+    id protection = attributes[NSFileProtectionKey];
+    if([protection isEqual:NSFileProtectionComplete]) {
+        NSMutableDictionary<NSFileAttributeKey, id> *copy =
+            [[attributes mutableCopy] autorelease];
+        copy[NSFileProtectionKey] =
+            NSFileProtectionCompleteUntilFirstUserAuthentication;
+        return copy;
     }
-    return result.count > 0 ? result : nil;
+    return attributes;
+}
+
+NSDataWritingOptions LC32ClampDataWritingOptions(NSDataWritingOptions options) {
+    if((options & NSDataWritingFileProtectionMask) ==
+       NSDataWritingFileProtectionComplete) {
+        return (options & ~NSDataWritingFileProtectionMask) |
+            NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication;
+    }
+    return options;
 }
 
 NSString *LC32TranslateGuestFileManagerPath(NSString *path) {
@@ -226,6 +255,128 @@ NSString *LC32TranslateGuestFileManagerPath(NSString *path) {
     return path;
 }
 
+NSURL *LC32TranslateGuestFileManagerURL(NSURL *url) {
+    if(!url || !url.isFileURL) return url;
+    NSString *originalPath = url.path;
+    if(!originalPath || originalPath.length == 0) return url;
+    NSString *translatedPath = LC32TranslateGuestFileManagerPath(originalPath);
+    if(translatedPath == originalPath ||
+       [translatedPath isEqualToString:originalPath]) {
+        return url;
+    }
+    return [NSURL fileURLWithPath:translatedPath isDirectory:url.hasDirectoryPath];
+}
+
+NSString *LC32LookupCaseInsensitiveEntry(NSString *directory,
+                                          NSString *component) {
+    if(!directory || directory.length == 0 ||
+       !component || component.length == 0) {
+        return nil;
+    }
+    const char *dirPath = directory.fileSystemRepresentation;
+    if(!dirPath || dirPath[0] == '\0') return nil;
+    NSString *lowerTarget = component.lowercaseString;
+    if(!lowerTarget || lowerTarget.length == 0) return nil;
+    const char *lowerUTF8 = lowerTarget.UTF8String;
+    if(!lowerUTF8) return nil;
+
+    static std::mutex *cacheMutex = new std::mutex();
+    static auto *dirCache = new std::unordered_map<
+        std::string, std::unordered_map<std::string, std::string>>();
+    constexpr size_t kMaxCachedDirectories = 512;
+
+    std::string actualName;
+    {
+        std::lock_guard<std::mutex> lock(*cacheMutex);
+        auto it = dirCache->find(dirPath);
+        if(it == dirCache->end()) {
+            DIR *dir = opendir(dirPath);
+            if(!dir) return nil;
+            std::unordered_map<std::string, std::string> entries;
+            while(struct dirent *entry = readdir(dir)) {
+                if(!entry->d_name[0] ||
+                   strcmp(entry->d_name, ".") == 0 ||
+                   strcmp(entry->d_name, "..") == 0) {
+                    continue;
+                }
+                NSString *name = [NSString stringWithUTF8String:entry->d_name];
+                if(!name) continue;
+                NSString *lower = name.lowercaseString;
+                if(!lower || !lower.UTF8String) continue;
+                entries.emplace(lower.UTF8String, entry->d_name);
+            }
+            closedir(dir);
+            if(dirCache->size() >= kMaxCachedDirectories) {
+                dirCache->clear();
+            }
+            auto inserted = dirCache->emplace(dirPath, std::move(entries));
+            it = inserted.first;
+        }
+        auto entryIt = it->second.find(lowerUTF8);
+        if(entryIt != it->second.end()) {
+            actualName = entryIt->second;
+        }
+    }
+    if(actualName.empty()) return nil;
+    return [NSString stringWithUTF8String:actualName.c_str()];
+}
+
+NSString *LC32ResolveCaseInsensitivePath(NSString *path) {
+    if(!path || path.length == 0) return nil;
+    if(access(path.fileSystemRepresentation, F_OK) == 0) {
+        return path;
+    }
+    NSString *parent = [path stringByDeletingLastPathComponent];
+    NSString *last = [path lastPathComponent];
+    if(!parent || parent.length == 0 || !last || last.length == 0 ||
+       [parent isEqualToString:path]) {
+        return nil;
+    }
+    NSString *resolvedParent = parent;
+    if(access(parent.fileSystemRepresentation, F_OK) != 0) {
+        resolvedParent = LC32ResolveCaseInsensitivePath(parent);
+        if(!resolvedParent) return nil;
+    }
+    NSString *matched = LC32LookupCaseInsensitiveEntry(resolvedParent, last);
+    if(!matched) return nil;
+    return [resolvedParent stringByAppendingPathComponent:matched];
+}
+
+void LC32RegisterLegacyUnarchiverAliases(NSKeyedUnarchiver *unarchiver) {
+    struct AliasEntry {
+        NSString *legacyName;
+        const char *targetClassName;
+    };
+    static const AliasEntry kAliases[] = {
+        {@"UIDeviceRGBColor", "UIColor"},
+        {@"UICachedDeviceRGBColor", "UIColor"},
+        {@"UIDeviceWhiteColor", "UIColor"},
+        {@"UIThreePartImageView", "UIImageView"},
+    };
+    for(const AliasEntry &entry : kAliases) {
+        Class target = objc_lookUpClass(entry.targetClassName);
+        if(!target) continue;
+        if(unarchiver) {
+            [unarchiver setClass:target forClassName:entry.legacyName];
+        } else {
+            [NSKeyedUnarchiver setClass:target forClassName:entry.legacyName];
+        }
+    }
+}
+
+Class LC32LookupLegacyUnarchiverAlias(NSString *codedName) {
+    if(!codedName) return Nil;
+    if([codedName isEqualToString:@"UIDeviceRGBColor"] ||
+       [codedName isEqualToString:@"UICachedDeviceRGBColor"] ||
+       [codedName isEqualToString:@"UIDeviceWhiteColor"]) {
+        return objc_lookUpClass("UIColor");
+    }
+    if([codedName isEqualToString:@"UIThreePartImageView"]) {
+        return objc_lookUpClass("UIImageView");
+    }
+    return Nil;
+}
+
 } // namespace
 
 @interface NSFileManager (LC32GuestPathTranslation)
@@ -244,6 +395,21 @@ NSString *LC32TranslateGuestFileManagerPath(NSString *path) {
 - (BOOL)lc32_isWritableFileAtPath:(NSString *)path;
 - (BOOL)lc32_isExecutableFileAtPath:(NSString *)path;
 - (BOOL)lc32_isDeletableFileAtPath:(NSString *)path;
+- (NSArray<NSURL *> *)lc32_contentsOfDirectoryAtURL:(NSURL *)url includingPropertiesForKeys:(NSArray<NSURLResourceKey> *)keys options:(NSDirectoryEnumerationOptions)mask error:(NSError **)error;
+- (BOOL)lc32_createDirectoryAtURL:(NSURL *)url withIntermediateDirectories:(BOOL)createIntermediates attributes:(NSDictionary<NSFileAttributeKey, id> *)attributes error:(NSError **)error;
+- (BOOL)lc32_removeItemAtURL:(NSURL *)url error:(NSError **)error;
+- (BOOL)lc32_copyItemAtURL:(NSURL *)srcURL toURL:(NSURL *)dstURL error:(NSError **)error;
+- (BOOL)lc32_moveItemAtURL:(NSURL *)srcURL toURL:(NSURL *)dstURL error:(NSError **)error;
+- (BOOL)lc32_linkItemAtURL:(NSURL *)srcURL toURL:(NSURL *)dstURL error:(NSError **)error;
+- (BOOL)lc32_replaceItemAtURL:(NSURL *)originalItemURL withItemAtURL:(NSURL *)newItemURL backupItemName:(NSString *)backupItemName options:(NSFileManagerItemReplacementOptions)options resultingItemURL:(NSURL **)resultingURL error:(NSError **)error;
+- (NSDirectoryEnumerator<NSURL *> *)lc32_enumeratorAtURL:(NSURL *)url includingPropertiesForKeys:(NSArray<NSURLResourceKey> *)keys options:(NSDirectoryEnumerationOptions)mask errorHandler:(BOOL (^)(NSURL *url, NSError *error))handler;
+- (BOOL)lc32_setAttributes:(NSDictionary<NSFileAttributeKey, id> *)attributes ofItemAtPath:(NSString *)path error:(NSError **)error;
+- (NSString *)lc32_destinationOfSymbolicLinkAtPath:(NSString *)path error:(NSError **)error;
+- (BOOL)lc32_createSymbolicLinkAtPath:(NSString *)path withDestinationPath:(NSString *)destPath error:(NSError **)error;
+- (NSData *)lc32_contentsAtPath:(NSString *)path;
+- (NSArray<NSString *> *)lc32_subpathsAtPath:(NSString *)path;
+- (NSArray<NSString *> *)lc32_subpathsOfDirectoryAtPath:(NSString *)path error:(NSError **)error;
+- (NSDirectoryEnumerator<NSString *> *)lc32_enumeratorAtPath:(NSString *)path;
 @end
 
 @implementation NSFileManager (LC32GuestPathTranslation)
@@ -279,6 +445,36 @@ NSString *LC32TranslateGuestFileManagerPath(NSString *path) {
         {@selector(lc32_isExecutableFileAtPath:), nullptr});
     LC32RegisterHostSelectorHook(self, @selector(isDeletableFileAtPath:),
         {@selector(lc32_isDeletableFileAtPath:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:),
+        {@selector(lc32_contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(createDirectoryAtURL:withIntermediateDirectories:attributes:error:),
+        {@selector(lc32_createDirectoryAtURL:withIntermediateDirectories:attributes:error:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(removeItemAtURL:error:),
+        {@selector(lc32_removeItemAtURL:error:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(copyItemAtURL:toURL:error:),
+        {@selector(lc32_copyItemAtURL:toURL:error:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(moveItemAtURL:toURL:error:),
+        {@selector(lc32_moveItemAtURL:toURL:error:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(linkItemAtURL:toURL:error:),
+        {@selector(lc32_linkItemAtURL:toURL:error:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(replaceItemAtURL:withItemAtURL:backupItemName:options:resultingItemURL:error:),
+        {@selector(lc32_replaceItemAtURL:withItemAtURL:backupItemName:options:resultingItemURL:error:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:),
+        {@selector(lc32_enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(setAttributes:ofItemAtPath:error:),
+        {@selector(lc32_setAttributes:ofItemAtPath:error:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(destinationOfSymbolicLinkAtPath:error:),
+        {@selector(lc32_destinationOfSymbolicLinkAtPath:error:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(createSymbolicLinkAtPath:withDestinationPath:error:),
+        {@selector(lc32_createSymbolicLinkAtPath:withDestinationPath:error:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(contentsAtPath:),
+        {@selector(lc32_contentsAtPath:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(subpathsAtPath:),
+        {@selector(lc32_subpathsAtPath:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(subpathsOfDirectoryAtPath:error:),
+        {@selector(lc32_subpathsOfDirectoryAtPath:error:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(enumeratorAtPath:),
+        {@selector(lc32_enumeratorAtPath:), nullptr});
 }
 
 - (BOOL)lc32_fileExistsAtPath:(NSString *)path {
@@ -314,7 +510,8 @@ NSString *LC32TranslateGuestFileManagerPath(NSString *path) {
 - (BOOL)lc32_createDirectoryAtPath:(NSString *)path withIntermediateDirectories:(BOOL)createIntermediates attributes:(NSDictionary<NSFileAttributeKey, id> *)attributes error:(NSError **)error {
     const SEL selector = @selector(createDirectoryAtPath:withIntermediateDirectories:attributes:error:);
     return ((BOOL (*)(id, SEL, NSString *, BOOL, NSDictionary<NSFileAttributeKey, id> *, NSError **))LC32NativeHostMethod(self, selector))(
-        self, selector, LC32TranslateGuestFileManagerPath(path), createIntermediates, attributes, error);
+        self, selector, LC32TranslateGuestFileManagerPath(path), createIntermediates,
+        LC32ClampFileProtectionAttributes(attributes), error);
 }
 
 - (BOOL)lc32_removeItemAtPath:(NSString *)path error:(NSError **)error {
@@ -326,7 +523,8 @@ NSString *LC32TranslateGuestFileManagerPath(NSString *path) {
 - (BOOL)lc32_createFileAtPath:(NSString *)path contents:(NSData *)data attributes:(NSDictionary<NSFileAttributeKey, id> *)attr {
     const SEL selector = @selector(createFileAtPath:contents:attributes:);
     return ((BOOL (*)(id, SEL, NSString *, NSData *, NSDictionary<NSFileAttributeKey, id> *))LC32NativeHostMethod(self, selector))(
-        self, selector, LC32TranslateGuestFileManagerPath(path), data, attr);
+        self, selector, LC32TranslateGuestFileManagerPath(path), data,
+        LC32ClampFileProtectionAttributes(attr));
 }
 
 - (BOOL)lc32_copyItemAtPath:(NSString *)srcPath toPath:(NSString *)dstPath error:(NSError **)error {
@@ -371,9 +569,533 @@ NSString *LC32TranslateGuestFileManagerPath(NSString *path) {
         self, selector, LC32TranslateGuestFileManagerPath(path));
 }
 
+- (NSArray<NSURL *> *)lc32_contentsOfDirectoryAtURL:(NSURL *)url includingPropertiesForKeys:(NSArray<NSURLResourceKey> *)keys options:(NSDirectoryEnumerationOptions)mask error:(NSError **)error {
+    const SEL selector = @selector(contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:);
+    return ((NSArray<NSURL *> *(*)(id, SEL, NSURL *, NSArray<NSURLResourceKey> *, NSDirectoryEnumerationOptions, NSError **))LC32NativeHostMethod(self, selector))(
+        self, selector, LC32TranslateGuestFileManagerURL(url), keys, mask, error);
+}
+
+- (BOOL)lc32_createDirectoryAtURL:(NSURL *)url withIntermediateDirectories:(BOOL)createIntermediates attributes:(NSDictionary<NSFileAttributeKey, id> *)attributes error:(NSError **)error {
+    const SEL selector = @selector(createDirectoryAtURL:withIntermediateDirectories:attributes:error:);
+    return ((BOOL (*)(id, SEL, NSURL *, BOOL, NSDictionary<NSFileAttributeKey, id> *, NSError **))LC32NativeHostMethod(self, selector))(
+        self, selector, LC32TranslateGuestFileManagerURL(url), createIntermediates,
+        LC32ClampFileProtectionAttributes(attributes), error);
+}
+
+- (BOOL)lc32_removeItemAtURL:(NSURL *)url error:(NSError **)error {
+    const SEL selector = @selector(removeItemAtURL:error:);
+    return ((BOOL (*)(id, SEL, NSURL *, NSError **))LC32NativeHostMethod(self, selector))(
+        self, selector, LC32TranslateGuestFileManagerURL(url), error);
+}
+
+- (BOOL)lc32_copyItemAtURL:(NSURL *)srcURL toURL:(NSURL *)dstURL error:(NSError **)error {
+    const SEL selector = @selector(copyItemAtURL:toURL:error:);
+    return ((BOOL (*)(id, SEL, NSURL *, NSURL *, NSError **))LC32NativeHostMethod(self, selector))(
+        self, selector, LC32TranslateGuestFileManagerURL(srcURL),
+        LC32TranslateGuestFileManagerURL(dstURL), error);
+}
+
+- (BOOL)lc32_moveItemAtURL:(NSURL *)srcURL toURL:(NSURL *)dstURL error:(NSError **)error {
+    const SEL selector = @selector(moveItemAtURL:toURL:error:);
+    return ((BOOL (*)(id, SEL, NSURL *, NSURL *, NSError **))LC32NativeHostMethod(self, selector))(
+        self, selector, LC32TranslateGuestFileManagerURL(srcURL),
+        LC32TranslateGuestFileManagerURL(dstURL), error);
+}
+
+- (BOOL)lc32_linkItemAtURL:(NSURL *)srcURL toURL:(NSURL *)dstURL error:(NSError **)error {
+    const SEL selector = @selector(linkItemAtURL:toURL:error:);
+    return ((BOOL (*)(id, SEL, NSURL *, NSURL *, NSError **))LC32NativeHostMethod(self, selector))(
+        self, selector, LC32TranslateGuestFileManagerURL(srcURL),
+        LC32TranslateGuestFileManagerURL(dstURL), error);
+}
+
+- (BOOL)lc32_replaceItemAtURL:(NSURL *)originalItemURL withItemAtURL:(NSURL *)newItemURL backupItemName:(NSString *)backupItemName options:(NSFileManagerItemReplacementOptions)options resultingItemURL:(NSURL **)resultingURL error:(NSError **)error {
+    const SEL selector = @selector(replaceItemAtURL:withItemAtURL:backupItemName:options:resultingItemURL:error:);
+    return ((BOOL (*)(id, SEL, NSURL *, NSURL *, NSString *, NSFileManagerItemReplacementOptions, NSURL **, NSError **))LC32NativeHostMethod(self, selector))(
+        self, selector, LC32TranslateGuestFileManagerURL(originalItemURL),
+        LC32TranslateGuestFileManagerURL(newItemURL), backupItemName, options, resultingURL, error);
+}
+
+- (NSDirectoryEnumerator<NSURL *> *)lc32_enumeratorAtURL:(NSURL *)url includingPropertiesForKeys:(NSArray<NSURLResourceKey> *)keys options:(NSDirectoryEnumerationOptions)mask errorHandler:(BOOL (^)(NSURL *url, NSError *error))handler {
+    const SEL selector = @selector(enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:);
+    return ((NSDirectoryEnumerator<NSURL *> *(*)(id, SEL, NSURL *, NSArray<NSURLResourceKey> *, NSDirectoryEnumerationOptions, BOOL (^)(NSURL *, NSError *)))LC32NativeHostMethod(self, selector))(
+        self, selector, LC32TranslateGuestFileManagerURL(url), keys, mask, handler);
+}
+
+- (BOOL)lc32_setAttributes:(NSDictionary<NSFileAttributeKey, id> *)attributes ofItemAtPath:(NSString *)path error:(NSError **)error {
+    const SEL selector = @selector(setAttributes:ofItemAtPath:error:);
+    return ((BOOL (*)(id, SEL, NSDictionary<NSFileAttributeKey, id> *, NSString *, NSError **))LC32NativeHostMethod(self, selector))(
+        self, selector, LC32ClampFileProtectionAttributes(attributes),
+        LC32TranslateGuestFileManagerPath(path), error);
+}
+
+- (NSString *)lc32_destinationOfSymbolicLinkAtPath:(NSString *)path error:(NSError **)error {
+    const SEL selector = @selector(destinationOfSymbolicLinkAtPath:error:);
+    return ((NSString *(*)(id, SEL, NSString *, NSError **))LC32NativeHostMethod(self, selector))(
+        self, selector, LC32TranslateGuestFileManagerPath(path), error);
+}
+
+- (BOOL)lc32_createSymbolicLinkAtPath:(NSString *)path withDestinationPath:(NSString *)destPath error:(NSError **)error {
+    const SEL selector = @selector(createSymbolicLinkAtPath:withDestinationPath:error:);
+    return ((BOOL (*)(id, SEL, NSString *, NSString *, NSError **))LC32NativeHostMethod(self, selector))(
+        self, selector, LC32TranslateGuestFileManagerPath(path),
+        LC32TranslateGuestFileManagerPath(destPath), error);
+}
+
+- (NSData *)lc32_contentsAtPath:(NSString *)path {
+    const SEL selector = @selector(contentsAtPath:);
+    return ((NSData *(*)(id, SEL, NSString *))LC32NativeHostMethod(self, selector))(
+        self, selector, LC32TranslateGuestFileManagerPath(path));
+}
+
+- (NSArray<NSString *> *)lc32_subpathsAtPath:(NSString *)path {
+    const SEL selector = @selector(subpathsAtPath:);
+    return ((NSArray<NSString *> *(*)(id, SEL, NSString *))LC32NativeHostMethod(self, selector))(
+        self, selector, LC32TranslateGuestFileManagerPath(path));
+}
+
+- (NSArray<NSString *> *)lc32_subpathsOfDirectoryAtPath:(NSString *)path error:(NSError **)error {
+    const SEL selector = @selector(subpathsOfDirectoryAtPath:error:);
+    return ((NSArray<NSString *> *(*)(id, SEL, NSString *, NSError **))LC32NativeHostMethod(self, selector))(
+        self, selector, LC32TranslateGuestFileManagerPath(path), error);
+}
+
+- (NSDirectoryEnumerator<NSString *> *)lc32_enumeratorAtPath:(NSString *)path {
+    const SEL selector = @selector(enumeratorAtPath:);
+    return ((NSDirectoryEnumerator<NSString *> *(*)(id, SEL, NSString *))LC32NativeHostMethod(self, selector))(
+        self, selector, LC32TranslateGuestFileManagerPath(path));
+}
+
+@end
+
+@interface LC32OfflineURLProtocol : NSURLProtocol
+@end
+
+@implementation LC32OfflineURLProtocol
+
++ (void)load {
+    [NSURLProtocol registerClass:self];
+}
+
++ (BOOL)canInitWithRequest:(NSURLRequest *)request {
+    if(!LC32IsOfflineModeEnabled()) return NO;
+    NSURL *url = request.URL;
+    if(!url) return NO;
+    NSString *scheme = url.scheme.lowercaseString;
+    if([scheme isEqualToString:@"file"] ||
+       [scheme isEqualToString:@"data"] ||
+       [scheme isEqualToString:@"about"]) {
+        return NO;
+    }
+    NSString *host = url.host;
+    if(host && LC32IsLoopbackHost(host)) {
+        return NO;
+    }
+    return host.length > 0 ||
+           [scheme isEqualToString:@"http"] ||
+           [scheme isEqualToString:@"https"] ||
+           [scheme isEqualToString:@"ws"] ||
+           [scheme isEqualToString:@"wss"] ||
+           [scheme isEqualToString:@"ftp"];
+}
+
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request {
+    return request;
+}
+
+- (void)startLoading {
+    NSMutableDictionary *userInfo = [NSMutableDictionary dictionary];
+    userInfo[NSLocalizedDescriptionKey] = @"Offline mode is enabled";
+    if(self.request.URL) {
+        userInfo[NSURLErrorFailingURLErrorKey] = self.request.URL;
+    }
+    NSError *error = [NSError errorWithDomain:NSURLErrorDomain
+                                         code:NSURLErrorNotConnectedToInternet
+                                     userInfo:userInfo];
+    [self.client URLProtocol:self didFailWithError:error];
+}
+
+- (void)stopLoading {
+}
+
+@end
+
+@interface LC32TrustAllDelegateProxy : NSObject <NSURLSessionDelegate, NSURLSessionTaskDelegate, NSURLConnectionDelegate>
+@property(nonatomic, retain) id target;
+- (instancetype)initWithTarget:(id)target;
+@end
+
+@implementation LC32TrustAllDelegateProxy
+
+- (instancetype)initWithTarget:(id)target {
+    self = [super init];
+    if(self) {
+        _target = [target retain];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [_target release];
+    [super dealloc];
+}
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if(aSelector == @selector(URLSession:didReceiveChallenge:completionHandler:) ||
+       aSelector == @selector(URLSession:task:didReceiveChallenge:completionHandler:) ||
+       aSelector == @selector(connection:canAuthenticateAgainstProtectionSpace:) ||
+       aSelector == @selector(connection:willSendRequestForAuthenticationChallenge:) ||
+       aSelector == @selector(connection:didReceiveAuthenticationChallenge:)) {
+        return YES;
+    }
+    return [super respondsToSelector:aSelector] ||
+           [_target respondsToSelector:aSelector];
+}
+
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    if([_target respondsToSelector:aSelector]) {
+        return _target;
+    }
+    return [super forwardingTargetForSelector:aSelector];
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
+    return [super methodSignatureForSelector:aSelector]
+        ?: [_target methodSignatureForSelector:aSelector];
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation {
+    if([_target respondsToSelector:anInvocation.selector]) {
+        [anInvocation invokeWithTarget:_target];
+    } else {
+        [super forwardInvocation:anInvocation];
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session
+didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
+ completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completionHandler {
+    if([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
+       challenge.protectionSpace.serverTrust != NULL) {
+        NSURLCredential *credential =
+            [NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust];
+        completionHandler(NSURLSessionAuthChallengeUseCredential, credential);
+        return;
+    }
+    if([_target respondsToSelector:_cmd]) {
+        [_target URLSession:session didReceiveChallenge:challenge completionHandler:completionHandler];
+        return;
+    }
+    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
+ completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completionHandler {
+    if([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
+       challenge.protectionSpace.serverTrust != NULL) {
+        NSURLCredential *credential =
+            [NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust];
+        completionHandler(NSURLSessionAuthChallengeUseCredential, credential);
+        return;
+    }
+    if([_target respondsToSelector:_cmd]) {
+        [_target URLSession:session task:task didReceiveChallenge:challenge completionHandler:completionHandler];
+        return;
+    }
+    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+- (BOOL)connection:(NSURLConnection *)connection
+canAuthenticateAgainstProtectionSpace:(NSURLProtectionSpace *)protectionSpace {
+    if([protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
+        return YES;
+    }
+    if([_target respondsToSelector:_cmd]) {
+        return [_target connection:connection canAuthenticateAgainstProtectionSpace:protectionSpace];
+    }
+    return NO;
+}
+
+- (void)connection:(NSURLConnection *)connection
+willSendRequestForAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge {
+    if([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
+       challenge.protectionSpace.serverTrust != NULL) {
+        NSURLCredential *credential =
+            [NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust];
+        [challenge.sender useCredential:credential forAuthenticationChallenge:challenge];
+        return;
+    }
+    if([_target respondsToSelector:_cmd]) {
+        [_target connection:connection willSendRequestForAuthenticationChallenge:challenge];
+        return;
+    }
+    [challenge.sender performDefaultHandlingForAuthenticationChallenge:challenge];
+}
+
+- (void)connection:(NSURLConnection *)connection
+didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge {
+    if([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
+       challenge.protectionSpace.serverTrust != NULL) {
+        NSURLCredential *credential =
+            [NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust];
+        [challenge.sender useCredential:credential forAuthenticationChallenge:challenge];
+        return;
+    }
+    if([_target respondsToSelector:_cmd]) {
+        [_target connection:connection didReceiveAuthenticationChallenge:challenge];
+        return;
+    }
+    [challenge.sender performDefaultHandlingForAuthenticationChallenge:challenge];
+}
+#pragma clang diagnostic pop
+
+@end
+
+@interface NSURLSession (LC32TrustExpiredCerts)
++ (NSURLSession *)lc32_sessionWithConfiguration:(NSURLSessionConfiguration *)configuration
+                                       delegate:(id<NSURLSessionDelegate>)delegate
+                                  delegateQueue:(NSOperationQueue *)queue;
+@end
+
+@implementation NSURLSession (LC32TrustExpiredCerts)
+
++ (void)load {
+    LC32RegisterHostSelectorHook(
+        object_getClass(self),
+        @selector(sessionWithConfiguration:delegate:delegateQueue:),
+        {@selector(lc32_sessionWithConfiguration:delegate:delegateQueue:), nullptr});
+}
+
++ (NSURLSession *)lc32_sessionWithConfiguration:(NSURLSessionConfiguration *)configuration
+                                       delegate:(id<NSURLSessionDelegate>)delegate
+                                  delegateQueue:(NSOperationQueue *)queue {
+    const SEL selector = @selector(sessionWithConfiguration:delegate:delegateQueue:);
+    if(LC32TrustExpiredCertsEnabled()) {
+        delegate = [[[LC32TrustAllDelegateProxy alloc] initWithTarget:delegate] autorelease];
+    }
+    return ((NSURLSession *(*)(id, SEL, NSURLSessionConfiguration *, id<NSURLSessionDelegate>, NSOperationQueue *))LC32NativeHostMethod(
+        self, selector))(self, selector, configuration, delegate, queue);
+}
+
+@end
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@interface NSURLConnection (LC32TrustExpiredCerts)
+- (instancetype)lc32_initWithRequest:(NSURLRequest *)request delegate:(id)delegate;
+- (instancetype)lc32_initWithRequest:(NSURLRequest *)request delegate:(id)delegate startImmediately:(BOOL)startImmediately;
+@end
+
+@implementation NSURLConnection (LC32TrustExpiredCerts)
+
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(initWithRequest:delegate:),
+        {@selector(lc32_initWithRequest:delegate:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(initWithRequest:delegate:startImmediately:),
+        {@selector(lc32_initWithRequest:delegate:startImmediately:), nullptr});
+}
+
+- (instancetype)lc32_initWithRequest:(NSURLRequest *)request delegate:(id)delegate {
+    const SEL selector = @selector(initWithRequest:delegate:);
+    if(LC32TrustExpiredCertsEnabled()) {
+        delegate = [[[LC32TrustAllDelegateProxy alloc] initWithTarget:delegate] autorelease];
+    }
+    return ((id (*)(id, SEL, NSURLRequest *, id))LC32NativeHostMethod(
+        self, selector))(self, selector, request, delegate);
+}
+
+- (instancetype)lc32_initWithRequest:(NSURLRequest *)request delegate:(id)delegate startImmediately:(BOOL)startImmediately {
+    const SEL selector = @selector(initWithRequest:delegate:startImmediately:);
+    if(LC32TrustExpiredCertsEnabled()) {
+        delegate = [[[LC32TrustAllDelegateProxy alloc] initWithTarget:delegate] autorelease];
+    }
+    return ((id (*)(id, SEL, NSURLRequest *, id, BOOL))LC32NativeHostMethod(
+        self, selector))(self, selector, request, delegate, startImmediately);
+}
+
+@end
+#pragma clang diagnostic pop
+
+@interface NSBundle (LC32CaseInsensitiveResources)
+- (NSString *)lc32_pathForResource:(NSString *)name ofType:(NSString *)ext;
+- (NSString *)lc32_pathForResource:(NSString *)name ofType:(NSString *)ext inDirectory:(NSString *)subpath;
+@end
+
+@implementation NSBundle (LC32CaseInsensitiveResources)
+
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(pathForResource:ofType:),
+        {@selector(lc32_pathForResource:ofType:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(pathForResource:ofType:inDirectory:),
+        {@selector(lc32_pathForResource:ofType:inDirectory:), nullptr});
+}
+
+- (NSString *)lc32_fallbackCaseInsensitiveResource:(NSString *)name
+                                            ofType:(NSString *)ext
+                                       inDirectory:(NSString *)subpath {
+    if(!name || name.length == 0) return nil;
+    NSString *resourcePath = self.resourcePath;
+    if(!resourcePath || resourcePath.length == 0) return nil;
+    NSString *filename = (ext && ext.length > 0)
+        ? [name stringByAppendingPathExtension:ext]
+        : name;
+    NSString *base = (subpath && subpath.length > 0)
+        ? [resourcePath stringByAppendingPathComponent:subpath]
+        : resourcePath;
+    NSString *candidate = [base stringByAppendingPathComponent:filename];
+    return LC32ResolveCaseInsensitivePath(candidate);
+}
+
+- (NSString *)lc32_pathForResource:(NSString *)name ofType:(NSString *)ext {
+    const SEL selector = @selector(pathForResource:ofType:);
+    NSString *result = ((NSString *(*)(id, SEL, NSString *, NSString *))LC32NativeHostMethod(
+        self, selector))(self, selector, name, ext);
+    if(result) return result;
+    return [self lc32_fallbackCaseInsensitiveResource:name ofType:ext inDirectory:nil];
+}
+
+- (NSString *)lc32_pathForResource:(NSString *)name ofType:(NSString *)ext inDirectory:(NSString *)subpath {
+    const SEL selector = @selector(pathForResource:ofType:inDirectory:);
+    NSString *result = ((NSString *(*)(id, SEL, NSString *, NSString *, NSString *))LC32NativeHostMethod(
+        self, selector))(self, selector, name, ext, subpath);
+    if(result) return result;
+    return [self lc32_fallbackCaseInsensitiveResource:name ofType:ext inDirectory:subpath];
+}
+
+@end
+
+@interface NSData (LC32LegacyFileHandling)
++ (instancetype)lc32_dataWithContentsOfFile:(NSString *)path;
+- (BOOL)lc32_writeToFile:(NSString *)path options:(NSDataWritingOptions)writeOptionsMask error:(NSError **)errorPtr;
+- (BOOL)lc32_writeToURL:(NSURL *)url options:(NSDataWritingOptions)writeOptionsMask error:(NSError **)errorPtr;
+@end
+
+@implementation NSData (LC32LegacyFileHandling)
+
++ (void)load {
+    LC32RegisterHostSelectorHook(object_getClass(self), @selector(dataWithContentsOfFile:),
+        {@selector(lc32_dataWithContentsOfFile:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(writeToFile:options:error:),
+        {@selector(lc32_writeToFile:options:error:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(writeToURL:options:error:),
+        {@selector(lc32_writeToURL:options:error:), nullptr});
+}
+
++ (instancetype)lc32_dataWithContentsOfFile:(NSString *)path {
+    const SEL selector = @selector(dataWithContentsOfFile:);
+    NSString *translated = LC32TranslateGuestFileManagerPath(path);
+    NSData *result = ((NSData *(*)(id, SEL, NSString *))LC32NativeHostMethod(
+        self, selector))(self, selector, translated);
+    if(result || !translated || translated.length == 0) return result;
+    NSString *fallback = LC32ResolveCaseInsensitivePath(translated);
+    if(!fallback || [fallback isEqualToString:translated]) return nil;
+    return ((NSData *(*)(id, SEL, NSString *))LC32NativeHostMethod(
+        self, selector))(self, selector, fallback);
+}
+
+- (BOOL)lc32_writeToFile:(NSString *)path options:(NSDataWritingOptions)writeOptionsMask error:(NSError **)errorPtr {
+    const SEL selector = @selector(writeToFile:options:error:);
+    return ((BOOL (*)(id, SEL, NSString *, NSDataWritingOptions, NSError **))LC32NativeHostMethod(
+        self, selector))(self, selector, LC32TranslateGuestFileManagerPath(path),
+            LC32ClampDataWritingOptions(writeOptionsMask), errorPtr);
+}
+
+- (BOOL)lc32_writeToURL:(NSURL *)url options:(NSDataWritingOptions)writeOptionsMask error:(NSError **)errorPtr {
+    const SEL selector = @selector(writeToURL:options:error:);
+    return ((BOOL (*)(id, SEL, NSURL *, NSDataWritingOptions, NSError **))LC32NativeHostMethod(
+        self, selector))(self, selector, LC32TranslateGuestFileManagerURL(url),
+            LC32ClampDataWritingOptions(writeOptionsMask), errorPtr);
+}
+
+@end
+
+@interface LC32CoreDataReadOnlyBundleFix : NSObject
+@end
+
+@implementation LC32CoreDataReadOnlyBundleFix
+
+static id LC32CoreDataAddPersistentStoreHook(id self, SEL _cmd, NSString *storeType,
+                                            NSString *configuration, NSURL *storeURL,
+                                            NSDictionary *options, NSError **error) {
+    NSURL *effectiveURL = LC32TranslateGuestFileManagerURL(storeURL);
+    NSDictionary *effectiveOptions = options;
+    if(effectiveURL && effectiveURL.isFileURL) {
+        NSString *bundlePath = [NSBundle.mainBundle.bundlePath stringByStandardizingPath];
+        NSString *storePath = [effectiveURL.path stringByStandardizingPath];
+        if(bundlePath.length > 0 && storePath.length > 0) {
+            NSString *prefix = [bundlePath hasSuffix:@"/"]
+                ? bundlePath
+                : [bundlePath stringByAppendingString:@"/"];
+            if([storePath hasPrefix:prefix] || [storePath isEqualToString:bundlePath]) {
+                NSMutableDictionary *mutableOptions = options
+                    ? [[options mutableCopy] autorelease]
+                    : [NSMutableDictionary dictionary];
+                mutableOptions[@"NSReadOnlyPersistentStoreOption"] = @YES;
+                NSMutableDictionary *pragmas =
+                    [mutableOptions[@"NSSQLitePragmasOption"] isKindOfClass:[NSDictionary class]]
+                        ? [[mutableOptions[@"NSSQLitePragmasOption"] mutableCopy] autorelease]
+                        : [NSMutableDictionary dictionary];
+                pragmas[@"journal_mode"] = @"DELETE";
+                mutableOptions[@"NSSQLitePragmasOption"] = pragmas;
+                effectiveOptions = mutableOptions;
+            }
+        }
+    }
+    const SEL nativeSelector =
+        @selector(addPersistentStoreWithType:configuration:URL:options:error:);
+    (void)_cmd;
+    return ((id (*)(id, SEL, NSString *, NSString *, NSURL *, NSDictionary *, NSError **))
+        LC32NativeHostMethod(self, nativeSelector))(
+            self, nativeSelector, storeType, configuration,
+            effectiveURL, effectiveOptions, error);
+}
+
++ (BOOL)installHookIfLoaded {
+    static BOOL installed = NO;
+    if(installed) return YES;
+    Class coordinatorClass = NSClassFromString(@"NSPersistentStoreCoordinator");
+    if(!coordinatorClass) return NO;
+    const SEL origSel =
+        @selector(addPersistentStoreWithType:configuration:URL:options:error:);
+    const SEL hookSel =
+        @selector(lc32_addPersistentStoreWithType:configuration:URL:options:error:);
+    Method origMethod = class_getInstanceMethod(coordinatorClass, origSel);
+    if(!origMethod) return NO;
+    if(!class_addMethod(coordinatorClass, hookSel,
+            (IMP)LC32CoreDataAddPersistentStoreHook,
+            method_getTypeEncoding(origMethod))) {
+        return NO;
+    }
+    LC32RegisterHostSelectorHook(coordinatorClass, origSel, {hookSel, nullptr});
+    installed = YES;
+    return YES;
+}
+
++ (void)load {
+    if([self installHookIfLoaded]) return;
+    __block id observer = nil;
+    observer = [[NSNotificationCenter defaultCenter]
+        addObserverForName:NSBundleDidLoadNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    if([LC32CoreDataReadOnlyBundleFix installHookIfLoaded] && observer) {
+                        [[NSNotificationCenter defaultCenter] removeObserver:observer];
+                        observer = nil;
+                    }
+                }];
+}
+
 @end
 
 @interface NSURLSessionConfiguration (LC32ContainerIdentifier)
++ (NSURLSessionConfiguration *)lc32_defaultSessionConfiguration;
++ (NSURLSessionConfiguration *)lc32_ephemeralSessionConfiguration;
 - (void)lc32_setSharedContainerIdentifier:(NSString *)identifier;
 @end
 
@@ -381,8 +1103,43 @@ NSString *LC32TranslateGuestFileManagerPath(NSString *path) {
 
 + (void)load {
     LC32RegisterHostSelectorHook(
+        object_getClass(self), @selector(defaultSessionConfiguration),
+        {@selector(lc32_defaultSessionConfiguration), nullptr});
+    LC32RegisterHostSelectorHook(
+        object_getClass(self), @selector(ephemeralSessionConfiguration),
+        {@selector(lc32_ephemeralSessionConfiguration), nullptr});
+    LC32RegisterHostSelectorHook(
         self, @selector(setSharedContainerIdentifier:),
         {@selector(lc32_setSharedContainerIdentifier:), nullptr});
+}
+
++ (NSURLSessionConfiguration *)lc32_attachOfflineProtocol:(NSURLSessionConfiguration *)config {
+    if(config && LC32IsOfflineModeEnabled()) {
+        NSMutableArray<Class> *protocols = config.protocolClasses
+            ? [[config.protocolClasses mutableCopy] autorelease]
+            : [NSMutableArray array];
+        if(![protocols containsObject:[LC32OfflineURLProtocol class]]) {
+            [protocols insertObject:[LC32OfflineURLProtocol class] atIndex:0];
+            config.protocolClasses = protocols;
+        }
+    }
+    return config;
+}
+
++ (NSURLSessionConfiguration *)lc32_defaultSessionConfiguration {
+    const SEL selector = @selector(defaultSessionConfiguration);
+    NSURLSessionConfiguration *config =
+        ((NSURLSessionConfiguration *(*)(id, SEL))LC32NativeHostMethod(
+            self, selector))(self, selector);
+    return [self lc32_attachOfflineProtocol:config];
+}
+
++ (NSURLSessionConfiguration *)lc32_ephemeralSessionConfiguration {
+    const SEL selector = @selector(ephemeralSessionConfiguration);
+    NSURLSessionConfiguration *config =
+        ((NSURLSessionConfiguration *(*)(id, SEL))LC32NativeHostMethod(
+            self, selector))(self, selector);
+    return [self lc32_attachOfflineProtocol:config];
 }
 
 - (void)lc32_setSharedContainerIdentifier:(NSString *)identifier {
@@ -460,28 +1217,6 @@ NSString *LC32TranslateGuestFileManagerPath(NSString *path) {
 
 @end
 
-@interface NSLocale (LC32PreferredLanguages)
-+ (NSArray<NSString *> *)lc32_guestPreferredLanguages;
-@end
-
-@implementation NSLocale (LC32PreferredLanguages)
-
-+ (void)load {
-    LC32RegisterHostSelectorHook(
-        object_getClass(self), @selector(preferredLanguages),
-        {@selector(lc32_guestPreferredLanguages), nullptr});
-}
-
-+ (NSArray<NSString *> *)lc32_guestPreferredLanguages {
-    NSArray<NSString *> *overrideLanguages = LC32GetSpoofedPreferredLanguages();
-    if(overrideLanguages) return overrideLanguages;
-    const SEL selector = @selector(preferredLanguages);
-    return ((NSArray<NSString *> *(*)(id, SEL))LC32NativeHostMethod(
-        self, selector))(self, selector);
-}
-
-@end
-
 @interface LC32MissingArchivedObject : NSObject <NSCoding>
 @end
 
@@ -508,6 +1243,12 @@ NSString *LC32TranslateGuestFileManagerPath(NSString *path) {
 
 @end
 
+@interface NSKeyedUnarchiver (LC32TolerantMissingClasses)
+- (instancetype)lc32_initForReadingFromData:(NSData *)data error:(NSError **)error;
++ (id)lc32_unarchiveObjectWithData:(NSData *)data;
++ (id)lc32_unarchiveObjectWithFile:(NSString *)path;
+@end
+
 @implementation NSKeyedUnarchiver (LC32TolerantMissingClasses)
 
 + (void)load {
@@ -520,12 +1261,57 @@ NSString *LC32TranslateGuestFileManagerPath(NSString *path) {
         if(original && replacement) {
             method_exchangeImplementations(original, replacement);
         }
+        LC32RegisterHostSelectorHook(
+            self, @selector(initForReadingFromData:error:),
+            {@selector(lc32_initForReadingFromData:error:), nullptr});
+        LC32RegisterHostSelectorHook(
+            object_getClass(self), @selector(unarchiveObjectWithData:),
+            {@selector(lc32_unarchiveObjectWithData:), nullptr});
+        LC32RegisterHostSelectorHook(
+            object_getClass(self), @selector(unarchiveObjectWithFile:),
+            {@selector(lc32_unarchiveObjectWithFile:), nullptr});
     });
+}
+
+- (instancetype)lc32_initForReadingFromData:(NSData *)data error:(NSError **)error {
+    const SEL selector = @selector(initForReadingFromData:error:);
+    NSKeyedUnarchiver *result =
+        ((NSKeyedUnarchiver *(*)(id, SEL, NSData *, NSError **))LC32NativeHostMethod(
+            self, selector))(self, selector, data, error);
+    if(result) {
+        if([result respondsToSelector:@selector(setRequiresSecureCoding:)]) {
+            [result setRequiresSecureCoding:NO];
+        }
+        LC32RegisterLegacyUnarchiverAliases(result);
+    }
+    return result;
+}
+
++ (id)lc32_unarchiveObjectWithData:(NSData *)data {
+    LC32RegisterLegacyUnarchiverAliases(nil);
+    const SEL selector = @selector(unarchiveObjectWithData:);
+    return ((id (*)(id, SEL, NSData *))LC32NativeHostMethod(
+        self, selector))(self, selector, data);
+}
+
++ (id)lc32_unarchiveObjectWithFile:(NSString *)path {
+    LC32RegisterLegacyUnarchiverAliases(nil);
+    const SEL selector = @selector(unarchiveObjectWithFile:);
+    NSString *translated = LC32TranslateGuestFileManagerPath(path);
+    id result = ((id (*)(id, SEL, NSString *))LC32NativeHostMethod(
+        self, selector))(self, selector, translated);
+    if(result || !translated || translated.length == 0) return result;
+    NSString *fallback = LC32ResolveCaseInsensitivePath(translated);
+    if(!fallback || [fallback isEqualToString:translated]) return nil;
+    return ((id (*)(id, SEL, NSString *))LC32NativeHostMethod(
+        self, selector))(self, selector, fallback);
 }
 
 - (Class)lc32_classForClassName:(NSString *)codedName {
     Class mapped = [self lc32_classForClassName:codedName];
     if(mapped || !codedName || codedName.length == 0) return mapped;
+    Class alias = LC32LookupLegacyUnarchiverAlias(codedName);
+    if(alias) return alias;
     if([[self class] classForClassName:codedName]) return nil;
     if([NSKeyedUnarchiver classForClassName:codedName]) return nil;
     const char *utf8 = codedName.UTF8String;

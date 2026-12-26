@@ -85,6 +85,16 @@ static NSArray<LC32SettingSpec *> *LC32SwitchSpecs(void) {
                                      label:@"Disable Legacy Ads"],
             [LC32SettingSpec switchWithKey:@"LC32_PREFER_GLES2_CONTEXT"
                                      label:@"Prefer GLES2 Context"],
+            [LC32SettingSpec switchWithKey:@"LC32_NO_GLES3"
+                                     label:@"Disable OpenGL ES 3"],
+            [LC32SettingSpec switchWithKey:@"LC32_FORCE_GLES1_CONTEXT"
+                                     label:@"Force GLES1 Context"],
+            [LC32SettingSpec switchWithKey:@"LC32_FORCE_WKWEBVIEW"
+                                     label:@"Force WKWebView"],
+            [LC32SettingSpec switchWithKey:@"LC32_TRUST_EXPIRED_CERTS"
+                                     label:@"Trust Expired Certificates"],
+            [LC32SettingSpec switchWithKey:@"LC32_BYPASS_ASSERT_QUEUE"
+                                     label:@"Bypass Queue Assertions"],
             [LC32SettingSpec switchWithKey:@"LC32_FIX_TEXTURE_MIN_FILTER"
                                      label:@"Fix Texture Min Filter"],
             [LC32SettingSpec switchWithKey:@"LC32_SHORT_HOME"
@@ -123,6 +133,9 @@ static NSArray<LC32SettingSpec *> *LC32PickerSpecs(void) {
             [LC32SettingSpec pickerWithKey:@"LC32_REMOTEIO_LATENCY_MS"
                                      label:@"RemoteIO Latency (ms)"
                                    options:@[@"auto", @"32", @"64", @"96"]],
+            [LC32SettingSpec pickerWithKey:@"LC32_GL_RENDERER"
+                                     label:@"GL Renderer String"
+                                   options:@[@"default", @"host", @"PowerVR SGX 554", @"PowerVR SGX 543", @"Apple A7 GPU"]],
         ];
     });
     return specs;

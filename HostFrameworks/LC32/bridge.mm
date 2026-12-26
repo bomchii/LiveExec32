@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <string>
+#include <strings.h>
 #include <unordered_map>
 #include <vector>
 
@@ -1996,6 +1997,12 @@ u32 LC32CopyHostCString(u64 host_cstring, u32 guest_output,
                 return 0;
             }
         }
+        if(copyCount < capacity) {
+            const size_t padCount = MIN(capacity - copyCount, maximumByteCount);
+            std::array<char, maximumByteCount> zeros = {};
+            (void)Dynarmic_mem_1write(
+                guest_output + copyCount, padCount, zeros.data());
+        }
     }
     return (u32)byteCount;
 }
@@ -2017,6 +2024,17 @@ u32 LC32CopyHostStringUTF8(u64 host_object, u32 guest_output,
             if(Dynarmic_mem_1write(guest_output + copyCount - 1, 1,
                                    (char *)&terminator) != 0) {
                 return 0;
+            }
+        }
+        if(copyCount < capacity) {
+            size_t remaining = MIN(capacity - copyCount, (size_t)4096);
+            char zeros[256] = {};
+            u32 offset = (u32)(guest_output + copyCount);
+            while(remaining > 0) {
+                const size_t chunk = MIN(remaining, sizeof(zeros));
+                if(Dynarmic_mem_1write(offset, chunk, zeros) != 0) break;
+                offset += (u32)chunk;
+                remaining -= chunk;
             }
         }
     }
@@ -2367,7 +2385,48 @@ extern "C" u32 LC32LoadNativeFramework(u32 guestFrameworkName) {
  * guest half loads Metal before resolving this thunk; do not cache a failed
  * dlsym lookup in case an older host loads the framework lazily.
  */
+static bool LC32EnvFlagTruthy(const char *name) {
+    const char *value = getenv(name);
+    return value && value[0] && strcmp(value, "0") != 0 &&
+        strcasecmp(value, "false") != 0 && strcasecmp(value, "no") != 0;
+}
+
+static bool LC32MetalOptInAllowed(void) {
+    if(LC32EnvFlagTruthy("LC32_DISABLE_METAL")) return false;
+    if(LC32EnvFlagTruthy("LC32_METAL")) return true;
+
+    @autoreleasepool {
+        id capabilities =
+            [[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIRequiredDeviceCapabilities"];
+        if([capabilities isKindOfClass:[NSArray class]]) {
+            for(id item in (NSArray *)capabilities) {
+                if([item isKindOfClass:[NSString class]] &&
+                   [(NSString *)item caseInsensitiveCompare:@"metal"] == NSOrderedSame) {
+                    return true;
+                }
+            }
+        } else if([capabilities isKindOfClass:[NSDictionary class]]) {
+            id metalValue = [(NSDictionary *)capabilities objectForKey:@"metal"];
+            if([metalValue respondsToSelector:@selector(boolValue)] &&
+               [metalValue boolValue]) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 extern "C" u32 LC32_Metal_MTLCreateSystemDefaultDevice(void) {
+    if(!LC32MetalOptInAllowed()) {
+        static std::atomic<bool> logged{false};
+        if(!logged.exchange(true, std::memory_order_relaxed)) {
+            fprintf(stderr,
+                "LC32: MTLCreateSystemDefaultDevice gated off; "
+                "set LC32_METAL=1 to opt in\n");
+        }
+        return 0;
+    }
+
     using CreateDefaultDevice = id (*)(void);
     CreateDefaultDevice createDefaultDevice =
         reinterpret_cast<CreateDefaultDevice>(
@@ -2753,7 +2812,20 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
     NSMethodSignature *forwardingSignature = nil;
     if(!method && receiver) {
         LC32GuestHostCallQuiescence quiescence;
-        forwardingSignature = [receiver methodSignatureForSelector:selector];
+        @try {
+            forwardingSignature = [receiver methodSignatureForSelector:selector];
+        } @catch(NSException *exc) {
+            if(LC32IsGuestCrashException(exc)) {
+                @throw;
+            }
+            fprintf(stderr,
+                "LC32: NSProxy/forwarding methodSignatureForSelector: %s "
+                "raised %s (%s); ignoring\n",
+                selector ? sel_getName(selector) : "<null>",
+                exc.name.UTF8String ?: "?",
+                exc.reason.UTF8String ?: "?");
+            forwardingSignature = nil;
+        }
         forwardingSignatureGuard.acquireUnmapped(forwardingSignature);
     }
     const NSUInteger methodArgumentCount = method
@@ -3551,27 +3623,80 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
         return LC32GuestObjectForBorrowedHostResult(objectResult);
     };
 
+    static thread_local bool inExceptionTranslation = false;
+    static std::atomic<u32> guestExceptionThrowCache{0};
+    struct ExceptionTranslationScope {
+        bool active = false;
+        explicit ExceptionTranslationScope(bool &flag) : flag_(flag) {
+            if(!flag_) {
+                flag_ = true;
+                active = true;
+            }
+        }
+        ~ExceptionTranslationScope() {
+            if(active) flag_ = false;
+        }
+        bool &flag_;
+    };
+
     // If we're calling from guest within a guest subclass, call super
-    if(invokeSuper) {
-        struct objc_super superInfo = {
-            (id)host_self,
-            dispatchClass
-        };
-        if(structPtr) {
-            invokeStruct(true, (u64)&superInfo);
-            return finishIndirectArguments(0);
+    @try {
+        if(invokeSuper) {
+            struct objc_super superInfo = {
+                (id)host_self,
+                dispatchClass
+            };
+            if(structPtr) {
+                invokeStruct(true, (u64)&superInfo);
+                return finishIndirectArguments(0);
+            } else {
+                return finishScalarResult(
+                    invokeScalar(true, (u64)&superInfo));
+            }
         } else {
-            return finishScalarResult(
-                invokeScalar(true, (u64)&superInfo));
+            if(structPtr) {
+                invokeStruct(false, host_self);
+                return finishIndirectArguments(0);
+            } else {
+                return finishScalarResult(
+                    invokeScalar(false, host_self));
+            }
         }
-    } else {
-        if(structPtr) {
-            invokeStruct(false, host_self);
-            return finishIndirectArguments(0);
-        } else {
-            return finishScalarResult(
-                invokeScalar(false, host_self));
+    } @catch(NSException *exc) {
+        if(LC32IsGuestCrashException(exc)) {
+            @throw;
         }
+        if(inExceptionTranslation) {
+            @throw;
+        }
+        u32 guestThrow = guestExceptionThrowCache.load(std::memory_order_acquire);
+        if(!guestThrow) {
+            const u32 resolved = guest_dlsym("objc_exception_throw");
+            if(resolved) {
+                if(guestExceptionThrowCache.compare_exchange_strong(
+                        guestThrow, resolved,
+                        std::memory_order_release, std::memory_order_acquire)) {
+                    guestThrow = resolved;
+                }
+            }
+        }
+        if(!guestThrow) {
+            @throw;
+        }
+        ExceptionTranslationScope scope(inExceptionTranslation);
+        fprintf(stderr,
+            "LC32: translating host NSException %s (%s) in %s to guest "
+            "objc_exception_throw\n",
+            exc.name.UTF8String ?: "?",
+            exc.reason.UTF8String ?: "?",
+            selector ? sel_getName(selector) : "<null>");
+        const u32 guestExc = LC32GuestObjectForBorrowedHostResult(exc);
+        if(!guestExc) {
+            @throw;
+        }
+        u32 throwArgs[] = {guestExc};
+        (void)LC32InvokeGuestC(guestThrow, false, 1, throwArgs);
+        return 0;
     }
 }
 
@@ -3813,6 +3938,57 @@ static double LC32GuestDoubleReturn(u64 value) {
     return result;
 }
 
+static bool LC32GuestAddressLooksLikeObjCObject(u32 guestPtr) {
+    if(!guestPtr || (guestPtr & 0x3u) != 0) return false;
+    u32 isa = 0;
+    if(Dynarmic_mem_1read(guestPtr, sizeof(isa),
+            reinterpret_cast<char *>(&isa)) != 0 ||
+       !isa || (isa & 0x3u) != 0) {
+        return false;
+    }
+    u32 metaIsa = 0;
+    if(Dynarmic_mem_1read(isa, sizeof(metaIsa),
+            reinterpret_cast<char *>(&metaIsa)) != 0) {
+        return false;
+    }
+    const u32 cls = guest_object_getClass(guestPtr);
+    if(!cls || (cls & 0x3u) != 0) return false;
+    const u32 namePtr = guest_class_getName(cls);
+    if(!namePtr) return false;
+    char name[64] = {};
+    if(Dynarmic_mem_1read(namePtr, sizeof(name), name) != 0) return false;
+    const unsigned char first = static_cast<unsigned char>(name[0]);
+    if(!((first >= 'A' && first <= 'Z') ||
+         (first >= 'a' && first <= 'z') ||
+         first == '_')) {
+        return false;
+    }
+    for(size_t i = 0; i < sizeof(name); ++i) {
+        const unsigned char c = static_cast<unsigned char>(name[i]);
+        if(c == '\0') return i > 0;
+        if(c < 0x20 || c > 0x7E) return false;
+    }
+    return false;
+}
+
+static u64 LC32SafeGuestToHostReturnType(SEL _cmd, char *type, u64 value) {
+    const char *unqualified = type;
+    while(unqualified && *unqualified && strchr("rnNoORVA", *unqualified)) {
+        unqualified++;
+    }
+    if(unqualified && *unqualified == '@' && _cmd == @selector(window) &&
+       value != 0 && !LC32GuestAddressLooksLikeObjCObject((u32)value)) {
+        static std::atomic<bool> logged{false};
+        if(!logged.exchange(true, std::memory_order_relaxed)) {
+            fprintf(stderr,
+                "LC32: guest -window returned non-ObjC pointer 0x%x; "
+                "returning nil\n", (u32)value);
+        }
+        return 0;
+    }
+    return LC32GuestToHostReturnType(type, value);
+}
+
 u64 LC32GuestToHostReturnType(char *type, u64 value) {
     while(*type && strchr("rnNoORVA", *type)) type++;
     switch(*type) {
@@ -3848,6 +4024,7 @@ u64 LC32GuestToHostReturnType(char *type, u64 value) {
         }
         case '@': // id
         case '#': {// Class
+            if(!value) return 0;
             // don't call LC32GetHostObject here! the guest stores host pointer
             static std::atomic<u32> guestPtr{0};
             const u32 selector = LC32CachedGuestSelector(
@@ -3937,7 +4114,8 @@ static u64 LC32InvokeGuestSelectorWords(id self, SEL _cmd,
         ? class_getClassMethod(self, _cmd)
         : class_getInstanceMethod((Class)[self class], _cmd);
     char *returnType = method_copyReturnType(method);
-    const u64 host_result = LC32GuestToHostReturnType(returnType, guest_result);
+    const u64 host_result =
+        LC32SafeGuestToHostReturnType(_cmd, returnType, guest_result);
     free(returnType);
     return host_result;
 }
@@ -5125,7 +5303,8 @@ u64 LC32InvokeGuestSelector(id self, SEL _cmd, u64 arg2, u64 arg3,
     if(!method || alreadyConvertedToHost) return guest_result;
 
     char *returnType = method_copyReturnType(method);
-    u64 host_result = LC32GuestToHostReturnType(returnType, guest_result);
+    u64 host_result =
+        LC32SafeGuestToHostReturnType(_cmd, returnType, guest_result);
     free(returnType);
     return host_result;
 }

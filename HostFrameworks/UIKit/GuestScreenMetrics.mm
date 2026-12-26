@@ -5,6 +5,7 @@
 #include "../../include/LC32UIKitCompatibilityConfig.h"
 #if LC32_UIKIT_COMPATIBILITY
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +29,33 @@
 namespace {
 bool hasApplicationModeSize;
 bool usesLegacyMetrics;
+std::atomic<bool> sHasCachedMainBounds{false};
+std::atomic<bool> sHasCachedMainScale{false};
+std::atomic<double> sCachedMainBoundsX{0.0};
+std::atomic<double> sCachedMainBoundsY{0.0};
+std::atomic<double> sCachedMainBoundsW{0.0};
+std::atomic<double> sCachedMainBoundsH{0.0};
+std::atomic<double> sCachedMainScale{0.0};
+
+void UpdateCachedMainBounds(UIScreen *screen, CGRect bounds) {
+    if(screen == UIScreen.mainScreen &&
+       std::isfinite(bounds.origin.x) && std::isfinite(bounds.origin.y) &&
+       std::isfinite(bounds.size.width) && std::isfinite(bounds.size.height) &&
+       bounds.size.width > 0 && bounds.size.height > 0) {
+        sCachedMainBoundsX.store(bounds.origin.x, std::memory_order_relaxed);
+        sCachedMainBoundsY.store(bounds.origin.y, std::memory_order_relaxed);
+        sCachedMainBoundsW.store(bounds.size.width, std::memory_order_relaxed);
+        sCachedMainBoundsH.store(bounds.size.height, std::memory_order_relaxed);
+        sHasCachedMainBounds.store(true, std::memory_order_release);
+    }
+}
+
+void UpdateCachedMainScale(UIScreen *screen, CGFloat scale) {
+    if(screen == UIScreen.mainScreen && std::isfinite(scale) && scale > 0) {
+        sCachedMainScale.store(scale, std::memory_order_relaxed);
+        sHasCachedMainScale.store(true, std::memory_order_release);
+    }
+}
 
 CGFloat NativeScale(UIScreen *screen) {
     const SEL selector = @selector(scale);
@@ -133,19 +161,32 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
 
 @implementation UIScreen (LC32GuestScreenMetrics)
 - (CGFloat)lc32_guestScreenScale {
+    if(!NSThread.isMainThread && self == UIScreen.mainScreen &&
+       sHasCachedMainScale.load(std::memory_order_acquire)) {
+        return static_cast<CGFloat>(sCachedMainScale.load(std::memory_order_relaxed));
+    }
     LC32ClassicScreenGeometry saved;
+    CGFloat result;
     if(!IPadClassicScreenDisabled() && LC32GetClassicScreenGeometry(self, &saved)) {
-        return LegacyScale(self, saved.scale);
+        result = LegacyScale(self, saved.scale);
+        UpdateCachedMainScale(self, result);
+        return result;
     }
     const CGFloat scale = NativeScale(self);
     if(!usesLegacyMetrics || !hasApplicationModeSize) {
-        return LegacyScale(self, scale);
+        result = LegacyScale(self, scale);
+        UpdateCachedMainScale(self, result);
+        return result;
     }
     const SEL modeSelector = @selector(currentMode);
     using ModeGetter = UIScreenMode *(*)(id, SEL);
     UIScreenMode *mode = ((ModeGetter)LC32NativeHostMethod(self, modeSelector))(
         self, modeSelector);
-    if(!mode) return LegacyScale(self, scale);
+    if(!mode) {
+        result = LegacyScale(self, scale);
+        UpdateCachedMainScale(self, result);
+        return result;
+    }
 
     // Read both unadapted getters from this same native image, so their
     // caller-dependent scale cancels. Do not derive pixels from window bounds
@@ -157,9 +198,14 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
         mode, sizeSelector);
     const CGSize appSize = [mode lc32_guestScreenModeSize];
     if(nativeSize.width <= 0 || appSize.width <= 0 ||
-            !std::isfinite(nativeSize.width) || !std::isfinite(appSize.width))
-        return LegacyScale(self, scale);
-    return LegacyScale(self, scale * (appSize.width / nativeSize.width));
+            !std::isfinite(nativeSize.width) || !std::isfinite(appSize.width)) {
+        result = LegacyScale(self, scale);
+        UpdateCachedMainScale(self, result);
+        return result;
+    }
+    result = LegacyScale(self, scale * (appSize.width / nativeSize.width));
+    UpdateCachedMainScale(self, result);
+    return result;
 }
 - (CGFloat)lc32_guestScreenNativeScale {
     LC32ClassicScreenGeometry saved;
@@ -204,10 +250,23 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
     return nativeBounds;
 }
 - (CGRect)lc32_classicScreenBounds {
+    if(!NSThread.isMainThread && self == UIScreen.mainScreen &&
+       sHasCachedMainBounds.load(std::memory_order_acquire)) {
+        return CGRectMake(
+            sCachedMainBoundsX.load(std::memory_order_relaxed),
+            sCachedMainBoundsY.load(std::memory_order_relaxed),
+            sCachedMainBoundsW.load(std::memory_order_relaxed),
+            sCachedMainBoundsH.load(std::memory_order_relaxed));
+    }
     LC32ClassicScreenGeometry saved;
-    if(!IPadClassicScreenDisabled() && LC32GetClassicScreenGeometry(self, &saved)) return saved.bounds;
+    if(!IPadClassicScreenDisabled() && LC32GetClassicScreenGeometry(self, &saved)) {
+        UpdateCachedMainBounds(self, saved.bounds);
+        return saved.bounds;
+    }
     const SEL selector = @selector(bounds);
-    return ((CGRect (*)(id, SEL))LC32NativeHostMethod(self, selector))(self, selector);
+    CGRect bounds = ((CGRect (*)(id, SEL))LC32NativeHostMethod(self, selector))(self, selector);
+    UpdateCachedMainBounds(self, bounds);
+    return bounds;
 }
 - (CGRect)lc32_classicApplicationFrame {
     LC32ClassicScreenGeometry saved;

@@ -472,8 +472,17 @@ void LC32ConfigureLegacyAppTransportSecurity(
             strcmp(overrideValue, "0") != 0 &&
             strcasecmp(overrideValue, "false") != 0 &&
             strcasecmp(overrideValue, "no") != 0;
-        if((overridePresent && !overrideEnabled) ||
-           (!overrideEnabled && guestSDKVersion >= 0x00090000)) {
+        const char *trustExpiredValue = getenv("LC32_TRUST_EXPIRED_CERTS");
+        const bool trustExpiredEnabled =
+            trustExpiredValue != nullptr && trustExpiredValue[0] != '\0' &&
+            strcmp(trustExpiredValue, "0") != 0 &&
+            strcasecmp(trustExpiredValue, "false") != 0 &&
+            strcasecmp(trustExpiredValue, "no") != 0;
+        const bool explicitOptIn = overrideEnabled || trustExpiredEnabled;
+        if((overridePresent && !overrideEnabled && !trustExpiredEnabled) ||
+           (!explicitOptIn && guestSDKVersion >= 0x00090000) ||
+           (explicitOptIn && !overrideEnabled &&
+            guestSDKVersion >= 0x000B0000)) {
             return;
         }
 
@@ -488,13 +497,15 @@ void LC32ConfigureLegacyAppTransportSecurity(
         }
 
         info[@"NSAppTransportSecurity"] = @{
-            @"NSAllowsArbitraryLoads": @YES
+            @"NSAllowsArbitraryLoads": @YES,
+            @"NSAllowsLocalNetworking": @YES,
         };
         fprintf(stderr,
-            "LC32: enabled legacy ATS compatibility for guest SDK %u.%u.%u\n",
+            "LC32: enabled legacy ATS compatibility for guest SDK %u.%u.%u%s\n",
             guestSDKVersion >> 16,
             (guestSDKVersion >> 8) & 0xff,
-            guestSDKVersion & 0xff);
+            guestSDKVersion & 0xff,
+            trustExpiredEnabled ? " (trust expired certs opt-in)" : "");
     }
 }
 

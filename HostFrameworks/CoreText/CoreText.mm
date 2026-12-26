@@ -16,6 +16,57 @@
 
 namespace {
 
+struct LegacyFontRemapEntry {
+    CFStringRef legacyName;
+    CFStringRef primaryReplacement;
+    CFStringRef fallbackReplacement;
+};
+
+CFStringRef ResolveLegacyCTFontName(CFStringRef name) {
+    if(!name) return nullptr;
+    static const LegacyFontRemapEntry kLegacyFontRemaps[] = {
+        {CFSTR("DBLCDTempBlack"), CFSTR("Menlo-Bold"), CFSTR("CourierNewPS-BoldMT")},
+        {CFSTR("LockClock"), CFSTR("HelveticaNeue-UltraLight"), CFSTR("HelveticaNeue-Light")},
+        {CFSTR("PhonepadTwo"), CFSTR("HelveticaNeue-Light"), nullptr},
+        {CFSTR("AppleGothic"), CFSTR("AppleSDGothicNeo-Regular"), nullptr},
+        {CFSTR("STHeitiSC-Light"), CFSTR("PingFangSC-Light"), nullptr},
+        {CFSTR("STHeitiSC-Medium"), CFSTR("PingFangSC-Regular"), nullptr},
+        {CFSTR("STHeitiTC-Light"), CFSTR("PingFangTC-Light"), nullptr},
+        {CFSTR("STHeitiTC-Medium"), CFSTR("PingFangTC-Regular"), nullptr},
+        {CFSTR("STHeitiJ-Light"), CFSTR("HiraginoSans-W3"), nullptr},
+        {CFSTR("STHeitiK-Light"), CFSTR("AppleSDGothicNeo-Light"), CFSTR("AppleSDGothicNeo-Regular")},
+        {CFSTR("HiraKakuProN-W3"), CFSTR("HiraginoSans-W3"), nullptr},
+        {CFSTR("HiraKakuProN-W6"), CFSTR("HiraginoSans-W6"), nullptr},
+        {CFSTR("HiraMinProN-W3"), CFSTR("HiraginoMinchoProN-W3"), nullptr},
+        {CFSTR("HiraMinProN-W6"), CFSTR("HiraginoMinchoProN-W6"), nullptr},
+        {CFSTR("Marion-Regular"), CFSTR("Georgia"), nullptr},
+        {CFSTR("Marion-Bold"), CFSTR("Georgia-Bold"), nullptr},
+        {CFSTR("Helvetica-Oblique"), CFSTR("HelveticaNeue-Italic"), nullptr},
+        {CFSTR("Helvetica-BoldOblique"), CFSTR("HelveticaNeue-BoldItalic"), nullptr},
+        {CFSTR("Courier-Oblique"), CFSTR("CourierNewPS-ItalicMT"), nullptr},
+    };
+    for(const LegacyFontRemapEntry &entry : kLegacyFontRemaps) {
+        if(CFStringCompare(name, entry.legacyName, 0) == kCFCompareEqualTo) {
+            if(CGFontRef existing = CGFontCreateWithFontName(name)) {
+                CGFontRelease(existing);
+                return name;
+            }
+            if(CGFontRef primary = CGFontCreateWithFontName(entry.primaryReplacement)) {
+                CGFontRelease(primary);
+                return entry.primaryReplacement;
+            }
+            if(entry.fallbackReplacement) {
+                if(CGFontRef fallback = CGFontCreateWithFontName(entry.fallbackReplacement)) {
+                    CGFontRelease(fallback);
+                    return entry.fallbackReplacement;
+                }
+            }
+            return entry.primaryReplacement;
+        }
+    }
+    return name;
+}
+
 bool ReadCoreTextCall(u32 guestAddress, LC32CoreTextCall &call) {
     struct {
         uint32_t version;
@@ -322,7 +373,8 @@ u32 LC32_CoreText_Dispatch(u32 opcode, u32 guestCall, u32) {
                 transformPointer = &transform;
             }
             CTFontRef font = CTFontCreateWithName(
-                name, SlotCGFloat(call, 1), transformPointer);
+                ResolveLegacyCTFontName(name),
+                SlotCGFloat(call, 1), transformPointer);
             return font ? LC32GuestObjectForOwnedHostObject(font) : 0;
         }
 

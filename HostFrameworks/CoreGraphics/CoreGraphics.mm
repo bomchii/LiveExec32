@@ -558,6 +558,52 @@ void ReportMissingContextStrokeColorSpaceFunction() {
     });
 }
 
+struct LegacyFontRemapEntry {
+    CFStringRef legacyName;
+    CFStringRef primaryReplacement;
+    CFStringRef fallbackReplacement;
+};
+
+CGFontRef CreateCGFontWithLegacyRemap(CFStringRef name) {
+    if(!name) return nullptr;
+    if(CGFontRef direct = CGFontCreateWithFontName(name)) {
+        return direct;
+    }
+    static const LegacyFontRemapEntry kLegacyFontRemaps[] = {
+        {CFSTR("DBLCDTempBlack"), CFSTR("Menlo-Bold"), CFSTR("CourierNewPS-BoldMT")},
+        {CFSTR("LockClock"), CFSTR("HelveticaNeue-UltraLight"), CFSTR("HelveticaNeue-Light")},
+        {CFSTR("PhonepadTwo"), CFSTR("HelveticaNeue-Light"), nullptr},
+        {CFSTR("AppleGothic"), CFSTR("AppleSDGothicNeo-Regular"), nullptr},
+        {CFSTR("STHeitiSC-Light"), CFSTR("PingFangSC-Light"), nullptr},
+        {CFSTR("STHeitiSC-Medium"), CFSTR("PingFangSC-Regular"), nullptr},
+        {CFSTR("STHeitiTC-Light"), CFSTR("PingFangTC-Light"), nullptr},
+        {CFSTR("STHeitiTC-Medium"), CFSTR("PingFangTC-Regular"), nullptr},
+        {CFSTR("STHeitiJ-Light"), CFSTR("HiraginoSans-W3"), nullptr},
+        {CFSTR("STHeitiK-Light"), CFSTR("AppleSDGothicNeo-Light"), CFSTR("AppleSDGothicNeo-Regular")},
+        {CFSTR("HiraKakuProN-W3"), CFSTR("HiraginoSans-W3"), nullptr},
+        {CFSTR("HiraKakuProN-W6"), CFSTR("HiraginoSans-W6"), nullptr},
+        {CFSTR("HiraMinProN-W3"), CFSTR("HiraginoMinchoProN-W3"), nullptr},
+        {CFSTR("HiraMinProN-W6"), CFSTR("HiraginoMinchoProN-W6"), nullptr},
+        {CFSTR("Marion-Regular"), CFSTR("Georgia"), nullptr},
+        {CFSTR("Marion-Bold"), CFSTR("Georgia-Bold"), nullptr},
+        {CFSTR("Helvetica-Oblique"), CFSTR("HelveticaNeue-Italic"), nullptr},
+        {CFSTR("Helvetica-BoldOblique"), CFSTR("HelveticaNeue-BoldItalic"), nullptr},
+        {CFSTR("Courier-Oblique"), CFSTR("CourierNewPS-ItalicMT"), nullptr},
+    };
+    for(const LegacyFontRemapEntry &entry : kLegacyFontRemaps) {
+        if(CFStringCompare(name, entry.legacyName, 0) == kCFCompareEqualTo) {
+            if(CGFontRef font = CGFontCreateWithFontName(entry.primaryReplacement)) {
+                return font;
+            }
+            if(entry.fallbackReplacement) {
+                return CGFontCreateWithFontName(entry.fallbackReplacement);
+            }
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+
 bool ReadCoreGraphicsCall(u32 guestAddress, LC32CoreGraphicsCall &call) {
     struct {
         uint32_t version;
@@ -1275,7 +1321,7 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
         case LC32CoreGraphicsOpFontCreateWithFontName: {
             if(!RequireCoreGraphicsSlots(call, 1)) return 0;
             CFStringRef name = SlotHostObject<CFStringRef>(call, 0);
-            CGFontRef font = name ? CGFontCreateWithFontName(name) : nullptr;
+            CGFontRef font = name ? CreateCGFontWithLegacyRemap(name) : nullptr;
             return font ? LC32GuestObjectForOwnedHostObject(font) : 0;
         }
         case LC32CoreGraphicsOpFontGetItalicAngle: {
@@ -3388,7 +3434,7 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             CFStringRef cfName = CFStringCreateWithCString(
                 kCFAllocatorDefault, name.data(), kCFStringEncodingUTF8);
             if(!cfName) return 0;
-            CGFontRef cgFont = CGFontCreateWithFontName(cfName);
+            CGFontRef cgFont = CreateCGFontWithLegacyRemap(cfName);
             if(!cgFont) {
                 CTFontRef ctFont = CTFontCreateWithName(
                     cfName, size > 0 ? size : 12.0, nullptr);

@@ -43,6 +43,17 @@ static void LC32RegisterLegacyClass(const char *name, Class superclass) {
 
 #pragma mark - Dynamic WKWebView-backed UIWebView fallback (MRC)
 
+static BOOL LC32ShouldForceWKWebView(void) {
+    const char *env = getenv("LC32_FORCE_WKWEBVIEW");
+    if (env && env[0] != '\0') {
+        return strcmp(env, "0") != 0;
+    }
+    if (@available(iOS 16.0, *)) {
+        return YES;
+    }
+    return NO;
+}
+
 static Class LC32LoadWKWebViewClass(void) {
     static Class sWKWebViewClass = Nil;
     static dispatch_once_t onceToken;
@@ -61,6 +72,16 @@ static Class LC32LoadWKWebViewConfigurationClass(void) {
         sConfigClass = NSClassFromString(@"WKWebViewConfiguration");
     });
     return sConfigClass;
+}
+
+static Class LC32LoadWKUserScriptClass(void) {
+    static Class sUserScriptClass = Nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        (void)LC32LoadWKWebViewClass();
+        sUserScriptClass = NSClassFromString(@"WKUserScript");
+    });
+    return sUserScriptClass;
 }
 
 @interface LC32JSEvalResultBox : NSObject {
@@ -90,6 +111,20 @@ static Class LC32LoadWKWebViewConfigurationClass(void) {
     id _delegate;
     BOOL _scalesPageToFit;
     BOOL _loading;
+    BOOL _allowsInlineMediaPlayback;
+    BOOL _mediaPlaybackRequiresUserAction;
+    BOOL _mediaPlaybackAllowsAirPlay;
+    BOOL _suppressesIncrementalRendering;
+    BOOL _keyboardDisplayRequiresUserAction;
+    BOOL _detectsPhoneNumbers;
+    BOOL _hasExplicitOpaque;
+    BOOL _explicitOpaque;
+    BOOL _hasViewportScript;
+    NSUInteger _dataDetectorTypes;
+    NSInteger _paginationMode;
+    CGFloat _pageLength;
+    CGFloat _gapBetweenPages;
+    UIColor *_explicitBackgroundColor;
     UIView *_webView;
     NSURLRequest *_lastRequest;
 }
@@ -105,9 +140,69 @@ static Class LC32LoadWKWebViewConfigurationClass(void) {
         [_webView release];
         _webView = nil;
     }
+    [_explicitBackgroundColor release];
+    _explicitBackgroundColor = nil;
     [_lastRequest release];
     _lastRequest = nil;
     [super dealloc];
+}
+
+- (void)_lc32ApplyTransparencyToWebView:(UIView *)wk {
+    if (!wk) return;
+    if (_hasExplicitOpaque) {
+        wk.opaque = _explicitOpaque;
+    }
+    if (_explicitBackgroundColor) {
+        wk.backgroundColor = _explicitBackgroundColor;
+    } else if (_hasExplicitOpaque && !_explicitOpaque) {
+        wk.backgroundColor = UIColor.clearColor;
+    }
+    SEL scrollSel = @selector(scrollView);
+    if ([wk respondsToSelector:scrollSel]) {
+        UIScrollView *sv = ((UIScrollView *(*)(id, SEL))objc_msgSend)(wk, scrollSel);
+        if (sv) {
+            if (_hasExplicitOpaque) {
+                sv.opaque = _explicitOpaque;
+            }
+            if (_explicitBackgroundColor) {
+                sv.backgroundColor = _explicitBackgroundColor;
+            } else if (_hasExplicitOpaque && !_explicitOpaque) {
+                sv.backgroundColor = UIColor.clearColor;
+            }
+        }
+    }
+}
+
+- (void)_lc32InstallViewportScriptIfNeededOnConfig:(id)config {
+    if (!config || !_scalesPageToFit || _hasViewportScript) return;
+    Class userScriptClass = LC32LoadWKUserScriptClass();
+    if (!userScriptClass) return;
+    @try {
+        id ucc = [config valueForKey:@"userContentController"];
+        if (!ucc) return;
+        NSString *source =
+            @"var m = document.querySelector('meta[name=viewport]');"
+            @"if (!m) {"
+            @"  m = document.createElement('meta');"
+            @"  m.name = 'viewport';"
+            @"  (document.head || document.documentElement).appendChild(m);"
+            @"}"
+            @"m.content = 'width=device-width, initial-scale=1.0, user-scalable=yes';";
+        SEL initScriptSel = @selector(initWithSource:injectionTime:forMainFrameOnly:);
+        if (![userScriptClass instancesRespondToSelector:initScriptSel]) return;
+        // WKUserScriptInjectionTimeAtDocumentEnd = 1
+        id script = ((id (*)(id, SEL, NSString *, NSInteger, BOOL))objc_msgSend)(
+            [userScriptClass alloc], initScriptSel, source, (NSInteger)1, YES);
+        if (script) {
+            SEL addScriptSel = @selector(addUserScript:);
+            if ([ucc respondsToSelector:addScriptSel]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(ucc, addScriptSel, script);
+                _hasViewportScript = YES;
+            }
+            [script release];
+        }
+    } @catch (NSException *) {
+    }
 }
 
 - (UIView *)_lc32EnsureWebView {
@@ -121,8 +216,43 @@ static Class LC32LoadWKWebViewConfigurationClass(void) {
         config = [[configClass alloc] init];
         SEL inlineMediaSel = @selector(setAllowsInlineMediaPlayback:);
         if (config && [config respondsToSelector:inlineMediaSel]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(config, inlineMediaSel, YES);
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(
+                config, inlineMediaSel, _allowsInlineMediaPlayback);
         }
+        SEL airPlaySel = @selector(setAllowsAirPlayForMediaPlayback:);
+        if (config && [config respondsToSelector:airPlaySel]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(
+                config, airPlaySel, _mediaPlaybackAllowsAirPlay);
+        }
+        SEL suppressSel = @selector(setSuppressesIncrementalRendering:);
+        if (config && [config respondsToSelector:suppressSel]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(
+                config, suppressSel, _suppressesIncrementalRendering);
+        }
+        @try {
+            if (config) {
+                [config setValue:@(_dataDetectorTypes) forKey:@"dataDetectorTypes"];
+            }
+        } @catch (NSException *) {
+        }
+        @try {
+            if (config) {
+                id prefs = [config valueForKey:@"preferences"];
+                if (prefs) {
+                    [prefs setValue:@YES forKey:@"allowFileAccessFromFileURLs"];
+                }
+            }
+        } @catch (NSException *) {
+        }
+        @try {
+            if (config) {
+                // WKAudiovisualMediaTypeNone = 0, All = NSUIntegerMax
+                [config setValue:@(_mediaPlaybackRequiresUserAction ? (NSUInteger)NSUIntegerMax : 0u)
+                          forKey:@"mediaTypesRequiringUserActionForPlayback"];
+            }
+        } @catch (NSException *) {
+        }
+        [self _lc32InstallViewportScriptIfNeededOnConfig:config];
     }
 
     UIView *wkView = nil;
@@ -143,14 +273,27 @@ static Class LC32LoadWKWebViewConfigurationClass(void) {
     if ([wkView respondsToSelector:setNavDel]) {
         ((void (*)(id, SEL, id))objc_msgSend)(wkView, setNavDel, self);
     }
+    [self _lc32ApplyTransparencyToWebView:wkView];
     [self addSubview:wkView];
     _webView = wkView; // retained by alloc/init
     return _webView;
 }
 
+- (void)_lc32InitDefaults {
+    _allowsInlineMediaPlayback = YES;
+    _mediaPlaybackRequiresUserAction = YES;
+    _mediaPlaybackAllowsAirPlay = YES;
+    _keyboardDisplayRequiresUserAction = YES;
+    _dataDetectorTypes = 0;
+    _paginationMode = 0;
+    _pageLength = 0.0;
+    _gapBetweenPages = 0.0;
+}
+
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
+        [self _lc32InitDefaults];
         if (NSThread.isMainThread) {
             [self _lc32EnsureWebView];
         }
@@ -161,11 +304,28 @@ static Class LC32LoadWKWebViewConfigurationClass(void) {
 - (instancetype)initWithCoder:(NSCoder *)coder {
     self = [super initWithCoder:coder];
     if (self) {
+        [self _lc32InitDefaults];
         if (NSThread.isMainThread) {
             [self _lc32EnsureWebView];
         }
     }
     return self;
+}
+
+- (void)setOpaque:(BOOL)opaque {
+    _hasExplicitOpaque = YES;
+    _explicitOpaque = opaque;
+    [super setOpaque:opaque];
+    [self _lc32ApplyTransparencyToWebView:_webView];
+}
+
+- (void)setBackgroundColor:(UIColor *)backgroundColor {
+    if (_explicitBackgroundColor != backgroundColor) {
+        [_explicitBackgroundColor release];
+        _explicitBackgroundColor = [backgroundColor retain];
+    }
+    [super setBackgroundColor:backgroundColor];
+    [self _lc32ApplyTransparencyToWebView:_webView];
 }
 
 - (void)layoutSubviews {
@@ -237,19 +397,147 @@ static Class LC32LoadWKWebViewConfigurationClass(void) {
 
 - (void)setScalesPageToFit:(BOOL)scalesPageToFit {
     _scalesPageToFit = scalesPageToFit;
+    if (scalesPageToFit && _webView && !_hasViewportScript) {
+        @try {
+            id config = [_webView valueForKey:@"configuration"];
+            [self _lc32InstallViewportScriptIfNeededOnConfig:config];
+        } @catch (NSException *) {
+        }
+    }
+}
+
+- (NSUInteger)dataDetectorTypes {
+    return _dataDetectorTypes;
+}
+
+- (void)setDataDetectorTypes:(NSUInteger)dataDetectorTypes {
+    _dataDetectorTypes = dataDetectorTypes;
+}
+
+- (BOOL)allowsInlineMediaPlayback {
+    return _allowsInlineMediaPlayback;
+}
+
+- (void)setAllowsInlineMediaPlayback:(BOOL)allowsInlineMediaPlayback {
+    _allowsInlineMediaPlayback = allowsInlineMediaPlayback;
+}
+
+- (BOOL)mediaPlaybackRequiresUserAction {
+    return _mediaPlaybackRequiresUserAction;
+}
+
+- (void)setMediaPlaybackRequiresUserAction:(BOOL)requiresUserAction {
+    _mediaPlaybackRequiresUserAction = requiresUserAction;
+}
+
+- (BOOL)mediaPlaybackAllowsAirPlay {
+    return _mediaPlaybackAllowsAirPlay;
+}
+
+- (void)setMediaPlaybackAllowsAirPlay:(BOOL)allowsAirPlay {
+    _mediaPlaybackAllowsAirPlay = allowsAirPlay;
+}
+
+- (BOOL)suppressesIncrementalRendering {
+    return _suppressesIncrementalRendering;
+}
+
+- (void)setSuppressesIncrementalRendering:(BOOL)suppresses {
+    _suppressesIncrementalRendering = suppresses;
+}
+
+- (BOOL)keyboardDisplayRequiresUserAction {
+    return _keyboardDisplayRequiresUserAction;
+}
+
+- (void)setKeyboardDisplayRequiresUserAction:(BOOL)requiresUserAction {
+    _keyboardDisplayRequiresUserAction = requiresUserAction;
+}
+
+- (BOOL)detectsPhoneNumbers {
+    return _detectsPhoneNumbers;
+}
+
+- (void)setDetectsPhoneNumbers:(BOOL)detectsPhoneNumbers {
+    _detectsPhoneNumbers = detectsPhoneNumbers;
+    if (detectsPhoneNumbers) {
+        _dataDetectorTypes |= (1u << 0); // UIDataDetectorTypePhoneNumber
+    } else {
+        _dataDetectorTypes &= ~(1u << 0);
+    }
+}
+
+- (NSInteger)paginationMode {
+    return _paginationMode;
+}
+
+- (void)setPaginationMode:(NSInteger)paginationMode {
+    _paginationMode = paginationMode;
+}
+
+- (CGFloat)pageLength {
+    return _pageLength;
+}
+
+- (void)setPageLength:(CGFloat)pageLength {
+    _pageLength = pageLength;
+}
+
+- (CGFloat)gapBetweenPages {
+    return _gapBetweenPages;
+}
+
+- (void)setGapBetweenPages:(CGFloat)gapBetweenPages {
+    _gapBetweenPages = gapBetweenPages;
+}
+
+- (NSUInteger)pageCount {
+    return 1;
 }
 
 - (void)loadRequest:(NSURLRequest *)request {
     if (!request) return;
     [_lastRequest release];
     _lastRequest = [request copy];
+    NSURLRequest *copiedRequest = [request copy];
     void (^doLoad)(void) = ^{
         UIView *wk = [self _lc32EnsureWebView];
-        if (!wk) return;
+        if (!wk) {
+            [copiedRequest release];
+            return;
+        }
+        NSURL *url = copiedRequest.URL;
+        if (url && url.isFileURL) {
+            SEL loadFileSel = @selector(loadFileURL:allowingReadAccessToURL:);
+            if ([wk respondsToSelector:loadFileSel]) {
+                @try {
+                    id config = [wk valueForKey:@"configuration"];
+                    id prefs = config ? [config valueForKey:@"preferences"] : nil;
+                    if (prefs) {
+                        [prefs setValue:@YES forKey:@"allowFileAccessFromFileURLs"];
+                    }
+                } @catch (NSException *) {
+                }
+                NSURL *readAccessURL = [url URLByDeletingLastPathComponent];
+                NSURL *bundleURL = NSBundle.mainBundle.bundleURL;
+                if (bundleURL && url.path && bundleURL.path &&
+                    [url.path hasPrefix:bundleURL.path]) {
+                    readAccessURL = bundleURL;
+                }
+                if (!readAccessURL) {
+                    readAccessURL = bundleURL ?: url;
+                }
+                ((id (*)(id, SEL, NSURL *, NSURL *))objc_msgSend)(
+                    wk, loadFileSel, url, readAccessURL);
+                [copiedRequest release];
+                return;
+            }
+        }
         SEL sel = @selector(loadRequest:);
         if ([wk respondsToSelector:sel]) {
-            ((id (*)(id, SEL, NSURLRequest *))objc_msgSend)(wk, sel, request);
+            ((id (*)(id, SEL, NSURLRequest *))objc_msgSend)(wk, sel, copiedRequest);
         }
+        [copiedRequest release];
     };
     if (NSThread.isMainThread) doLoad();
     else dispatch_async(dispatch_get_main_queue(), doLoad);
@@ -335,13 +623,15 @@ textEncodingName:(NSString *)textEncodingName
 
 - (NSString *)stringByEvaluatingJavaScriptFromString:(NSString *)script {
     if (!script.length) return @"";
-    UIView *wk = _webView;
-    if (!wk) return @"";
     SEL evalSel = @selector(evaluateJavaScript:completionHandler:);
-    if (![wk respondsToSelector:evalSel]) return @"";
 
     LC32JSEvalResultBox *box = [[LC32JSEvalResultBox alloc] init];
     if (NSThread.isMainThread) {
+        UIView *wk = [self _lc32EnsureWebView];
+        if (!wk || ![wk respondsToSelector:evalSel]) {
+            [box release];
+            return @"";
+        }
         ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(
             wk, evalSel, script, ^(id result, NSError *error) {
                 (void)error;
@@ -368,6 +658,16 @@ textEncodingName:(NSString *)textEncodingName
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     box->_sem = sem;
     dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *wk = [self _lc32EnsureWebView];
+        if (!wk || ![wk respondsToSelector:evalSel]) {
+            @synchronized(box) {
+                box->_done = YES;
+            }
+            if (box->_sem) {
+                dispatch_semaphore_signal(box->_sem);
+            }
+            return;
+        }
         ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(
             wk, evalSel, script, ^(id result, NSError *error) {
                 (void)error;
@@ -823,6 +1123,24 @@ static BOOL LC32IsIsolatedPasteboardName(NSString *name) {
 
 @end
 
+static Class sHostUIWebViewClass = Nil;
+
+static id LC32UIWebViewAllocHook(id self, SEL _cmd) {
+    if (self == sHostUIWebViewClass && LC32ShouldForceWKWebView()) {
+        return [LC32FallbackUIWebView alloc];
+    }
+    using AllocIMP = id (*)(id, SEL);
+    return ((AllocIMP)LC32NativeHostMethod(self, _cmd))(self, _cmd);
+}
+
+static id LC32UIWebViewAllocWithZoneHook(id self, SEL _cmd, NSZone *zone) {
+    if (self == sHostUIWebViewClass && LC32ShouldForceWKWebView()) {
+        return [LC32FallbackUIWebView allocWithZone:zone];
+    }
+    using AllocZoneIMP = id (*)(id, SEL, NSZone *);
+    return ((AllocZoneIMP)LC32NativeHostMethod(self, _cmd))(self, _cmd, zone);
+}
+
 @implementation LC32LegacyNibClasses
 + (void)load {
     // Older nibs name these removed UIKit subclasses directly. UINibDecoder
@@ -835,8 +1153,21 @@ static BOOL LC32IsIsolatedPasteboardName(NSString *name) {
     LC32RegisterLegacyClass("UIScroller", UIScrollView.class);
     LC32RegisterLegacyClass("UISearchDisplayController",
                             LC32FallbackSearchDisplayController.class);
-    if (!NSClassFromString(@"UIWebView")) {
+    Class uiWebViewClass = NSClassFromString(@"UIWebView");
+    if (!uiWebViewClass) {
         LC32RegisterLegacyClass("UIWebView", LC32FallbackUIWebView.class);
+    } else if (uiWebViewClass != LC32FallbackUIWebView.class &&
+               LC32ShouldForceWKWebView()) {
+        sHostUIWebViewClass = uiWebViewClass;
+        Class meta = object_getClass(uiWebViewClass);
+        SEL allocRepl = @selector(lc32_uiWebViewAlloc);
+        SEL allocZoneRepl = @selector(lc32_uiWebViewAllocWithZone:);
+        class_addMethod(meta, allocRepl, (IMP)LC32UIWebViewAllocHook, "@@:");
+        class_addMethod(meta, allocZoneRepl, (IMP)LC32UIWebViewAllocWithZoneHook, "@@:^{_NSZone=}");
+        LC32RegisterHostSelectorHook(meta, @selector(alloc),
+            {allocRepl, nullptr});
+        LC32RegisterHostSelectorHook(meta, @selector(allocWithZone:),
+            {allocZoneRepl, nullptr});
     }
 }
 @end

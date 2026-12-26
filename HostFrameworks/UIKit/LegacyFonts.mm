@@ -118,8 +118,41 @@ static void swizzle(Class cls, SEL originalAction, SEL swizzledAction) {
         class_getInstanceMethod(cls, swizzledAction));
 }
 
+static NSArray<NSString *> *LC32LegacyFontFallbacks(NSString *name) {
+    if (!name.length) return nil;
+    static NSDictionary<NSString *, NSArray<NSString *> *> *sMap = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sMap = @{
+            @"dblcdtempblack": @[@"Menlo-Bold", @"Courier-Bold", @"CourierNewPS-BoldMT"],
+            @"lockclock": @[@"HelveticaNeue-UltraLight", @"HelveticaNeue-Thin", @"HelveticaNeue-Light"],
+            @"phonepadtwo": @[@"HelveticaNeue", @"Helvetica"],
+            @"applegothic": @[@"AppleSDGothicNeo-Regular"],
+            @"stheitisc-light": @[@"PingFangSC-Light", @"PingFangSC-Regular", @"Heiti SC"],
+            @"stheitisc-medium": @[@"PingFangSC-Medium", @"PingFangSC-Semibold", @"Heiti SC"],
+            @"stheititc-light": @[@"PingFangTC-Light", @"PingFangTC-Regular", @"Heiti TC"],
+            @"stheititc-medium": @[@"PingFangTC-Medium", @"PingFangTC-Semibold", @"Heiti TC"],
+            @"stheitij-light": @[@"HiraginoSans-W3", @"HiraKakuProN-W3"],
+            @"stheitik-light": @[@"AppleSDGothicNeo-Light", @"AppleSDGothicNeo-Regular"],
+            @"hirakakupron-w3": @[@"HiraginoSans-W3", @"HiraginoSans-W4"],
+            @"hirakakupron-w6": @[@"HiraginoSans-W6", @"HiraginoSans-W7"],
+            @"hiraminpron-w3": @[@"HiraMinProN-W3", @"HiraginoMincho-ProN", @"TimesNewRomanPSMT"],
+            @"hiraminpron-w6": @[@"HiraMinProN-W6", @"HiraginoMincho-ProN", @"TimesNewRomanPS-BoldMT"],
+            @"marion-regular": @[@"Georgia", @"TimesNewRomanPSMT"],
+            @"marion-bold": @[@"Georgia-Bold", @"TimesNewRomanPS-BoldMT"],
+            @"helvetica-oblique": @[@"HelveticaNeue-Italic", @"Helvetica"],
+            @"helvetica-boldoblique": @[@"HelveticaNeue-BoldItalic", @"Helvetica-Bold"],
+            @"courier-oblique": @[@"CourierNewPS-ItalicMT", @"Courier"],
+        };
+    });
+    return sMap[name.lowercaseString];
+}
+
 @implementation UIFont (LC32LegacyFonts)
 + (void)load {
+    Class cls = object_getClass(self);
+    swizzle(cls, @selector(fontWithName:size:),
+        @selector(lc32_fontWithName:size:));
     if(dyld_program_sdk_at_least({PLATFORM_IOS, 0x000b0000})) return;
 
     /* Modern CoreText's pre-iOS-11 text-style table can produce nonfinite line
@@ -129,7 +162,6 @@ static void swizzle(Class cls, SEL originalAction, SEL swizzledAction) {
      * the returned UIFont and its descriptor must both be usable by CoreText.
      * Valid fonts remain untouched, and no process SDK or font table is changed.
      * This safety fix is independent of the optional LC32 geometry adapters. */
-    Class cls = object_getClass(self);
     swizzle(cls, @selector(preferredFontForTextStyle:),
         @selector(lc32_preferredFontForTextStyle:));
     swizzle(cls, @selector(preferredFontForTextStyle:compatibleWithTraitCollection:),
@@ -138,6 +170,17 @@ static void swizzle(Class cls, SEL originalAction, SEL swizzledAction) {
         @selector(lc32_preferredFontForTextStyle:maximumContentSizeCategory:compatibleWithTraitCollection:));
     swizzle(cls, @selector(_preferredFontForTextStyle:design:weight:symbolicTraits:maximumContentSizeCategory:compatibleWithTraitCollection:pointSize:pointSizeForScaling:),
         @selector(lc32_preferredFontForTextStyle:design:weight:symbolicTraits:maximumContentSizeCategory:compatibleWithTraitCollection:pointSize:pointSizeForScaling:));
+}
+
++ (UIFont *)lc32_fontWithName:(NSString *)fontName size:(CGFloat)fontSize {
+    UIFont *font = [self lc32_fontWithName:fontName size:fontSize];
+    if(font) return font;
+    NSArray<NSString *> *fallbacks = LC32LegacyFontFallbacks(fontName);
+    for(NSString *candidate in fallbacks) {
+        UIFont *remapped = [self lc32_fontWithName:candidate size:fontSize];
+        if(remapped) return remapped;
+    }
+    return nil;
 }
 
 + (UIFont *)lc32_preferredFontForTextStyle:(UIFontTextStyle)style {

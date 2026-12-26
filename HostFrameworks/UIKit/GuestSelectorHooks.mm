@@ -6,6 +6,10 @@
 #import "../LC32/LiveExec32Shared.h"
 #import "../LC32/host_selector_hooks.h"
 #import "LegacyNibLoading.h"
+#if LC32_UIKIT_COMPATIBILITY
+#import "LC32ClassicPresentation.h"
+#endif
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -589,16 +593,68 @@ static NSDictionary *LC32AugmentKeyboardUserInfo(NSDictionary *userInfo) {
         strcmp(endValue.objCType, @encode(CGRect)) == 0;
     if(!validBegin && !validEnd) return userInfo;
 
+    CGFloat scaleX = 1.0;
+    CGFloat scaleY = 1.0;
+    BOOL shouldScaleRects = NO;
+#if LC32_UIKIT_COMPATIBILITY
+    UIApplication *app = UIApplication.sharedApplication;
+    if(app) {
+        UIWindow *guestWindow = nil;
+        for(UIScene *scene in app.connectedScenes) {
+            if(![scene isKindOfClass:UIWindowScene.class]) continue;
+            UIWindowScene *windowScene = (UIWindowScene *)scene;
+            for(UIWindow *candidate in windowScene.windows) {
+                if(!candidate.hidden && candidate.guest_selfOrNull) {
+                    guestWindow = candidate;
+                    break;
+                }
+            }
+            if(guestWindow) break;
+        }
+        if(guestWindow) {
+            CGRect guestBounds = CGRectZero;
+            CGRect sceneBounds = CGRectZero;
+            if(LC32GetClassicWindowGeometry(guestWindow, &guestBounds, &sceneBounds) &&
+               sceneBounds.size.width > 0 && sceneBounds.size.height > 0 &&
+               guestBounds.size.width > 0 && guestBounds.size.height > 0) {
+                scaleX = guestBounds.size.width / sceneBounds.size.width;
+                scaleY = guestBounds.size.height / sceneBounds.size.height;
+                shouldScaleRects = (scaleX != 1.0 || scaleY != 1.0);
+            }
+        }
+    }
+#endif
+
     NSMutableDictionary *augmented = [userInfo mutableCopy];
-    if(!hasCenterBegin && validBegin) {
+    if(validBegin) {
         CGRect beginRect = beginValue.CGRectValue;
-        CGPoint center = CGPointMake(
-            CGRectGetMidX(beginRect), CGRectGetMidY(beginRect));
-        augmented[UIKeyboardCenterBeginUserInfoKey] =
-            [NSValue valueWithCGPoint:center];
+        if(shouldScaleRects) {
+            beginRect = CGRectMake(
+                beginRect.origin.x * scaleX,
+                beginRect.origin.y * scaleY,
+                beginRect.size.width * scaleX,
+                beginRect.size.height * scaleY);
+            augmented[UIKeyboardFrameBeginUserInfoKey] =
+                [NSValue valueWithCGRect:beginRect];
+        }
+        if(!hasCenterBegin) {
+            CGPoint center = CGPointMake(
+                CGRectGetMidX(beginRect), CGRectGetMidY(beginRect));
+            augmented[UIKeyboardCenterBeginUserInfoKey] =
+                [NSValue valueWithCGPoint:center];
+        }
     }
     if(validEnd) {
         CGRect endRect = endValue.CGRectValue;
+        if(shouldScaleRects) {
+            endRect = CGRectMake(
+                endRect.origin.x * scaleX,
+                endRect.origin.y * scaleY,
+                endRect.size.width * scaleX,
+                endRect.size.height * scaleY);
+            augmented[UIKeyboardFrameEndUserInfoKey] =
+                [NSValue valueWithCGRect:endRect];
+        }
         if(!hasCenterEnd) {
             CGPoint center = CGPointMake(
                 CGRectGetMidX(endRect), CGRectGetMidY(endRect));
@@ -778,5 +834,278 @@ static BOOL LC32AppIsNetworkActivityIndicatorVisible(id self, SEL _cmd) {
     LC32AddLegacyMethodIfAbsent(
         appClass, sel_registerName("isNetworkActivityIndicatorVisible"),
         reinterpret_cast<IMP>(LC32AppIsNetworkActivityIndicatorVisible), getVisTypes);
+}
+@end
+
+#pragma mark - iOS 15-18 UIKit hooks & UE3 off-main-thread snapshots (MRC)
+
+static std::atomic<BOOL> sHasCachedAppState{NO};
+static std::atomic<NSInteger> sCachedAppState{0};
+static std::atomic<BOOL> sHasCachedStatusBarOrientation{NO};
+static std::atomic<NSInteger> sCachedStatusBarOrientation{0};
+static std::atomic<BOOL> sHasCachedDeviceOrientation{NO};
+static std::atomic<NSInteger> sCachedDeviceOrientation{0};
+
+static BOOL LC32BypassAssertQueueEnabled(void) {
+    static BOOL enabled = NO;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        const char *env = getenv("LC32_BYPASS_ASSERT_QUEUE");
+        enabled = (env && env[0] != '\0' && strcmp(env, "0") != 0);
+    });
+    return enabled;
+}
+
+static UIWindow *LC32FindActiveGuestWindow(UIApplication *app) {
+    if(!app) return nil;
+    UIWindow *fallback = nil;
+    if(@available(iOS 13.0, *)) {
+        UIWindowScene *activeScene = nil;
+        for(UIScene *scene in app.connectedScenes) {
+            if(![scene isKindOfClass:UIWindowScene.class]) continue;
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            if(ws.activationState == UISceneActivationStateForegroundActive) {
+                activeScene = ws;
+                break;
+            }
+            if(!activeScene) activeScene = ws;
+        }
+        if(activeScene) {
+            for(UIWindow *win in activeScene.windows) {
+                if(win.hidden) continue;
+                BOOL isGuest = NO;
+#if LC32_UIKIT_COMPATIBILITY
+                isGuest = (win.guest_selfOrNull != nil);
+#endif
+                if(win.isKeyWindow && isGuest) return win;
+                if(isGuest && !fallback) fallback = win;
+            }
+            for(UIWindow *win in activeScene.windows) {
+                if(!win.hidden && win.isKeyWindow) {
+                    if(!fallback) fallback = win;
+                    break;
+                }
+            }
+        }
+    }
+    return fallback;
+}
+
+@interface UIApplication (LC32ModernCompatHooks)
+- (UIWindow *)lc32_guestKeyWindow;
+- (UIApplicationState)lc32_guestApplicationState;
+- (UIInterfaceOrientation)lc32_guestStatusBarOrientation;
+@end
+
+@implementation UIApplication (LC32ModernCompatHooks)
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(keyWindow),
+        {@selector(lc32_guestKeyWindow), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(applicationState),
+        {@selector(lc32_guestApplicationState), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(statusBarOrientation),
+        {@selector(lc32_guestStatusBarOrientation), nullptr});
+}
+
+- (UIWindow *)lc32_guestKeyWindow {
+    UIWindow *guestWindow = LC32FindActiveGuestWindow(self);
+    if(guestWindow) return guestWindow;
+    const SEL original = @selector(keyWindow);
+    using Getter = UIWindow *(*)(id, SEL);
+    return ((Getter)LC32NativeHostMethod(self, original))(self, original);
+}
+
+- (UIApplicationState)lc32_guestApplicationState {
+    if(!NSThread.isMainThread &&
+       (sHasCachedAppState.load(std::memory_order_acquire) ||
+        LC32BypassAssertQueueEnabled())) {
+        return static_cast<UIApplicationState>(
+            sCachedAppState.load(std::memory_order_relaxed));
+    }
+    const SEL original = @selector(applicationState);
+    using Getter = UIApplicationState (*)(id, SEL);
+    UIApplicationState state =
+        ((Getter)LC32NativeHostMethod(self, original))(self, original);
+    sCachedAppState.store(static_cast<NSInteger>(state), std::memory_order_relaxed);
+    sHasCachedAppState.store(YES, std::memory_order_release);
+    return state;
+}
+
+- (UIInterfaceOrientation)lc32_guestStatusBarOrientation {
+    if(!NSThread.isMainThread &&
+       (sHasCachedStatusBarOrientation.load(std::memory_order_acquire) ||
+        LC32BypassAssertQueueEnabled())) {
+        NSInteger cached = sCachedStatusBarOrientation.load(std::memory_order_relaxed);
+        return cached != 0
+            ? static_cast<UIInterfaceOrientation>(cached)
+            : UIInterfaceOrientationPortrait;
+    }
+    const SEL original = @selector(statusBarOrientation);
+    using Getter = UIInterfaceOrientation (*)(id, SEL);
+    UIInterfaceOrientation orientation =
+        ((Getter)LC32NativeHostMethod(self, original))(self, original);
+    sCachedStatusBarOrientation.store(
+        static_cast<NSInteger>(orientation), std::memory_order_relaxed);
+    sHasCachedStatusBarOrientation.store(YES, std::memory_order_release);
+    return orientation;
+}
+@end
+
+@interface UIDevice (LC32CachedOrientationHook)
+- (UIDeviceOrientation)lc32_guestDeviceOrientation;
+@end
+
+@implementation UIDevice (LC32CachedOrientationHook)
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(orientation),
+        {@selector(lc32_guestDeviceOrientation), nullptr});
+}
+
+- (UIDeviceOrientation)lc32_guestDeviceOrientation {
+    if(!NSThread.isMainThread &&
+       (sHasCachedDeviceOrientation.load(std::memory_order_acquire) ||
+        LC32BypassAssertQueueEnabled())) {
+        return static_cast<UIDeviceOrientation>(
+            sCachedDeviceOrientation.load(std::memory_order_relaxed));
+    }
+    const SEL original = @selector(orientation);
+    using Getter = UIDeviceOrientation (*)(id, SEL);
+    UIDeviceOrientation orientation =
+        ((Getter)LC32NativeHostMethod(self, original))(self, original);
+    sCachedDeviceOrientation.store(
+        static_cast<NSInteger>(orientation), std::memory_order_relaxed);
+    sHasCachedDeviceOrientation.store(YES, std::memory_order_release);
+    return orientation;
+}
+@end
+
+static void LC32ApplyOpaqueBarAppearance(id bar) {
+    const uint32_t sdk = LC32GetGuestExecutableSDKVersion();
+    if(sdk == 0 || sdk >= 0x000f0000) return;
+    if(@available(iOS 15.0, *)) {
+        if([bar isKindOfClass:UINavigationBar.class]) {
+            UINavigationBar *navBar = (UINavigationBar *)bar;
+            UINavigationBarAppearance *appearance =
+                [[UINavigationBarAppearance alloc] init];
+            [appearance configureWithOpaqueBackground];
+            navBar.standardAppearance = appearance;
+            navBar.scrollEdgeAppearance = appearance;
+            [appearance release];
+        } else if([bar isKindOfClass:UITabBar.class]) {
+            UITabBar *tabBar = (UITabBar *)bar;
+            UITabBarAppearance *appearance =
+                [[UITabBarAppearance alloc] init];
+            [appearance configureWithOpaqueBackground];
+            tabBar.standardAppearance = appearance;
+            tabBar.scrollEdgeAppearance = appearance;
+            [appearance release];
+        }
+    }
+}
+
+@interface UINavigationBar (LC32LegacyScrollEdgeAppearance)
+- (instancetype)lc32_navBarInitWithFrame:(CGRect)frame;
+- (instancetype)lc32_navBarInitWithCoder:(NSCoder *)coder;
+@end
+
+@implementation UINavigationBar (LC32LegacyScrollEdgeAppearance)
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(initWithFrame:),
+        {@selector(lc32_navBarInitWithFrame:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(initWithCoder:),
+        {@selector(lc32_navBarInitWithCoder:), nullptr});
+}
+- (instancetype)lc32_navBarInitWithFrame:(CGRect)frame {
+    const SEL original = @selector(initWithFrame:);
+    using InitFrame = id (*)(id, SEL, CGRect);
+    id result = ((InitFrame)LC32NativeHostMethod(self, original))(
+        self, original, frame);
+    LC32ApplyOpaqueBarAppearance(result);
+    return result;
+}
+- (instancetype)lc32_navBarInitWithCoder:(NSCoder *)coder {
+    const SEL original = @selector(initWithCoder:);
+    using InitCoder = id (*)(id, SEL, NSCoder *);
+    id result = ((InitCoder)LC32NativeHostMethod(self, original))(
+        self, original, coder);
+    LC32ApplyOpaqueBarAppearance(result);
+    return result;
+}
+@end
+
+@interface UITabBar (LC32LegacyScrollEdgeAppearance)
+- (instancetype)lc32_tabBarInitWithFrame:(CGRect)frame;
+- (instancetype)lc32_tabBarInitWithCoder:(NSCoder *)coder;
+@end
+
+@implementation UITabBar (LC32LegacyScrollEdgeAppearance)
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(initWithFrame:),
+        {@selector(lc32_tabBarInitWithFrame:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(initWithCoder:),
+        {@selector(lc32_tabBarInitWithCoder:), nullptr});
+}
+- (instancetype)lc32_tabBarInitWithFrame:(CGRect)frame {
+    const SEL original = @selector(initWithFrame:);
+    using InitFrame = id (*)(id, SEL, CGRect);
+    id result = ((InitFrame)LC32NativeHostMethod(self, original))(
+        self, original, frame);
+    LC32ApplyOpaqueBarAppearance(result);
+    return result;
+}
+- (instancetype)lc32_tabBarInitWithCoder:(NSCoder *)coder {
+    const SEL original = @selector(initWithCoder:);
+    using InitCoder = id (*)(id, SEL, NSCoder *);
+    id result = ((InitCoder)LC32NativeHostMethod(self, original))(
+        self, original, coder);
+    LC32ApplyOpaqueBarAppearance(result);
+    return result;
+}
+@end
+
+@interface UIViewController (LC32ModernRotationHook)
++ (void)lc32_guestAttemptRotationToDeviceOrientation;
+@end
+
+@implementation UIViewController (LC32ModernRotationHook)
++ (void)load {
+    LC32RegisterHostSelectorHook(object_getClass(self),
+        @selector(attemptRotationToDeviceOrientation),
+        {@selector(lc32_guestAttemptRotationToDeviceOrientation), nullptr});
+}
+
++ (void)lc32_guestAttemptRotationToDeviceOrientation {
+    if(@available(iOS 16.0, *)) {
+        LC32RunOnMainThread(^{
+            UIApplication *app = UIApplication.sharedApplication;
+            if(!app) return;
+            UIWindow *window = LC32FindActiveGuestWindow(app);
+            UIWindowScene *scene = window.windowScene;
+            UIViewController *rootVC = window.rootViewController;
+            if(rootVC &&
+               [rootVC respondsToSelector:@selector(setNeedsUpdateOfSupportedInterfaceOrientations)]) {
+                [rootVC setNeedsUpdateOfSupportedInterfaceOrientations];
+            }
+            if(scene && rootVC &&
+               [scene respondsToSelector:@selector(requestGeometryUpdateWithPreferences:errorHandler:)]) {
+                UIInterfaceOrientationMask mask =
+                    rootVC.supportedInterfaceOrientations;
+                if(mask != 0) {
+                    UIWindowSceneGeometryPreferencesIOS *prefs =
+                        [[UIWindowSceneGeometryPreferencesIOS alloc]
+                            initWithInterfaceOrientations:mask];
+                    [scene requestGeometryUpdateWithPreferences:prefs
+                                                   errorHandler:^(NSError *error) {
+                        (void)error;
+                    }];
+                    [prefs release];
+                }
+            }
+        });
+        return;
+    }
+    const SEL original = @selector(attemptRotationToDeviceOrientation);
+    using Attempt = void (*)(id, SEL);
+    ((Attempt)LC32NativeHostMethod(self, original))(self, original);
 }
 @end

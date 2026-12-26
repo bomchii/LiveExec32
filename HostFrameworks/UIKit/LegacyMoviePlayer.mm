@@ -275,7 +275,9 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
 @property(nonatomic, strong) NSURL *contentURL;
 @property(nonatomic, strong) id playerItem;
 @property(atomic, strong) id player;
+@property(nonatomic, strong) id endTimeObserver;
 @property(nonatomic, strong) UIViewController *playerViewController;
+@property(nonatomic, strong) UIView *embeddedContainerView;
 @property(nonatomic, strong) LC32MovieOverlayWindow *overlayWindow;
 @property(nonatomic, weak) UIWindow *previousKeyWindow;
 @property(nonatomic, strong) UIButton *closeButton;
@@ -293,6 +295,36 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
 - (void)stopObservingPlayerItemStatus;
 - (void)finishWithReason:(NSInteger)reason postNotification:(BOOL)postNotification;
 @end
+
+@interface LC32MovieEmbeddedHostView : UIView
+@property(nonatomic, weak) LC32AVPlayerOverlaySession *session;
+@end
+
+@implementation LC32MovieEmbeddedHostView
+- (void)willMoveToSuperview:(UIView *)newSuperview {
+    [super willMoveToSuperview:newSuperview];
+    if (!newSuperview && self.superview) {
+        LC32AVPlayerOverlaySession *session = self.session;
+        if (session && !session.isFinished) {
+            [session finishWithReason:2 postNotification:YES];
+        }
+    }
+}
+@end
+
+static NSString *LC32VideoGravityForScalingMode(NSInteger scalingMode) {
+    switch (scalingMode) {
+        case 0: // MPMovieScalingModeNone
+        case 1: // MPMovieScalingModeAspectFit
+            return @"AVLayerVideoGravityResizeAspect";
+        case 2: // MPMovieScalingModeAspectFill
+            return @"AVLayerVideoGravityResizeAspectFill";
+        case 3: // MPMovieScalingModeFill
+            return @"AVLayerVideoGravityResize";
+        default:
+            return @"AVLayerVideoGravityResizeAspect";
+    }
+}
 
 @implementation LC32AVPlayerOverlaySession
 
@@ -353,16 +385,24 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
     [self stopObservingPlayerItemStatus];
     [NSNotificationCenter.defaultCenter removeObserver:self];
     LC32MovieOverlayWindow *window = _overlayWindow;
+    UIView *embeddedContainer = _embeddedContainerView;
     id player = _player;
+    id endTimeObserver = _endTimeObserver;
     UIViewController *playerVC = _playerViewController;
     UIButton *closeButton = _closeButton;
-    if (window || player || playerVC || closeButton) {
+    if (window || embeddedContainer || player || endTimeObserver || playerVC || closeButton) {
         dispatch_block_t cleanup = ^{
             if (closeButton) {
                 [closeButton removeTarget:nil
                                    action:NULL
                          forControlEvents:UIControlEventAllEvents];
                 [closeButton removeFromSuperview];
+            }
+            if (player && endTimeObserver) {
+                SEL removeObsSel = @selector(removeTimeObserver:);
+                if ([player respondsToSelector:removeObsSel]) {
+                    ((SetObjectMethodIMP)objc_msgSend)(player, removeObsSel, endTimeObserver);
+                }
             }
             if (player) {
                 SEL pauseSel = @selector(pause);
@@ -375,6 +415,13 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
                     [playerVC setValue:nil forKey:@"player"];
                 } @catch (NSException *) {
                 }
+                [playerVC.view removeFromSuperview];
+            }
+            if (embeddedContainer) {
+                if ([embeddedContainer isKindOfClass:LC32MovieEmbeddedHostView.class]) {
+                    ((LC32MovieEmbeddedHostView *)embeddedContainer).session = nil;
+                }
+                [embeddedContainer removeFromSuperview];
             }
             if (window) {
                 window.closeButton = nil;
@@ -460,60 +507,128 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
             [playerVC setValue:@(showControls) forKey:@"showsPlaybackControls"];
         } @catch (NSException *) {
         }
+        NSInteger scalingMode = 1;
+        @try {
+            id value = [moviePlayer valueForKey:@"scalingMode"];
+            if ([value respondsToSelector:@selector(integerValue)]) {
+                scalingMode = [value integerValue];
+            }
+        } @catch (NSException *) {
+            scalingMode = 1;
+        }
+        @try {
+            [playerVC setValue:LC32VideoGravityForScalingMode(scalingMode)
+                        forKey:@"videoGravity"];
+        } @catch (NSException *) {
+        }
         if (!showControls) {
             playerVC.view.userInteractionEnabled = NO;
         }
 
-        UIWindowScene *targetScene = LC32FindTargetWindowScene();
-        UIWindow *currentKeyWindow = LC32FindCurrentKeyWindow(targetScene);
-        self.previousKeyWindow = showControls ? currentKeyWindow : nil;
-
-        LC32MovieOverlayWindow *overlayWindow = targetScene
-            ? [[LC32MovieOverlayWindow alloc] initWithWindowScene:targetScene]
-            : [[LC32MovieOverlayWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-        overlayWindow.windowLevel = UIWindowLevelNormal + 1.0;
-        overlayWindow.backgroundColor = UIColor.blackColor;
-        overlayWindow.passThroughTouches = !showControls;
-        overlayWindow.rootViewController = playerVC;
-
-        UIButton *closeButton = nil;
-        if (!showControls) {
-            UIEdgeInsets safeInsets = overlayWindow.safeAreaInsets;
-            if (safeInsets.top <= 0.0 && safeInsets.right <= 0.0 && currentKeyWindow) {
-                safeInsets = currentKeyWindow.safeAreaInsets;
+        UIView *embeddedTargetView = nil;
+        BOOL isFullscreen = NO;
+        @try {
+            id fsVal = [moviePlayer valueForKey:@"fullscreen"];
+            if ([fsVal respondsToSelector:@selector(boolValue)]) {
+                isFullscreen = [fsVal boolValue];
             }
-            const CGFloat kCloseButtonSize = 44.0;
-            CGFloat topMargin = safeInsets.top > 0.0 ? safeInsets.top + 8.0 : 16.0;
-            CGFloat rightMargin = safeInsets.right > 0.0 ? safeInsets.right + 8.0 : 16.0;
-            CGFloat x = CGRectGetWidth(overlayWindow.bounds) - kCloseButtonSize - rightMargin;
-            if (x < 0.0) x = 0.0;
+        } @catch (NSException *) {
+            isFullscreen = NO;
+        }
+        if (!isFullscreen) {
+            @try {
+                id mv = [moviePlayer valueForKey:@"view"];
+                if ([mv isKindOfClass:UIView.class] && [(UIView *)mv superview]) {
+                    embeddedTargetView = (UIView *)mv;
+                }
+            } @catch (NSException *) {
+                embeddedTargetView = nil;
+            }
+        }
 
-            closeButton = [UIButton buttonWithType:UIButtonTypeCustom];
-            closeButton.frame = CGRectMake(x, topMargin, kCloseButtonSize, kCloseButtonSize);
-            closeButton.autoresizingMask =
-                UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
-            closeButton.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
-            closeButton.layer.cornerRadius = 22.0;
-            closeButton.clipsToBounds = YES;
-            closeButton.titleLabel.font =
-                [UIFont systemFontOfSize:20.0 weight:UIFontWeightSemibold];
-            [closeButton setTitle:@"\u2715" forState:UIControlStateNormal];
-            [closeButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-            closeButton.accessibilityLabel = @"Close";
-            [closeButton addTarget:self
-                            action:@selector(handleCloseButtonTap:)
-                  forControlEvents:UIControlEventTouchUpInside];
-            [overlayWindow addSubview:closeButton];
-            [overlayWindow bringSubviewToFront:closeButton];
-            overlayWindow.closeButton = closeButton;
+        LC32MovieOverlayWindow *overlayWindow = nil;
+        UIButton *closeButton = nil;
+        UIWindow *currentKeyWindow = nil;
+        LC32MovieEmbeddedHostView *embeddedContainer = nil;
+
+        if (embeddedTargetView) {
+            embeddedContainer = [[LC32MovieEmbeddedHostView alloc]
+                initWithFrame:embeddedTargetView.bounds];
+            embeddedContainer.autoresizingMask =
+                UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            embeddedContainer.backgroundColor = UIColor.blackColor;
+            embeddedContainer.session = self;
+            playerVC.view.frame = embeddedContainer.bounds;
+            playerVC.view.autoresizingMask =
+                UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            [embeddedContainer addSubview:playerVC.view];
+            [embeddedTargetView addSubview:embeddedContainer];
+        } else {
+            UIWindowScene *targetScene = LC32FindTargetWindowScene();
+            currentKeyWindow = LC32FindCurrentKeyWindow(targetScene);
+            self.previousKeyWindow = showControls ? currentKeyWindow : nil;
+
+            overlayWindow = targetScene
+                ? [[LC32MovieOverlayWindow alloc] initWithWindowScene:targetScene]
+                : [[LC32MovieOverlayWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+            overlayWindow.windowLevel = UIWindowLevelNormal + 1.0;
+            overlayWindow.backgroundColor = UIColor.blackColor;
+            overlayWindow.passThroughTouches = !showControls;
+            overlayWindow.rootViewController = playerVC;
+
+            if (!showControls) {
+                UIEdgeInsets safeInsets = overlayWindow.safeAreaInsets;
+                if (safeInsets.top <= 0.0 && safeInsets.right <= 0.0 && currentKeyWindow) {
+                    safeInsets = currentKeyWindow.safeAreaInsets;
+                }
+                const CGFloat kCloseButtonSize = 44.0;
+                CGFloat topMargin = safeInsets.top > 0.0 ? safeInsets.top + 8.0 : 16.0;
+                CGFloat rightMargin = safeInsets.right > 0.0 ? safeInsets.right + 8.0 : 16.0;
+                CGFloat x = CGRectGetWidth(overlayWindow.bounds) - kCloseButtonSize - rightMargin;
+                if (x < 0.0) x = 0.0;
+
+                closeButton = [UIButton buttonWithType:UIButtonTypeCustom];
+                closeButton.frame = CGRectMake(x, topMargin, kCloseButtonSize, kCloseButtonSize);
+                closeButton.autoresizingMask =
+                    UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
+                closeButton.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+                closeButton.layer.cornerRadius = 22.0;
+                closeButton.clipsToBounds = YES;
+                closeButton.titleLabel.font =
+                    [UIFont systemFontOfSize:20.0 weight:UIFontWeightSemibold];
+                [closeButton setTitle:@"\u2715" forState:UIControlStateNormal];
+                [closeButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+                closeButton.accessibilityLabel = @"Close";
+                [closeButton addTarget:self
+                                action:@selector(handleCloseButtonTap:)
+                      forControlEvents:UIControlEventTouchUpInside];
+                [overlayWindow addSubview:closeButton];
+                [overlayWindow bringSubviewToFront:closeButton];
+                overlayWindow.closeButton = closeButton;
+            }
         }
 
         self.playerItem = playerItem;
         self.player = player;
         self.playerViewController = playerVC;
+        self.embeddedContainerView = embeddedContainer;
         self.overlayWindow = overlayWindow;
         self.closeButton = closeButton;
         self.paused = NO;
+
+        // Fast-fail immediately if AVPlayerItem is already failed before KVO.
+        NSInteger initialItemStatus = 0;
+        @try {
+            id statusVal = [playerItem valueForKey:@"status"];
+            if ([statusVal respondsToSelector:@selector(integerValue)]) {
+                initialItemStatus = [statusVal integerValue];
+            }
+            if (initialItemStatus == 2 || [playerItem valueForKey:@"error"] != nil) {
+                [self finishWithReason:1 postNotification:YES];
+                return;
+            }
+        } @catch (NSException *) {
+        }
 
         @try {
             [playerItem addObserver:self
@@ -564,12 +679,14 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
                 }
             });
 
-        if (showControls) {
-            [overlayWindow makeKeyAndVisible];
-        } else {
-            overlayWindow.hidden = NO;
-            if (closeButton) {
-                [overlayWindow bringSubviewToFront:closeButton];
+        if (overlayWindow) {
+            if (showControls) {
+                [overlayWindow makeKeyAndVisible];
+            } else {
+                overlayWindow.hidden = NO;
+                if (closeButton) {
+                    [overlayWindow bringSubviewToFront:closeButton];
+                }
             }
         }
 
@@ -587,6 +704,35 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
             if ([player respondsToSelector:seekSel]) {
                 ((SeekToTimeIMP)objc_msgSend)(
                     player, seekSel, CMTimeMakeWithSeconds(initialPlaybackTime, 600));
+            }
+        }
+
+        double endPlaybackTime = -1.0;
+        @try {
+            id value = [moviePlayer valueForKey:@"endPlaybackTime"];
+            if ([value respondsToSelector:@selector(doubleValue)]) {
+                endPlaybackTime = [value doubleValue];
+            }
+        } @catch (NSException *) {
+            endPlaybackTime = -1.0;
+        }
+        if (isfinite(endPlaybackTime) && endPlaybackTime > 0.0) {
+            SEL boundarySel = @selector(addBoundaryTimeObserverForTimes:queue:usingBlock:);
+            if ([player respondsToSelector:boundarySel]) {
+                CMTime endTime = CMTimeMakeWithSeconds(endPlaybackTime, 600);
+                NSValue *timeValue = [NSValue valueWithBytes:&endTime
+                                                    objCType:@encode(CMTime)];
+                if (timeValue) {
+                    __weak LC32AVPlayerOverlaySession *weakEndSelf = self;
+                    using BoundaryIMP = id (*)(id, SEL, NSArray *, dispatch_queue_t, dispatch_block_t);
+                    self.endTimeObserver = ((BoundaryIMP)objc_msgSend)(
+                        player, boundarySel, @[timeValue], dispatch_get_main_queue(), ^{
+                            LC32AVPlayerOverlaySession *strongEndSelf = weakEndSelf;
+                            if (strongEndSelf && !strongEndSelf.isFinished) {
+                                [strongEndSelf finishWithReason:0 postNotification:YES];
+                            }
+                        });
+                }
             }
         }
 
@@ -724,6 +870,14 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
         [center removeObserver:self name:kAVItemPlaybackStalledNotification object:nil];
 
         id player = self.player;
+        id endTimeObserver = self.endTimeObserver;
+        if (player && endTimeObserver) {
+            SEL removeObsSel = @selector(removeTimeObserver:);
+            if ([player respondsToSelector:removeObsSel]) {
+                ((SetObjectMethodIMP)objc_msgSend)(player, removeObsSel, endTimeObserver);
+            }
+        }
+        self.endTimeObserver = nil;
         if (player) {
             SEL pauseSel = @selector(pause);
             if ([player respondsToSelector:pauseSel]) {
@@ -737,6 +891,15 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
                 [playerVC setValue:nil forKey:@"player"];
             } @catch (NSException *) {
             }
+            [playerVC.view removeFromSuperview];
+        }
+
+        UIView *embeddedContainer = self.embeddedContainerView;
+        if (embeddedContainer) {
+            if ([embeddedContainer isKindOfClass:LC32MovieEmbeddedHostView.class]) {
+                ((LC32MovieEmbeddedHostView *)embeddedContainer).session = nil;
+            }
+            [embeddedContainer removeFromSuperview];
         }
 
         LC32MovieOverlayWindow *overlayWindow = self.overlayWindow;
@@ -760,6 +923,7 @@ BOOL LC32HasMediaLibraryAuthorization(void) {
         }
 
         self.closeButton = nil;
+        self.embeddedContainerView = nil;
         self.overlayWindow = nil;
         self.previousKeyWindow = nil;
         self.playerViewController = nil;
@@ -855,6 +1019,15 @@ void LC32MoviePlayerPrepareToPlay(id self, SEL _cmd) {
     objc_setAssociatedObject(self, kPreparedKey, @YES,
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (sOrigPrepareToPlay) sOrigPrepareToPlay(self, _cmd);
+    BOOL shouldAutoplay = NO;
+    @try {
+        id val = [self valueForKey:@"shouldAutoplay"];
+        if ([val respondsToSelector:@selector(boolValue)]) {
+            shouldAutoplay = [val boolValue];
+        }
+    } @catch (NSException *) {
+        shouldAutoplay = NO;
+    }
     __weak id weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
         id strongSelf = weakSelf;
@@ -862,6 +1035,9 @@ void LC32MoviePlayerPrepareToPlay(id self, SEL _cmd) {
         [NSNotificationCenter.defaultCenter
             postNotificationName:kMPLoadStateDidChangeNotification
                           object:strongSelf];
+        if (shouldAutoplay && !LC32ActiveSession(strongSelf)) {
+            LC32MoviePlayerPlay(strongSelf, @selector(play));
+        }
     });
 }
 

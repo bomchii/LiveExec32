@@ -4118,6 +4118,79 @@ void LC32_UIKit_UIImageWriteToSavedPhotosAlbum(
         image, completionTarget, completionSelector, contextInfo);
 }
 
+void LC32_UIKit_UISaveVideoAtPathToSavedPhotosAlbum(
+        u32 pathLow, u32 pathHigh, u32 sp) {
+    NSString *videoPath = LC32UIKitObjectFromWords(pathLow, pathHigh);
+    id completionTarget = reinterpret_cast<id>(static_cast<uintptr_t>(
+        Dynarmic_current_user_callbacks()->MemoryRead32(sp) |
+        (static_cast<u64>(
+            Dynarmic_current_user_callbacks()->MemoryRead32(sp + 4))
+            << 32)));
+    SEL completionSelector = reinterpret_cast<SEL>(static_cast<uintptr_t>(
+        Dynarmic_current_user_callbacks()->MemoryRead32(sp + 8) |
+        (static_cast<u64>(
+            Dynarmic_current_user_callbacks()->MemoryRead32(sp + 12))
+            << 32)));
+    void *contextInfo = reinterpret_cast<void *>(static_cast<uintptr_t>(
+        Dynarmic_current_user_callbacks()->MemoryRead32(sp + 16)));
+    if(!videoPath) return;
+    if(!LC32HostHasUsageDescription(@"NSPhotoLibraryAddUsageDescription") &&
+       !LC32HostHasUsageDescription(@"NSPhotoLibraryUsageDescription")) {
+        if(completionTarget && completionSelector &&
+                [completionTarget respondsToSelector:completionSelector]) {
+            NSString *retainedPath = [videoPath retain];
+            id retainedTarget = [completionTarget retain];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSError *error = [NSError errorWithDomain:NSCocoaErrorDomain
+                                                     code:NSFileWriteNoPermissionError
+                                                 userInfo:@{
+                    NSLocalizedDescriptionKey:
+                        @"Photo library access is unavailable"
+                }];
+                if([retainedTarget respondsToSelector:completionSelector]) {
+                    using Callback = void (*)(id, SEL, NSString *, NSError *, void *);
+                    ((Callback)objc_msgSend)(retainedTarget, completionSelector,
+                        retainedPath, error, contextInfo);
+                }
+                [retainedTarget release];
+                [retainedPath release];
+            });
+        }
+        return;
+    }
+    UISaveVideoAtPathToSavedPhotosAlbum(
+        videoPath, completionTarget, completionSelector, contextInfo);
+}
+
+static void LC32MKMapViewSetShowsUserLocationHook(id self, SEL _cmd, BOOL shows) {
+    if(shows && !LC32HostHasUsageDescription(@"NSLocationWhenInUseUsageDescription")) {
+        shows = NO;
+    }
+    using Setter = void (*)(id, SEL, BOOL);
+    ((Setter)LC32NativeHostMethod(self, _cmd))(self, _cmd, shows);
+}
+
+@interface LC32MKMapViewTCCGuard : NSObject
+@end
+
+@implementation LC32MKMapViewTCCGuard
++ (void)load {
+    Class mapViewClass = NSClassFromString(@"MKMapView");
+    if(!mapViewClass) {
+        dlopen("/System/Library/Frameworks/MapKit.framework/MapKit", RTLD_LAZY);
+        mapViewClass = NSClassFromString(@"MKMapView");
+    }
+    if(!mapViewClass) return;
+    SEL origSel = @selector(setShowsUserLocation:);
+    SEL replSel = @selector(lc32_guestSetShowsUserLocation:);
+    if(class_getInstanceMethod(mapViewClass, origSel)) {
+        class_addMethod(mapViewClass, replSel,
+            reinterpret_cast<IMP>(LC32MKMapViewSetShowsUserLocationHook), "v@:B");
+        LC32RegisterHostSelectorHook(mapViewClass, origSel, {replSel, nullptr});
+    }
+}
+@end
+
 u32 LC32_UIKit_NSStringFromCGRect(
         u32 xBits, u32 yBits, u32 sp) {
     float x;

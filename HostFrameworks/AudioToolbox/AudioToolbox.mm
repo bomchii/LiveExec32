@@ -2,6 +2,7 @@
 @import Foundation;
 
 #include "bridge.h"
+#include "../LC32/host_selector_hooks.h"
 #include "../../GuestFrameworks/AudioToolbox/LC32AudioToolboxBridge.h"
 
 #include <dlfcn.h>
@@ -472,6 +473,7 @@ struct AudioConverterInputContext {
     u32 guestConverter = 0;
     u32 guestCallback = 0;
     u32 guestUserData = 0;
+    u32 inputBytesPerPacket = 0;
     GuestAudioConverterCallbackStorage *storage = nullptr;
     std::vector<std::vector<uint8_t>> *audioStorage = nullptr;
     std::vector<AudioStreamPacketDescription> *packetDescriptions = nullptr;
@@ -573,7 +575,7 @@ OSStatus AudioConverterInputCallbackBridge(
             return kAudio_ParamError;
         }
         if(outDataPacketDescription && returnedPackets &&
-           !guestPacketDescriptions) {
+           !guestPacketDescriptions && context->inputBytesPerPacket == 0) {
             return kAudio_ParamError;
         }
         if(guestPacketDescriptions && returnedPackets) {
@@ -3371,12 +3373,27 @@ OSStatus DispatchAudioConverterFillComplexBuffer(
         std::vector<AudioStreamPacketDescription> packetDescriptions;
         if(SlotU32(call, 5)) packetDescriptions.resize(requestedPackets);
 
+        UInt32 inputBytesPerPacket = 0;
+        {
+            AudioStreamBasicDescription inputDesc = {};
+            UInt32 inputDescSize = sizeof(inputDesc);
+            std::lock_guard<std::mutex> lock(entry->mutex);
+            if(entry->converter &&
+               AudioConverterGetProperty(
+                   entry->converter,
+                   kAudioConverterCurrentInputStreamDescription,
+                   &inputDescSize, &inputDesc) == noErr) {
+                inputBytesPerPacket = inputDesc.mBytesPerPacket;
+            }
+        }
+
         GuestAudioConverterCallbackStorage callbackStorage;
         if(!callbackStorage) return kAudio_MemFullError;
         AudioConverterInputContext inputContext = {
             .guestConverter = SlotU32(call, 0),
             .guestCallback = SlotU32(call, 1),
             .guestUserData = SlotU32(call, 2),
+            .inputBytesPerPacket = inputBytesPerPacket,
             .storage = &callbackStorage,
             .audioStorage = &entry->callbackAudioStorage,
             .packetDescriptions =
@@ -5616,7 +5633,105 @@ void EnsureAudioSessionObserversInstalled() {
                      object:session];
     });
 }
+
+NSString *DowngradedAudioCategoryIfNeeded(NSString *category) {
+    if(!category || HasHostMicrophoneUsageDescription()) return category;
+    if([category isEqualToString:@"AVAudioSessionCategoryRecord"]) {
+        return @"AVAudioSessionCategoryAmbient";
+    }
+    if([category isEqualToString:@"AVAudioSessionCategoryPlayAndRecord"]) {
+        return @"AVAudioSessionCategoryPlayback";
+    }
+    return category;
+}
+
+void LC32AVAudioSessionRequestRecordPermissionHook(
+        id self, SEL _cmd, void (^response)(BOOL granted)) {
+    if(!HasHostMicrophoneUsageDescription()) {
+        if(response) {
+            void (^copiedResponse)(BOOL) = Block_copy(response);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                copiedResponse(NO);
+                Block_release(copiedResponse);
+            });
+        }
+        return;
+    }
+    using ReqIMP = void (*)(id, SEL, void (^)(BOOL));
+    ((ReqIMP)LC32NativeHostMethod(self, _cmd))(self, _cmd, response);
+}
+
+NSUInteger LC32AVAudioSessionRecordPermissionHook(id self, SEL _cmd) {
+    if(!HasHostMicrophoneUsageDescription()) {
+        return 1684369017u; // AVAudioSessionRecordPermissionDenied ('deny')
+    }
+    using PermIMP = NSUInteger (*)(id, SEL);
+    return ((PermIMP)LC32NativeHostMethod(self, _cmd))(self, _cmd);
+}
+
+BOOL LC32AVAudioSessionSetCategoryErrorHook(
+        id self, SEL _cmd, NSString *category, NSError **outError) {
+    category = DowngradedAudioCategoryIfNeeded(category);
+    using SetIMP = BOOL (*)(id, SEL, NSString *, NSError **);
+    return ((SetIMP)LC32NativeHostMethod(self, _cmd))(self, _cmd, category, outError);
+}
+
+BOOL LC32AVAudioSessionSetCategoryOptionsErrorHook(
+        id self, SEL _cmd, NSString *category, NSUInteger options, NSError **outError) {
+    category = DowngradedAudioCategoryIfNeeded(category);
+    using SetIMP = BOOL (*)(id, SEL, NSString *, NSUInteger, NSError **);
+    return ((SetIMP)LC32NativeHostMethod(self, _cmd))(self, _cmd, category, options, outError);
+}
+
+BOOL LC32AVAudioSessionSetCategoryModeOptionsErrorHook(
+        id self, SEL _cmd, NSString *category, NSString *mode,
+        NSUInteger options, NSError **outError) {
+    category = DowngradedAudioCategoryIfNeeded(category);
+    using SetIMP = BOOL (*)(id, SEL, NSString *, NSString *, NSUInteger, NSError **);
+    return ((SetIMP)LC32NativeHostMethod(self, _cmd))(self, _cmd, category, mode, options, outError);
+}
+
 } // namespace
+
+@interface LC32AVAudioSessionTCCGuard : NSObject
+@end
+
+@implementation LC32AVAudioSessionTCCGuard
++ (void)load {
+    if(!dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", RTLD_LAZY)) {
+        (void)dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
+    }
+    Class avClass = NSClassFromString(@"AVAudioSession");
+    if(!avClass) return;
+
+    struct HookEntry {
+        const char *origName;
+        const char *replName;
+        IMP imp;
+        const char *types;
+    };
+    const HookEntry entries[] = {
+        {"requestRecordPermission:", "lc32_tccRequestRecordPermission:",
+         reinterpret_cast<IMP>(LC32AVAudioSessionRequestRecordPermissionHook), "v@:@?"},
+        {"recordPermission", "lc32_tccRecordPermission",
+         reinterpret_cast<IMP>(LC32AVAudioSessionRecordPermissionHook), "Q@:"},
+        {"setCategory:error:", "lc32_tccSetCategory:error:",
+         reinterpret_cast<IMP>(LC32AVAudioSessionSetCategoryErrorHook), "B@:@^@"},
+        {"setCategory:withOptions:error:", "lc32_tccSetCategory:withOptions:error:",
+         reinterpret_cast<IMP>(LC32AVAudioSessionSetCategoryOptionsErrorHook), "B@:@Q^@"},
+        {"setCategory:mode:options:error:", "lc32_tccSetCategory:mode:options:error:",
+         reinterpret_cast<IMP>(LC32AVAudioSessionSetCategoryModeOptionsErrorHook), "B@:@@Q^@"},
+    };
+    for(const HookEntry &e : entries) {
+        SEL orig = sel_registerName(e.origName);
+        SEL repl = sel_registerName(e.replName);
+        if(class_getInstanceMethod(avClass, orig)) {
+            class_addMethod(avClass, repl, e.imp, e.types);
+            LC32RegisterHostSelectorHook(avClass, orig, {repl, nullptr});
+        }
+    }
+}
+@end
 
 extern "C" u32 LC32_AudioToolbox_Dispatch(u32 opcode, u32 guestCall, u32) {
     LC32AudioToolboxCall call;

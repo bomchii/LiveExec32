@@ -85,7 +85,21 @@ struct PolicyScope {
     PolicyScope &operator=(const PolicyScope &) = delete;
 };
 
+BOOL IsSystemKeyboardWindow(UIWindow *window) {
+    if(!window) return NO;
+    Class textEffectsClass = NSClassFromString(@"UITextEffectsWindow");
+    if(textEffectsClass && [window isKindOfClass:textEffectsClass]) return YES;
+    Class remoteKeyboardClass = NSClassFromString(@"UIRemoteKeyboardWindow");
+    if(remoteKeyboardClass && [window isKindOfClass:remoteKeyboardClass]) return YES;
+    NSString *className = NSStringFromClass([window class]);
+    return [className isEqualToString:@"UITextEffectsWindow"] ||
+           [className isEqualToString:@"UIRemoteKeyboardWindow"];
+}
+
 __attribute__((noinline)) BOOL TransformPolicy(id self, SEL selector) {
+    if([self isKindOfClass:UIWindow.class] && IsSystemKeyboardWindow((UIWindow *)self)) {
+        return ((BOOL (*)(id, SEL))windowPolicy.original)(self, selector);
+    }
     if(policyCaller) {
         void *returnPC = CodeAddress(__builtin_extract_return_addr(__builtin_return_address(0)));
         Dl_info info = {};
@@ -131,7 +145,8 @@ void CleanupOrphanedAlertWindows(void) {
 
     UIWindow *fallbackKeyWindow = nil;
     for(UIWindow *window in allWindows) {
-        if(![window isKindOfClass:shimWindowClass] && !window.hidden &&
+        if(![window isKindOfClass:shimWindowClass] &&
+                !IsSystemKeyboardWindow(window) && !window.hidden &&
                 window.windowLevel == UIWindowLevelNormal) {
             fallbackKeyWindow = window;
             break;
@@ -239,10 +254,19 @@ id InitializeAlertView(id self __attribute__((ns_consumed)), SEL selector, CGRec
 }
 
 void Dismiss(UIViewController *self, SEL selector, int transition, void (^completion)(void)) {
+    if(!self) {
+        if(completion) completion();
+        return;
+    }
     BOOL isAlert = DismissesAlert(self);
     PolicyScope scope(isAlert, publicDismiss);
-    ((void (*)(id, SEL, int, void (^)(void)))publicDismiss.original)(
-        self, selector, transition, completion);
+    @try {
+        ((void (*)(id, SEL, int, void (^)(void)))publicDismiss.original)(
+            self, selector, transition, completion);
+    } @catch (NSException *exception) {
+        NSLog(@"LC32: Guarded legacy modal dismiss exception on %@: %@", self, exception);
+        if(completion) completion();
+    }
     if(isAlert) {
         ScheduleOrphanedAlertWindowCleanup();
     }
@@ -250,30 +274,49 @@ void Dismiss(UIViewController *self, SEL selector, int transition, void (^comple
 
 void DismissFrom(UIViewController *self, SEL selector, int transition,
                  UIViewController *from, void (^completion)(void)) {
+    if(!self) {
+        if(completion) completion();
+        return;
+    }
     BOOL isAlert = from ? IsAlert(from) : DismissesAlert(self);
     PolicyScope scope(isAlert, privateDismiss);
-    ((void (*)(id, SEL, int, UIViewController *, void (^)(void)))privateDismiss.original)(
-        self, selector, transition, from, completion);
+    @try {
+        ((void (*)(id, SEL, int, UIViewController *, void (^)(void)))privateDismiss.original)(
+            self, selector, transition, from, completion);
+    } @catch (NSException *exception) {
+        NSLog(@"LC32: Guarded legacy modal dismissFrom exception on %@: %@", self, exception);
+        if(completion) completion();
+    }
     if(isAlert) {
         ScheduleOrphanedAlertWindowCleanup();
     }
 }
 
 void FinishDismiss(UIViewController *self, SEL selector) {
+    if(!self) return;
     BOOL isAlert = DismissesAlert(self);
     PolicyScope scope(isAlert, finishDismiss);
-    ((void (*)(id, SEL))finishDismiss.original)(self, selector);
+    @try {
+        ((void (*)(id, SEL))finishDismiss.original)(self, selector);
+    } @catch (NSException *exception) {
+        NSLog(@"LC32: Guarded legacy finishDismiss exception on %@: %@", self, exception);
+    }
     if(isAlert) {
         ScheduleOrphanedAlertWindowCleanup();
     }
 }
 
 void FinishDismissWithController(UIViewController *self, SEL selector, UIViewController *dismissed) {
+    if(!self) return;
     // Newer UIKit passes the dismissed child explicitly; the old no-argument
     // selector is only a notification there. Older releases use the latter.
     BOOL isAlert = IsAlert(dismissed);
     PolicyScope scope(isAlert, finishDismissWithController);
-    ((void (*)(id, SEL, UIViewController *))finishDismissWithController.original)(self, selector, dismissed);
+    @try {
+        ((void (*)(id, SEL, UIViewController *))finishDismissWithController.original)(self, selector, dismissed);
+    } @catch (NSException *exception) {
+        NSLog(@"LC32: Guarded legacy finishDismissWithController exception on %@: %@", self, exception);
+    }
     if(isAlert) {
         ScheduleOrphanedAlertWindowCleanup();
     }

@@ -5,6 +5,9 @@
 #include "bridge.h"
 #include "../../OpenALBridge/LC32OpenALProtocol.h"
 
+#include <dlfcn.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
@@ -46,6 +49,9 @@ struct HandleEntry {
 };
 
 std::mutex gHandleMutex;
+std::mutex gContextMutex;
+std::vector<uint32_t> gActiveContextTokens;
+std::once_flag gInterruptionObserverOnce;
 std::vector<HandleEntry> gHandles;
 std::unordered_map<void *, uint32_t> gDeviceTokens;
 std::unordered_map<void *, uint32_t> gContextTokens;
@@ -560,10 +566,13 @@ static void SourceNotificationPollLoop() {
                         ok = true;
                     }
                 }
-            } else if(alcGetCurrentContext() != nullptr) {
-                alGetSourcei(sub.sid, AL_SOURCE_STATE, &curState);
-                alGetSourcei(sub.sid, AL_BUFFERS_PROCESSED, &curProcessed);
-                ok = true;
+            } else {
+                std::lock_guard<std::mutex> ctxLock(gContextMutex);
+                if(alcGetCurrentContext() != nullptr) {
+                    alGetSourcei(sub.sid, AL_SOURCE_STATE, &curState);
+                    alGetSourcei(sub.sid, AL_BUFFERS_PROCESSED, &curProcessed);
+                    ok = true;
+                }
             }
             if(!ok) continue;
             bool shouldFire = false;
@@ -615,6 +624,89 @@ static void EnsureNotificationThreadStartedLocked() {
     std::thread(SourceNotificationPollLoop).detach();
 }
 
+static void HandleOpenALAudioInterruption(BOOL began) {
+    std::lock_guard<std::mutex> ctxLock(gContextMutex);
+    const bool silent = UseSilentSimulatorContext();
+    for(uint32_t token : gActiveContextTokens) {
+        bool valid = false;
+        ALCcontext *context = ContextForToken(token, &valid);
+        if(!valid || !context) continue;
+        if(silent) {
+            SuspendSilentContext(token, began ? true : false);
+        } else if(began) {
+            alcSuspendContext(context);
+        } else {
+            alcProcessContext(context);
+        }
+    }
+}
+
+} // namespace
+
+@interface LC32OpenALInterruptionObserver : NSObject
+- (void)handleInterruption:(NSNotification *)notification;
+@end
+
+@implementation LC32OpenALInterruptionObserver
+- (void)handleInterruption:(NSNotification *)notification {
+    NSDictionary *info = notification.userInfo;
+    if(!info) return;
+    id *typeKeySym = reinterpret_cast<id *>(
+        dlsym(RTLD_DEFAULT, "AVAudioSessionInterruptionTypeKey"));
+    NSString *typeKey = (typeKeySym && *typeKeySym)
+        ? (NSString *)*typeKeySym
+        : @"AVAudioSessionInterruptionTypeKey";
+    id value = info[typeKey];
+    if(![value respondsToSelector:@selector(unsignedIntegerValue)]) return;
+    const NSUInteger type = [value unsignedIntegerValue];
+    // AVAudioSessionInterruptionTypeBegan = 1, Ended = 0
+    if(type == 1) {
+        HandleOpenALAudioInterruption(YES);
+    } else if(type == 0) {
+        if(!UseSilentSimulatorContext()) {
+            Class avClass = NSClassFromString(@"AVAudioSession");
+            SEL sharedSel = sel_registerName("sharedInstance");
+            if(avClass && [avClass respondsToSelector:sharedSel]) {
+                id session = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(
+                    avClass, sharedSel);
+                SEL activeSel = sel_registerName("setActive:error:");
+                if(session && [session respondsToSelector:activeSel]) {
+                    NSError *err = nil;
+                    reinterpret_cast<BOOL (*)(id, SEL, BOOL, NSError **)>(
+                        objc_msgSend)(session, activeSel, YES, &err);
+                }
+            }
+        }
+        HandleOpenALAudioInterruption(NO);
+    }
+}
+@end
+
+namespace {
+static void EnsureOpenALInterruptionObserverInstalled() {
+    std::call_once(gInterruptionObserverOnce, [] {
+        if(!dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", RTLD_LAZY)) {
+            (void)dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
+        }
+        Class avClass = NSClassFromString(@"AVAudioSession");
+        SEL sharedSel = sel_registerName("sharedInstance");
+        if(!avClass || ![avClass respondsToSelector:sharedSel]) return;
+        id session = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(
+            avClass, sharedSel);
+        if(!session) return;
+        static LC32OpenALInterruptionObserver *observer =
+            [[LC32OpenALInterruptionObserver alloc] init];
+        id *nameSym = reinterpret_cast<id *>(
+            dlsym(RTLD_DEFAULT, "AVAudioSessionInterruptionNotification"));
+        NSString *name = (nameSym && *nameSym)
+            ? (NSString *)*nameSym
+            : @"AVAudioSessionInterruptionNotification";
+        [NSNotificationCenter.defaultCenter addObserver:observer
+                                                 selector:@selector(handleInterruption:)
+                                                     name:name
+                                                   object:session];
+    });
+}
 } // namespace
 
 extern "C" __attribute__((visibility("default")))
@@ -967,6 +1059,7 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
             const ALenum format = static_cast<ALenum>(w[1]);
             const ALsizei size = static_cast<ALsizei>(w[3]);
             const ALsizei freq = static_cast<ALsizei>(w[4]);
+            if (size == 0) break; // 0-byte buffer upload / alBufferDataStatic is a no-op.
             size_t byteCount = 0;
             if (!TransferSize<uint8_t>(size, &byteCount)) return 0;
             std::vector<uint8_t> bytes;
@@ -1083,6 +1176,7 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
             break;
 
         case LC32_OPENAL_OP_alcCreateContext: {
+            EnsureOpenALInterruptionObserverInstalled();
             ALCdevice *device = DeviceForToken(w[0], &valid);
             if (!valid || device == nullptr) {
                 w[0] = 0;
@@ -1093,10 +1187,14 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
                 w[0] = 0;
                 break;
             }
+            std::lock_guard<std::mutex> ctxLock(gContextMutex);
             ALCcontext *context = alcCreateContext(
                 device, attributes.empty() ? nullptr : attributes.data());
             w[0] = RegisterHandle(context, HandleKind::Context);
             if (context != nullptr && w[0] == 0) alcDestroyContext(context);
+            if (w[0]) {
+                gActiveContextTokens.push_back(w[0]);
+            }
             if(w[0] && UseSilentSimulatorContext()) {
                 std::lock_guard<std::mutex> lock(gSilentMutex);
                 gSilentContexts[w[0]].device = device;
@@ -1106,6 +1204,7 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
         }
         case LC32_OPENAL_OP_alcMakeContextCurrent: {
             const uint32_t token = w[0];
+            std::lock_guard<std::mutex> ctxLock(gContextMutex);
             ALCcontext *context = ContextForToken(token, &valid);
             if (UseSilentSimulatorContext()) {
                 // Simulator RemoteIO can synchronously time out and abort while
@@ -1120,6 +1219,7 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
             break;
         }
         case LC32_OPENAL_OP_alcProcessContext: {
+            std::lock_guard<std::mutex> ctxLock(gContextMutex);
             ALCcontext *context = ContextForToken(w[0], &valid);
             if(UseSilentSimulatorContext() && valid && context)
                 SuspendSilentContext(w[0], false);
@@ -1128,6 +1228,7 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
             break;
         }
         case LC32_OPENAL_OP_alcSuspendContext: {
+            std::lock_guard<std::mutex> ctxLock(gContextMutex);
             ALCcontext *context = ContextForToken(w[0], &valid);
             if(UseSilentSimulatorContext() && valid && context)
                 SuspendSilentContext(w[0], true);
@@ -1137,9 +1238,14 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
         }
         case LC32_OPENAL_OP_alcDestroyContext: {
             const uint32_t token = w[0];
+            std::lock_guard<std::mutex> ctxLock(gContextMutex);
             ALCcontext *context = ContextForToken(token, &valid);
             if (valid && context != nullptr) {
                 RemoveNotificationsForContext(token);
+                gActiveContextTokens.erase(
+                    std::remove(gActiveContextTokens.begin(),
+                                gActiveContextTokens.end(), token),
+                    gActiveContextTokens.end());
                 if(UseSilentSimulatorContext()) {
                     std::lock_guard<std::mutex> lock(gSilentMutex);
                     gSilentContexts.erase(token);
