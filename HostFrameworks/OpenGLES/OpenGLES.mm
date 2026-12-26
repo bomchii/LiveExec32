@@ -1,5 +1,6 @@
 #define GLES_SILENCE_DEPRECATION 1
 
+#import <CoreGraphics/CoreGraphics.h>
 #import <OpenGLES/EAGL.h>
 #import <OpenGLES/ES1/gl.h>
 #import <OpenGLES/ES1/glext.h>
@@ -10,7 +11,12 @@
 #import <QuartzCore/CAEAGLLayer.h>
 #import <QuartzCore/CATransaction.h>
 #import <objc/runtime.h>
+#include <climits>
+#include <dirent.h>
+#include <dlfcn.h>
 #include <pthread.h>
+#include <strings.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -29,6 +35,8 @@
 #include <vector>
 
 #include "bridge.h"
+#include "dynarmic.h"
+#include "host_selector_hooks.h"
 #include "lc32_profile.h"
 #include "../../GuestFrameworks/OpenGLES/LC32OpenGLESBridge.h"
 
@@ -11826,5 +11834,291 @@ static uint32_t DispatchOpenGLESBody(uint32_t opcode,
 #undef I
 #undef F
 }
+
+namespace {
+
+NSString *GLKLookupCaseInsensitiveEntry(NSString *directoryPath,
+                                        NSString *targetName) {
+    if(!directoryPath.length || !targetName.length) return nil;
+    DIR *dir = opendir(directoryPath.fileSystemRepresentation);
+    if(!dir) return nil;
+    const char *targetUTF8 = targetName.UTF8String;
+    NSString *matched = nil;
+    while(struct dirent *entry = readdir(dir)) {
+        if(entry->d_name[0] == '\0') continue;
+        if(strcasecmp(entry->d_name, targetUTF8) == 0) {
+            matched = [NSString stringWithUTF8String:entry->d_name];
+            break;
+        }
+    }
+    closedir(dir);
+    return matched;
+}
+
+NSString *GLKResolveCaseInsensitivePath(NSString *path) {
+    if(!path.length) return nil;
+    if(access(path.fileSystemRepresentation, F_OK) == 0) return path;
+    NSString *parent = [path stringByDeletingLastPathComponent];
+    NSString *last = [path lastPathComponent];
+    if(!parent.length || !last.length || [parent isEqualToString:path]) {
+        return nil;
+    }
+    NSString *resolvedParent = parent;
+    if(access(parent.fileSystemRepresentation, F_OK) != 0) {
+        resolvedParent = GLKResolveCaseInsensitivePath(parent);
+        if(!resolvedParent) return nil;
+    }
+    NSString *matched = GLKLookupCaseInsensitiveEntry(resolvedParent, last);
+    return matched
+        ? [resolvedParent stringByAppendingPathComponent:matched]
+        : nil;
+}
+
+NSString *GLKTranslateGuestPath(NSString *path) {
+    if(!path.length) return path;
+    NSString *translated = path;
+    if(sharedHandle.fs) {
+        const char *raw = path.fileSystemRepresentation;
+        if(raw && raw[0] == '/') {
+            char buffer[PATH_MAX] = {};
+            if(sharedHandle.fs->pathGuestToHost(raw, buffer) &&
+               buffer[0] == '/' && strcmp(raw, buffer) != 0) {
+                translated = [NSString stringWithUTF8String:buffer];
+            } else {
+                std::string candidate;
+                const char *alt = nullptr;
+                if(strncmp(raw, "/var/", 5) == 0) {
+                    candidate = std::string("/private") + raw;
+                    alt = candidate.c_str();
+                } else if(strncmp(raw, "/private/var/", 13) == 0) {
+                    candidate = raw + 8;
+                    alt = candidate.c_str();
+                }
+                if(alt && sharedHandle.fs->pathGuestToHost(alt, buffer) &&
+                   buffer[0] == '/' && strcmp(alt, buffer) != 0) {
+                    translated = [NSString stringWithUTF8String:buffer];
+                } else if(alt && access(raw, F_OK) != 0 &&
+                          access(alt, F_OK) == 0) {
+                    translated = [NSString stringWithUTF8String:alt];
+                }
+            }
+        }
+    }
+    NSString *resolved = GLKResolveCaseInsensitivePath(translated);
+    return resolved ?: translated;
+}
+
+void ReleaseDecodedPvrtcVector(void *info, const void *, size_t) {
+    delete static_cast<std::vector<uint8_t> *>(info);
+}
+
+bool TryParsePvrtc1Header(const uint8_t *bytes, size_t size,
+                          GLsizei &widthOut, GLsizei &heightOut,
+                          bool &is2bppOut, bool &hasAlphaOut,
+                          const uint8_t *&pixelDataOut,
+                          size_t &pixelBytesOut) {
+    if(!bytes || size < 52) return false;
+    // PVRv3 magic at offset 0: 0x03525650 ("PVR\x03" LE)
+    const uint32_t v3Magic = ReadLE32(bytes);
+    if(v3Magic == 0x03525650u) {
+        const uint32_t fmtLo = ReadLE32(bytes + 8);
+        const uint32_t fmtHi = ReadLE32(bytes + 12);
+        if(fmtHi != 0) return false;
+        switch(fmtLo) {
+            case 0: is2bppOut = true; hasAlphaOut = false; break;
+            case 1: is2bppOut = true; hasAlphaOut = true; break;
+            case 2: is2bppOut = false; hasAlphaOut = false; break;
+            case 3: is2bppOut = false; hasAlphaOut = true; break;
+            default: return false;
+        }
+        const uint32_t height = ReadLE32(bytes + 24);
+        const uint32_t width = ReadLE32(bytes + 28);
+        const uint32_t metaSize = ReadLE32(bytes + 48);
+        if(!width || !height || width > 16384u || height > 16384u) {
+            return false;
+        }
+        if(metaSize > size - 52u) return false;
+        const size_t offset = 52u + metaSize;
+        widthOut = static_cast<GLsizei>(width);
+        heightOut = static_cast<GLsizei>(height);
+        pixelDataOut = bytes + offset;
+        pixelBytesOut = size - offset;
+        return true;
+    }
+    // PVRv2 magic at offset 44: "PVR!" (0x21525650 LE)
+    const uint32_t v2HeaderLen = ReadLE32(bytes);
+    const uint32_t v2Magic = ReadLE32(bytes + 44);
+    if(v2Magic == 0x21525650u && v2HeaderLen >= 52u && v2HeaderLen <= size) {
+        const uint32_t height = ReadLE32(bytes + 4);
+        const uint32_t width = ReadLE32(bytes + 8);
+        const uint32_t flags = ReadLE32(bytes + 16);
+        const uint32_t bitmaskAlpha = ReadLE32(bytes + 36);
+        const uint32_t pixelFormat = flags & 0xFFu;
+        if(pixelFormat == 24u) {
+            is2bppOut = true;
+        } else if(pixelFormat == 25u) {
+            is2bppOut = false;
+        } else {
+            return false;
+        }
+        if(!width || !height || width > 16384u || height > 16384u) {
+            return false;
+        }
+        widthOut = static_cast<GLsizei>(width);
+        heightOut = static_cast<GLsizei>(height);
+        hasAlphaOut = (bitmaskAlpha != 0);
+        pixelDataOut = bytes + v2HeaderLen;
+        pixelBytesOut = size - v2HeaderLen;
+        return true;
+    }
+    return false;
+}
+
+CGImageRef CreateCGImageFromPvrtcData(NSData *data) {
+    if(!data || data.length < 52) return nullptr;
+    GLsizei width = 0;
+    GLsizei height = 0;
+    bool is2bpp = false;
+    bool hasAlpha = false;
+    const uint8_t *pixels = nullptr;
+    size_t pixelBytes = 0;
+    if(!TryParsePvrtc1Header(static_cast<const uint8_t *>(data.bytes),
+            data.length, width, height, is2bpp, hasAlpha,
+            pixels, pixelBytes)) {
+        return nullptr;
+    }
+    auto *rgba = new (std::nothrow) std::vector<uint8_t>();
+    if(!rgba) return nullptr;
+    if(!DecodePvrtc1ToRGBA8(pixels, pixelBytes, width, height,
+            is2bpp, hasAlpha, *rgba) || rgba->empty()) {
+        delete rgba;
+        return nullptr;
+    }
+    const size_t byteCount = rgba->size();
+    const size_t bytesPerRow = static_cast<size_t>(width) * 4u;
+    CGDataProviderRef provider = CGDataProviderCreateWithData(
+        rgba, rgba->data(), byteCount, ReleaseDecodedPvrtcVector);
+    if(!provider) {
+        delete rgba;
+        return nullptr;
+    }
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+    const CGBitmapInfo bitmapInfo = static_cast<CGBitmapInfo>(
+        (hasAlpha ? kCGImageAlphaLast : kCGImageAlphaNoneSkipLast) |
+        kCGBitmapByteOrderDefault);
+    CGImageRef image = colorSpace
+        ? CGImageCreate(static_cast<size_t>(width),
+                        static_cast<size_t>(height),
+                        8, 32, bytesPerRow, colorSpace, bitmapInfo,
+                        provider, nullptr, false, kCGRenderingIntentDefault)
+        : nullptr;
+    if(colorSpace) CGColorSpaceRelease(colorSpace);
+    CGDataProviderRelease(provider);
+    return image;
+}
+
+id InvokeGLKTextureWithCGImage(id target, CGImageRef image,
+                               NSDictionary *options, NSError **outError) {
+    SEL cgSel = sel_registerName("textureWithCGImage:options:error:");
+    using CGImageIMP = id (*)(id, SEL, CGImageRef, NSDictionary *, NSError **);
+    if([target respondsToSelector:cgSel]) {
+        return ((CGImageIMP)LC32NativeHostMethod(target, cgSel))(
+            target, cgSel, image, options, outError);
+    }
+    Class cls = object_isClass(target) ? (Class)target : object_getClass(target);
+    if(cls && !object_isClass(target)) cls = [target class];
+    if(cls && [cls respondsToSelector:cgSel]) {
+        return ((CGImageIMP)LC32NativeHostMethod(cls, cgSel))(
+            cls, cgSel, image, options, outError);
+    }
+    return nil;
+}
+
+id GLKTextureWithContentsOfDataHook(id self, SEL _cmd, NSData *data,
+                                    NSDictionary *options, NSError **outError) {
+    if(data && !ContextSupportsPVRTC()) {
+        CGImageRef decoded = CreateCGImageFromPvrtcData(data);
+        if(decoded) {
+            id result = InvokeGLKTextureWithCGImage(
+                self, decoded, options, outError);
+            CGImageRelease(decoded);
+            return result;
+        }
+    }
+    using DataIMP = id (*)(id, SEL, NSData *, NSDictionary *, NSError **);
+    return ((DataIMP)LC32NativeHostMethod(self, _cmd))(
+        self, _cmd, data, options, outError);
+}
+
+id GLKTextureWithContentsOfFileHook(id self, SEL _cmd, NSString *path,
+                                    NSDictionary *options, NSError **outError) {
+    NSString *resolved = GLKTranslateGuestPath(path);
+    if(resolved.length && !ContextSupportsPVRTC()) {
+        NSData *fileData = [NSData dataWithContentsOfFile:resolved];
+        if(fileData) {
+            CGImageRef decoded = CreateCGImageFromPvrtcData(fileData);
+            if(decoded) {
+                id result = InvokeGLKTextureWithCGImage(
+                    self, decoded, options, outError);
+                CGImageRelease(decoded);
+                return result;
+            }
+        }
+    }
+    using FileIMP = id (*)(id, SEL, NSString *, NSDictionary *, NSError **);
+    return ((FileIMP)LC32NativeHostMethod(self, _cmd))(
+        self, _cmd, resolved, options, outError);
+}
+
+id GLKCubeMapWithContentsOfFileHook(id self, SEL _cmd, NSString *path,
+                                    NSDictionary *options, NSError **outError) {
+    NSString *resolved = GLKTranslateGuestPath(path);
+    using FileIMP = id (*)(id, SEL, NSString *, NSDictionary *, NSError **);
+    return ((FileIMP)LC32NativeHostMethod(self, _cmd))(
+        self, _cmd, resolved, options, outError);
+}
+
+} // namespace
+
+@interface LC32GLKTextureLoaderHooks : NSObject
+@end
+
+@implementation LC32GLKTextureLoaderHooks
++ (void)load {
+    (void)dlopen("/System/Library/Frameworks/GLKit.framework/GLKit", RTLD_LAZY);
+    Class glkClass = NSClassFromString(@"GLKTextureLoader");
+    if(!glkClass) return;
+    struct HookSpec {
+        const char *origName;
+        const char *replName;
+        IMP imp;
+        const char *types;
+    };
+    const HookSpec specs[] = {
+        {"textureWithContentsOfFile:options:error:",
+         "lc32_textureWithContentsOfFile:options:error:",
+         reinterpret_cast<IMP>(GLKTextureWithContentsOfFileHook), "@@:@@^@"},
+        {"textureWithContentsOfData:options:error:",
+         "lc32_textureWithContentsOfData:options:error:",
+         reinterpret_cast<IMP>(GLKTextureWithContentsOfDataHook), "@@:@@^@"},
+        {"cubeMapWithContentsOfFile:options:error:",
+         "lc32_cubeMapWithContentsOfFile:options:error:",
+         reinterpret_cast<IMP>(GLKCubeMapWithContentsOfFileHook), "@@:@@^@"},
+    };
+    Class metaClass = object_getClass(glkClass);
+    for(const HookSpec &spec : specs) {
+        SEL orig = sel_registerName(spec.origName);
+        SEL repl = sel_registerName(spec.replName);
+        if(metaClass && class_getInstanceMethod(metaClass, orig)) {
+            class_addMethod(metaClass, repl, spec.imp, spec.types);
+            LC32RegisterHostSelectorHook(metaClass, orig, {repl, nullptr});
+        }
+        if(class_getInstanceMethod(glkClass, orig)) {
+            class_addMethod(glkClass, repl, spec.imp, spec.types);
+            LC32RegisterHostSelectorHook(glkClass, orig, {repl, nullptr});
+        }
+    }
+}
+@end
 
 #pragma clang diagnostic pop

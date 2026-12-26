@@ -7051,20 +7051,24 @@ int guest_accept(int syscall_number, int socket,
     if (workqueue_may_block) {
         NativeGuestWorkqueueHostBlockEnter();
     }
-    const int accepted = debugger_aware_host_wait(
-        [&] {
-            return syscallRetCarry(
-                NativeGuestThreadsEnabled()
-                    ? SYS_accept : syscall_number,
-                socket,
-                wants_address
-                    ? reinterpret_cast<sockaddr *>(
-                        host_address.data())
-                    : nullptr,
-                wants_address ? &host_address_len : nullptr,
-                0, 0, 0, 0);
-        },
-        return_with_carry_direct(EINTR, true));
+    int accepted;
+    {
+        GuestVmEpochParkGuard parkGuard;
+        accepted = debugger_aware_host_wait(
+            [&] {
+                return syscallRetCarry(
+                    NativeGuestThreadsEnabled()
+                        ? SYS_accept : syscall_number,
+                    socket,
+                    wants_address
+                        ? reinterpret_cast<sockaddr *>(
+                            host_address.data())
+                        : nullptr,
+                    wants_address ? &host_address_len : nullptr,
+                    0, 0, 0, 0);
+            },
+            return_with_carry_direct(EINTR, true));
+    }
     if (workqueue_may_block) {
         NativeGuestWorkqueueHostBlockExit();
     }
@@ -7114,20 +7118,27 @@ ssize_t guest_recvfrom(int syscall_number, int socket,
     const size_t host_from_capacity = host_from.size();
     socklen_t host_from_len = host_from.size();
 
-    const auto receive = [&](int receive_flags) {
-        return debugger_aware_host_wait(
-            [&] {
-                return static_cast<ssize_t>(
-                    syscallRetCarry(
-                        syscall_number, socket, host_buffer,
-                        length, receive_flags,
-                        reinterpret_cast<sockaddr *>(
-                            host_from.data()),
-                        &host_from_len,
-                        0));
-            },
-            static_cast<ssize_t>(
-                return_with_carry_direct(EINTR, true)));
+    const auto receive = [&](int receive_flags) -> ssize_t {
+        const auto wait_call = [&] {
+            return debugger_aware_host_wait(
+                [&] {
+                    return static_cast<ssize_t>(
+                        syscallRetCarry(
+                            syscall_number, socket, host_buffer,
+                            length, receive_flags,
+                            reinterpret_cast<sockaddr *>(
+                                host_from.data()),
+                            &host_from_len,
+                            0));
+                },
+                static_cast<ssize_t>(
+                    return_with_carry_direct(EINTR, true)));
+        };
+        if ((receive_flags & MSG_DONTWAIT) == 0) {
+            GuestVmEpochParkGuard parkGuard;
+            return wait_call();
+        }
+        return wait_call();
     };
 
     bool can_probe_without_blocking =
@@ -7365,17 +7376,21 @@ int guest_connect(int NR, int socket, u32 guest_address,
     if (workqueue_may_block) {
         NativeGuestWorkqueueHostBlockEnter();
     }
-    const int result = debugger_aware_host_wait(
-        [&] {
-            return syscallRetCarry(
-                NativeGuestThreadsEnabled()
-                    ? SYS_connect : NR,
-                socket,
-                reinterpret_cast<const sockaddr *>(
-                    host_address.data()),
-                address_len, 0, 0, 0, 0);
-        },
-        return_with_carry_direct(EINTR, true));
+    int result;
+    {
+        GuestVmEpochParkGuard parkGuard;
+        result = debugger_aware_host_wait(
+            [&] {
+                return syscallRetCarry(
+                    NativeGuestThreadsEnabled()
+                        ? SYS_connect : NR,
+                    socket,
+                    reinterpret_cast<const sockaddr *>(
+                        host_address.data()),
+                    address_len, 0, 0, 0, 0);
+            },
+            return_with_carry_direct(EINTR, true));
+    }
     if (workqueue_may_block) {
         NativeGuestWorkqueueHostBlockExit();
     }
@@ -8030,9 +8045,17 @@ int guest_select(int NR, int descriptor_count,
     if (workqueue_may_block) {
         NativeGuestWorkqueueHostBlockEnter();
     }
-    const int result = debugger_aware_host_wait(
-        [&] { return invoke_host(nullptr); },
-        return_with_carry_direct(EINTR, true));
+    int result;
+    if (potentially_blocking) {
+        GuestVmEpochParkGuard parkGuard;
+        result = debugger_aware_host_wait(
+            [&] { return invoke_host(nullptr); },
+            return_with_carry_direct(EINTR, true));
+    } else {
+        result = debugger_aware_host_wait(
+            [&] { return invoke_host(nullptr); },
+            return_with_carry_direct(EINTR, true));
+    }
     if (workqueue_may_block) {
         NativeGuestWorkqueueHostBlockExit();
     }

@@ -153,6 +153,17 @@ static NSArray<NSString *> *LC32LegacyFontFallbacks(NSString *name) {
     Class cls = object_getClass(self);
     swizzle(cls, @selector(fontWithName:size:),
         @selector(lc32_fontWithName:size:));
+    // Clean-room 3-tier SDK line-metric compatibility:
+    //   < 7.0:  ceil(ascender) + ceil(-descender) + ceil(leading) for both
+    //           -lineHeight and -leading
+    //   7.0-8.x: CoreText/host -lineHeight for -leading as well
+    //   9.0+:   keep host values untouched
+    if(!dyld_program_sdk_at_least({PLATFORM_IOS, 0x00070000})) {
+        swizzle(self, @selector(lineHeight), @selector(lc32_pre7LineHeight));
+        swizzle(self, @selector(leading), @selector(lc32_pre7Leading));
+    } else if(!dyld_program_sdk_at_least({PLATFORM_IOS, 0x00090000})) {
+        swizzle(self, @selector(leading), @selector(lc32_ios78Leading));
+    }
     if(dyld_program_sdk_at_least({PLATFORM_IOS, 0x000b0000})) return;
 
     /* Modern CoreText's pre-iOS-11 text-style table can produce nonfinite line
@@ -170,6 +181,31 @@ static NSArray<NSString *> *LC32LegacyFontFallbacks(NSString *name) {
         @selector(lc32_preferredFontForTextStyle:maximumContentSizeCategory:compatibleWithTraitCollection:));
     swizzle(cls, @selector(_preferredFontForTextStyle:design:weight:symbolicTraits:maximumContentSizeCategory:compatibleWithTraitCollection:pointSize:pointSizeForScaling:),
         @selector(lc32_preferredFontForTextStyle:design:weight:symbolicTraits:maximumContentSizeCategory:compatibleWithTraitCollection:pointSize:pointSizeForScaling:));
+}
+
+- (CGFloat)lc32_pre7LineHeight {
+    const CGFloat ascender = self.ascender;
+    const CGFloat descender = self.descender;
+    const CGFloat origLeading = [self lc32_pre7Leading];
+    if(std::isfinite(ascender) && std::isfinite(descender) && std::isfinite(origLeading)) {
+        return std::ceil(ascender) + std::ceil(-descender) + std::ceil(origLeading);
+    }
+    return [self lc32_pre7LineHeight];
+}
+
+- (CGFloat)lc32_pre7Leading {
+    const CGFloat ascender = self.ascender;
+    const CGFloat descender = self.descender;
+    const CGFloat origLeading = [self lc32_pre7Leading];
+    if(std::isfinite(ascender) && std::isfinite(descender) && std::isfinite(origLeading)) {
+        return std::ceil(ascender) + std::ceil(-descender) + std::ceil(origLeading);
+    }
+    return origLeading;
+}
+
+- (CGFloat)lc32_ios78Leading {
+    const CGFloat lh = self.lineHeight;
+    return std::isfinite(lh) ? lh : [self lc32_ios78Leading];
 }
 
 + (UIFont *)lc32_fontWithName:(NSString *)fontName size:(CGFloat)fontSize {

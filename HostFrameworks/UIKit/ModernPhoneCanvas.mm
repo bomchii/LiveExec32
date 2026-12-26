@@ -97,6 +97,9 @@ void ApplyLetterboxTransformToWindow(UIWindow *window, CGSize portraitCanvas) {
             LC32NativeSetViewCenter(
                 window, CGPointMake(CGRectGetMidX(sceneBounds),
                                     CGRectGetMidY(sceneBounds)));
+            // No-op bounds assignment clears UIKit's private _isSceneSized
+            // flag after placing a transformed guest window.
+            window.bounds = window.bounds;
         }];
     } @finally {
         window.autoresizesSubviews = prevAutoresize;

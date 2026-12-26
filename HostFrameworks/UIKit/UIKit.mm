@@ -42,6 +42,9 @@ typedef NS_ENUM(NSUInteger, LC32LegacyIPadGeometryMode) {
     LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas,
 };
 
+@interface LC32LegacyCanvasView : UIView
+@end
+
 @interface LC32LegacyIPadContainerController : UIViewController {
 @private
     UIViewController *_guestContentController;
@@ -51,6 +54,7 @@ typedef NS_ENUM(NSUInteger, LC32LegacyIPadGeometryMode) {
     LC32LegacyIPadGeometryMode _geometryMode;
     BOOL _fittingGuestContent;
     BOOL _guestLayoutPending;
+    BOOL _updatingGuestContent;
     NSUInteger _guestContentGeneration;
 }
 @property(nonatomic, readonly) UIViewController *guestContentController;
@@ -63,6 +67,12 @@ typedef NS_ENUM(NSUInteger, LC32LegacyIPadGeometryMode) {
 - (void)fitGuestContentForViewport:(CGRect)viewport
                    hostOrientation:(UIInterfaceOrientation)orientation;
 - (void)scheduleGuestLayout;
+- (UIView *)guestCanvasView;
+- (BOOL)isGuestContentView:(UIView *)view;
+- (BOOL)guestRootFrameFromNativeFrame:(CGRect)frame
+                             outFrame:(CGRect *)outFrame;
+- (void)canvasView:(UIView *)canvasView willRemoveSubview:(UIView *)subview;
+- (BOOL)restoreGuestContentView:(UIView *)view;
 @end
 
 /*
@@ -1678,6 +1688,9 @@ void LC32FitRootlessWindowPlacement(UIWindow *window, CALayer *layer) {
     if(!CGPointEqualToPoint(center, targetCenter)) {
         LC32NativeSetViewCenter(window, targetCenter);
     }
+    // No-op bounds assignment clears UIKit's private _isSceneSized flag
+    // after placing a transformed guest window (native IMP avoids guest hooks).
+    LC32NativeSetViewBounds(window, LC32NativeViewBounds(window));
     [CATransaction commit];
 }
 
@@ -2577,6 +2590,29 @@ void LC32ApplyLegacyWindowPolicy(UIWindow *window) {
         geometryOrientations = requestedMask;
     }
     if(LC32MaskForInterfaceOrientation(current) & geometryOrientations) {
+        if((currentMask & UIInterfaceOrientationMaskPortrait) &&
+                [rootController isKindOfClass:
+                    LC32LegacyWindowRootController.class]) {
+            /* If the synthetic root was attached before joining a portrait
+             * scene, UIKit may have left _windowInterfaceOrientation landscape
+             * inside the portrait scene (Spore Origins, 31c3fd7). Sync back. */
+            static SEL getOrientation =
+                sel_registerName("_windowInterfaceOrientation");
+            static SEL updateOrientation =
+                sel_registerName("_updateToInterfaceOrientation:duration:force:");
+            if([window respondsToSelector:getOrientation] &&
+                    [window respondsToSelector:updateOrientation]) {
+                const UIInterfaceOrientation windowOrientation =
+                    ((UIInterfaceOrientation (*)(id, SEL))objc_msgSend)(
+                        window, getOrientation);
+                if(UIInterfaceOrientationIsLandscape(windowOrientation)) {
+                    ((void (*)(id, SEL, UIInterfaceOrientation,
+                        NSTimeInterval, BOOL))objc_msgSend)(
+                            window, updateOrientation,
+                            UIInterfaceOrientationPortrait, 0, NO);
+                }
+            }
+        }
         return;
     }
 
@@ -3092,7 +3128,11 @@ extern "C" bool LC32UIKitSDK8GuestLaunchesLandscape(void) {
     const int rootState =
         LC32SDK8RootLandscapeOnlyState.load(std::memory_order_relaxed);
     if(rootState >= 0) return rootState == 1;
-    return false;
+    // Before any root controller is installed, fall back to the Info.plist
+    // launch orientation (kingfisher5656/liveexec32 16b3487, Terraria).
+    static const bool bundleLaunchesLandscape =
+        LC32BundleLaunchesLandscape(NSBundle.mainBundle);
+    return bundleLaunchesLandscape;
 }
 
 extern "C" u32 LC32UIKitLegacyIPadCanvasEnabled(void) {
@@ -3244,6 +3284,28 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
 
 @end
 
+static UIViewController *LC32NativeParentViewController(
+        UIViewController *controller) {
+    if(!controller) return nil;
+    using ParentGetter = UIViewController *(*)(id, SEL);
+    static ParentGetter nativeParent = reinterpret_cast<ParentGetter>(
+        class_getMethodImplementation(
+            UIViewController.class, @selector(parentViewController)));
+    return nativeParent(controller, @selector(parentViewController));
+}
+
+@implementation LC32LegacyCanvasView
+- (void)willRemoveSubview:(UIView *)subview {
+    [super willRemoveSubview:subview];
+    UIResponder *responder = LC32NativeViewSuperview(self).nextResponder;
+    if([responder isKindOfClass:LC32LegacyIPadContainerController.class]) {
+        [(LC32LegacyIPadContainerController *)responder
+            canvasView:self willRemoveSubview:subview];
+    }
+    LC32MaybeReleaseAdoptedMovieRoot(LC32NativeViewWindow(self), subview);
+}
+@end
+
 @implementation LC32LegacyIPadContainerController
 
 @synthesize guestContentController = _guestContentController;
@@ -3263,6 +3325,14 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
     return self;
 }
 
+- (void)dealloc {
+#if !__has_feature(objc_arc)
+    [_guestContentView release];
+    [_guestContentController release];
+    [super dealloc];
+#endif
+}
+
 - (void)loadView {
     UIView *view = [[UIView alloc] initWithFrame:CGRectZero];
     view.backgroundColor = UIColor.blackColor;
@@ -3276,7 +3346,7 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
      * and also lets UIKit rewrite the guest EAGL view transform during modern
      * rotation. UIView hit testing automatically applies the inverse wrapper
      * transform before delivering touches to the guest hierarchy. */
-    UIView *canvas = [[UIView alloc] initWithFrame:CGRectZero];
+    UIView *canvas = [[LC32LegacyCanvasView alloc] initWithFrame:CGRectZero];
     canvas.backgroundColor = UIColor.clearColor;
     canvas.clipsToBounds = YES;
     canvas.autoresizingMask = UIViewAutoresizingNone;
@@ -3286,6 +3356,110 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
     [canvas release];
     [view release];
 #endif
+}
+
+- (UIView *)guestCanvasView {
+    return _canvasView;
+}
+
+- (BOOL)isGuestContentView:(UIView *)view {
+    return view && view == _guestContentView;
+}
+
+/* Inverse portrait-window frame for guest reads of a fixed landscape phone
+ * canvas (mode 3) root view's -frame (kingfisher5656/liveexec32 79b51db,
+ * Need for Speed Most Wanted). */
+- (BOOL)guestRootFrameFromNativeFrame:(CGRect)frame
+                             outFrame:(CGRect *)outFrame {
+    UIView *contentView = _guestContentView;
+    if(!outFrame || !contentView || !_canvasView ||
+            _geometryMode !=
+                LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas ||
+            !LC32GuestUsesFixedLandscapePhoneCanvas() ||
+            !isfinite(frame.origin.x) || !isfinite(frame.origin.y) ||
+            !isfinite(frame.size.width) || !isfinite(frame.size.height) ||
+            !(frame.size.height > 0) ||
+            !(frame.size.width > frame.size.height)) {
+        return NO;
+    }
+    const CGFloat canonicalLong = MAX(_canonicalGuestBounds.size.width,
+                                      _canonicalGuestBounds.size.height);
+    const CGFloat canonicalShort = MIN(_canonicalGuestBounds.size.width,
+                                       _canonicalGuestBounds.size.height);
+    const CGFloat longEdge = canonicalLong > 0 ? canonicalLong : 480;
+    const CGFloat shortEdge = canonicalShort > 0 ? canonicalShort : 320;
+    if(frame.size.width > longEdge + 0.5 ||
+            frame.size.height > shortEdge + 0.5) {
+        return NO;
+    }
+    const CGPoint landscapeCenter = CGPointMake(
+        CGRectGetMidX(frame), CGRectGetMidY(frame));
+    const bool landscapeLeft =
+        self.interfaceOrientation == UIInterfaceOrientationLandscapeLeft;
+    const CGPoint portraitCenter = landscapeLeft
+        ? CGPointMake(landscapeCenter.y, longEdge - landscapeCenter.x)
+        : CGPointMake(shortEdge - landscapeCenter.y, landscapeCenter.x);
+    const CGFloat portraitWidth = frame.size.height;
+    const CGFloat portraitHeight = frame.size.width;
+    *outFrame = CGRectMake(
+        portraitCenter.x - portraitWidth * 0.5,
+        portraitCenter.y - portraitHeight * 0.5,
+        portraitWidth, portraitHeight);
+    return YES;
+}
+
+- (void)canvasView:(UIView *)canvasView willRemoveSubview:(UIView *)subview {
+    /* Detach the guest root controller from childViewControllers when its
+     * view leaves _canvasView (Dead Space reparenting BurstlyViewController's
+     * view into ViewGLES; kingfisher5656/liveexec32 9b42361). */
+    if(_updatingGuestContent || !canvasView || canvasView != _canvasView ||
+            !subview || subview != _guestContentView) {
+        return;
+    }
+    UIViewController *controller = _guestContentController;
+    if(!controller || LC32NativeParentViewController(controller) != self) {
+        return;
+    }
+    static SEL allowsWeak = sel_registerName("allowsWeakReference");
+    if(!((BOOL (*)(id, SEL))objc_msgSend)(self, allowsWeak) ||
+            !((BOOL (*)(id, SEL))objc_msgSend)(controller, allowsWeak)) {
+        return;
+    }
+#if !__has_feature(objc_arc)
+    [controller retain];
+#endif
+    [controller willMoveToParentViewController:nil];
+    if(LC32NativeParentViewController(controller) == self) {
+        [controller removeFromParentViewController];
+    }
+    fprintf(stderr, "LC32: detached canvas root %s from container after its "
+        "view left the canvas\n", object_getClassName(controller));
+#if !__has_feature(objc_arc)
+    [controller release];
+#endif
+}
+
+- (BOOL)restoreGuestContentView:(UIView *)view {
+    UIView *canvasView = _canvasView;
+    if(!view || !canvasView || view != _guestContentView) return NO;
+    if(LC32NativeViewSuperview(view) == canvasView) {
+        [canvasView bringSubviewToFront:view];
+        return YES;
+    }
+    UIViewController *controller = _guestContentController;
+    UIViewController *parent = LC32NativeParentViewController(controller);
+    if(parent && parent != self) return NO;
+    if(controller && parent != self) {
+        [self addChildViewController:controller];
+        [canvasView addSubview:view];
+        [controller didMoveToParentViewController:self];
+    } else {
+        [canvasView addSubview:view];
+    }
+    [self fitGuestContentForViewport:self.view.bounds
+        hostOrientation:UIInterfaceOrientationUnknown];
+    [self scheduleGuestLayout];
+    return YES;
 }
 
 - (void)setGuestContentController:(UIViewController *)controller
@@ -3299,15 +3473,29 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
         return;
     }
 
-    ++_guestContentGeneration;
+    const NSUInteger generation = ++_guestContentGeneration;
     _guestLayoutPending = NO;
+    const BOOL previousUpdating = _updatingGuestContent;
+    _updatingGuestContent = YES;
     UIViewController *oldController = _guestContentController;
     UIView *oldView = _guestContentView;
-    if(oldController) [oldController willMoveToParentViewController:nil];
-    [oldView removeFromSuperview];
-    [oldController removeFromParentViewController];
     _guestContentController = nil;
     _guestContentView = nil;
+    if(oldController && LC32NativeParentViewController(oldController) == self) {
+        [oldController willMoveToParentViewController:nil];
+    }
+    if(oldView && LC32NativeViewSuperview(oldView) == _canvasView) {
+        [oldView removeFromSuperview];
+    }
+    if(oldController && LC32NativeParentViewController(oldController) == self) {
+        [oldController removeFromParentViewController];
+    }
+#if !__has_feature(objc_arc)
+    [oldView release];
+    [oldController release];
+#endif
+    _updatingGuestContent = previousUpdating;
+    if(generation != _guestContentGeneration) return;
     _canonicalGuestBounds = CGRectZero;
     _geometryMode = mode;
 
@@ -3320,8 +3508,11 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
     /* The guest rootViewController accessor unwraps this native container.
      * Publish the controller before forcing -view so loadView/viewDidLoad can
      * observe the root that the guest just assigned. */
-    const NSUInteger generation = _guestContentGeneration;
+#if !__has_feature(objc_arc)
+    _guestContentController = [controller retain];
+#else
     _guestContentController = controller;
+#endif
     UIView *contentView = controller.view;
     if(generation != _guestContentGeneration ||
             controller != _guestContentController) {
@@ -3393,7 +3584,11 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
         canonicalBounds = CGRectMake(0, 0, 768, 1024);
     }
 
+#if !__has_feature(objc_arc)
+    _guestContentView = [contentView retain];
+#else
     _guestContentView = contentView;
+#endif
     _canonicalGuestBounds = canonicalBounds;
     [self addChildViewController:controller];
     [_canvasView addSubview:contentView];
@@ -3537,7 +3732,9 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
         const CGRect desiredContentBounds = CGRectMake(
             canonicalBounds.origin.x, canonicalBounds.origin.y,
             logicalSize.width, logicalSize.height);
-        const BOOL contentBoundsChanged = !CGRectEqualToRect(
+        const BOOL contentInCanvas =
+            LC32NativeViewSuperview(contentView) == canvasView;
+        const BOOL contentBoundsChanged = contentInCanvas && !CGRectEqualToRect(
             LC32NativeViewBounds(contentView), desiredContentBounds);
 
         canvasView.transform = CGAffineTransformIdentity;
@@ -3551,13 +3748,15 @@ extern "C" bool LC32UIKitGetViewDuringGuestLoad(
         /* Use UIView's native implementations so a mirrored guest subclass
          * cannot turn a host geometry callback into a nested guest call. Keep
          * any application-authored transform on the content view itself. */
-        LC32NativeSetViewBounds(contentView, desiredContentBounds);
-        LC32NativeSetViewCenter(contentView, CGPointMake(
-            logicalSize.width * 0.5, logicalSize.height * 0.5));
-        LC32NativeSetViewAutoresizingMask(contentView, UIViewAutoresizingNone);
-        if(contentBoundsChanged) {
-            LC32NativeSetViewNeedsLayout(contentView);
-            [self scheduleGuestLayout];
+        if(contentInCanvas) {
+            LC32NativeSetViewBounds(contentView, desiredContentBounds);
+            LC32NativeSetViewCenter(contentView, CGPointMake(
+                logicalSize.width * 0.5, logicalSize.height * 0.5));
+            LC32NativeSetViewAutoresizingMask(contentView, UIViewAutoresizingNone);
+            if(contentBoundsChanged) {
+                LC32NativeSetViewNeedsLayout(contentView);
+                [self scheduleGuestLayout];
+            }
         }
     }
     _fittingGuestContent = NO;
@@ -4885,3 +5084,49 @@ void LC32_UIKit_SetWindowRootViewController(
 }
 
 __END_DECLS
+
+static LC32LegacyIPadContainerController *LC32LegacyContainerForCanvasChild(
+        UIView *view) {
+    UIView *canvas = LC32NativeViewSuperview(view);
+    if(![canvas isKindOfClass:LC32LegacyCanvasView.class]) return nil;
+    LC32LegacyIPadContainerController *container =
+        LC32LegacyContainerForWindow(LC32NativeViewWindow(view));
+    if(!container) {
+        UIResponder *responder = LC32NativeViewSuperview(canvas).nextResponder;
+        if([responder isKindOfClass:LC32LegacyIPadContainerController.class]) {
+            container = (LC32LegacyIPadContainerController *)responder;
+        }
+    }
+    return container;
+}
+
+/* Shared helper contract with GuestSelectorHooks.mm (W15-3) for fixed
+ * landscape phone canvas (mode 3) root views (79b51db, NFS Most Wanted). */
+extern "C" BOOL LC32ShouldUseLegacyPortraitFrameForFixedLandscapeView(
+        UIView *view) {
+    if(!pthread_main_np() || !view ||
+            !LC32GuestUsesFixedLandscapePhoneCanvas()) {
+        return NO;
+    }
+    LC32LegacyIPadContainerController *container =
+        LC32LegacyContainerForCanvasChild(view);
+    return container &&
+        container.geometryMode ==
+            LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas &&
+        [container isGuestContentView:view];
+}
+
+extern "C" CGRect LC32ConvertFixedLandscapeViewFrame(
+        UIView *view, CGRect hostFrame) {
+    if(!LC32ShouldUseLegacyPortraitFrameForFixedLandscapeView(view)) {
+        return hostFrame;
+    }
+    LC32LegacyIPadContainerController *container =
+        LC32LegacyContainerForCanvasChild(view);
+    CGRect guestFrame = hostFrame;
+    if(container && [container guestRootFrameFromNativeFrame:hostFrame
+                                                    outFrame:&guestFrame]) {
+        return guestFrame;
+    }
+    return hostFrame;
+}

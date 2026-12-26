@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <exception>
 #include <mach-o/loader.h>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <dynarmic/interface/A32/config.h>

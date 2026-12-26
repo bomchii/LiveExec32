@@ -276,6 +276,19 @@ bool MachOImage::IsExecutableCode(uint32_t vaddr, bool thumb) const {
     return !covered_by_section;
 }
 
+bool MachOImage::IsInTextSection(uint32_t vaddr) const {
+    for (const auto& sect : sections) {
+        if (sect.size == 0) {
+            continue;
+        }
+        if (sect.segname == "__TEXT" && sect.sectname == "__text" &&
+            vaddr >= sect.addr && (vaddr - sect.addr) < sect.size) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool MachOImage::ReadBytes(uint32_t vaddr, void* dst, size_t len) const {
     if (len == 0) {
         return true;
@@ -630,6 +643,8 @@ bool LoadMachOImage(const std::string& path, MachOImage& out, std::string& error
         }
     }
 
+    out.has_function_starts = have_func_starts && func_starts_size > 0;
+
     if (have_func_starts && func_starts_size > 0 &&
         RangeValid(func_starts_off, func_starts_size, out.slice_bytes.size())) {
         uint32_t text_base = out.expected_base;
@@ -679,6 +694,147 @@ bool LoadMachOImage(const std::string& path, MachOImage& out, std::string& error
             const uint32_t abs_pc = (nl.n_value & ~1u) + out.slide;
             add_seed(abs_pc, thumb);
         }
+    }
+
+    // Extract ObjC2 IMPs from class/category lists (covers stripped App Store binaries).
+    std::unordered_set<uint32_t> visited_classes;
+    std::unordered_set<uint32_t> visited_method_lists;
+    auto walk_method_list = [&](uint32_t raw_ml) {
+        if (raw_ml == 0u) {
+            return;
+        }
+        const uint32_t ml_addr = raw_ml + out.slide;
+        if (!visited_method_lists.insert(ml_addr).second) {
+            return;
+        }
+        const auto entsize_and_flags = out.ReadU32(ml_addr);
+        const auto count = out.ReadU32(ml_addr + 4u);
+        if (!entsize_and_flags || !count) {
+            return;
+        }
+        const uint32_t entsize = (*entsize_and_flags) & ~3u;
+        if (entsize < 12u || entsize > 64u || *count > 65536u) {
+            return;
+        }
+        for (uint32_t i = 0; i < *count; ++i) {
+            const uint64_t entry_addr = static_cast<uint64_t>(ml_addr) + 8u + static_cast<uint64_t>(i) * entsize;
+            if (entry_addr + 12u > 0xFFFFFFFFull) {
+                break;
+            }
+            const auto raw_imp = out.ReadU32(static_cast<uint32_t>(entry_addr) + 8u);
+            if (!raw_imp || *raw_imp == 0u) {
+                continue;
+            }
+            const bool thumb = (*raw_imp & 1u) != 0u;
+            const uint32_t abs_pc = (*raw_imp & ~1u) + out.slide;
+            add_seed(abs_pc, thumb);
+        }
+    };
+    auto walk_objc_class = [&](uint32_t raw_cls) {
+        uint32_t cur_raw = raw_cls;
+        for (int depth = 0; depth < 2 && cur_raw != 0u; ++depth) {
+            const uint32_t cls_addr = cur_raw + out.slide;
+            if (!visited_classes.insert(cls_addr).second) {
+                break;
+            }
+            const auto raw_isa = out.ReadU32(cls_addr);
+            const auto raw_data = out.ReadU32(cls_addr + 16u);
+            if (raw_data && (*raw_data & ~3u) != 0u) {
+                const uint32_t ro_addr = (*raw_data & ~3u) + out.slide;
+                if (const auto raw_methods = out.ReadU32(ro_addr + 20u)) {
+                    walk_method_list(*raw_methods);
+                }
+            }
+            if (!raw_isa) {
+                break;
+            }
+            cur_raw = *raw_isa;
+        }
+    };
+
+    for (const auto& sect : out.sections) {
+        if (sect.size < 4u) {
+            continue;
+        }
+        const bool is_data_seg = (sect.segname == "__DATA" || sect.segname == "__DATA_CONST");
+        if (!is_data_seg) {
+            continue;
+        }
+        if (sect.sectname == "__objc_classlist" || sect.sectname == "__objc_nlclslist") {
+            for (uint32_t off = 0; off + 4u <= sect.size; off += 4u) {
+                if (const auto raw_cls = out.ReadU32(sect.addr + off)) {
+                    walk_objc_class(*raw_cls);
+                }
+            }
+        } else if (sect.sectname == "__objc_catlist" || sect.sectname == "__objc_nlcatlist") {
+            for (uint32_t off = 0; off + 4u <= sect.size; off += 4u) {
+                const auto raw_cat = out.ReadU32(sect.addr + off);
+                if (!raw_cat || *raw_cat == 0u) {
+                    continue;
+                }
+                const uint32_t cat_addr = *raw_cat + out.slide;
+                if (const auto inst_ml = out.ReadU32(cat_addr + 8u)) {
+                    walk_method_list(*inst_ml);
+                }
+                if (const auto cls_ml = out.ReadU32(cat_addr + 12u)) {
+                    walk_method_list(*cls_ml);
+                }
+            }
+        } else if (sect.sectname == "__mod_init_func") {
+            for (uint32_t off = 0; off + 4u <= sect.size; off += 4u) {
+                const auto raw_fn = out.ReadU32(sect.addr + off);
+                if (!raw_fn || *raw_fn == 0u) {
+                    continue;
+                }
+                const bool thumb = (*raw_fn & 1u) != 0u;
+                add_seed((*raw_fn & ~1u) + out.slide, thumb);
+            }
+        }
+    }
+
+    // Sweep __DATA,__const / __DATA,__data / __TEXT,__const for vtables/dispatch tables:
+    // runs of >= 2 consecutive 32-bit pointers into __TEXT,__text.
+    auto is_text_func_ptr = [&](uint32_t raw_val) -> bool {
+        if (raw_val == 0u) {
+            return false;
+        }
+        const bool thumb = (raw_val & 1u) != 0u;
+        const uint32_t abs_pc = (raw_val & ~1u) + out.slide;
+        if ((abs_pc & (thumb ? 1u : 3u)) != 0u) {
+            return false;
+        }
+        return out.IsInTextSection(abs_pc);
+    };
+    for (const auto& sect : out.sections) {
+        if (sect.size < 8u) {
+            continue;
+        }
+        const bool sweep =
+            ((sect.segname == "__DATA" || sect.segname == "__DATA_CONST") &&
+             (sect.sectname == "__const" || sect.sectname == "__data")) ||
+            (sect.segname == "__TEXT" && sect.sectname == "__const");
+        if (!sweep) {
+            continue;
+        }
+        std::vector<uint32_t> run;
+        auto flush_run = [&]() {
+            if (run.size() >= 2u) {
+                for (uint32_t raw_fn : run) {
+                    const bool thumb = (raw_fn & 1u) != 0u;
+                    add_seed((raw_fn & ~1u) + out.slide, thumb);
+                }
+            }
+            run.clear();
+        };
+        for (uint32_t off = 0; off + 4u <= sect.size; off += 4u) {
+            const auto val = out.ReadU32(sect.addr + off);
+            if (val && is_text_func_ptr(*val)) {
+                run.push_back(*val);
+            } else {
+                flush_run();
+            }
+        }
+        flush_run();
     }
 
     return true;

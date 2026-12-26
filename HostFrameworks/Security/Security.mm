@@ -201,6 +201,7 @@ id LC32SanitizePlistValue(id value) {
 NSMutableDictionary *LC32SanitizeItemDictionary(NSDictionary *source) {
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
     if(!source) return result;
+    NSString *genericKey = (__bridge NSString *)kSecAttrGeneric;
     for(id rawKey in source) {
         if(![rawKey isKindOfClass:[NSString class]]) continue;
         NSString *key = (NSString *)rawKey;
@@ -215,6 +216,17 @@ NSMutableDictionary *LC32SanitizeItemDictionary(NSDictionary *source) {
         }
         id clean = LC32SanitizePlistValue(source[key]);
         if(clean) {
+            if([key isEqualToString:genericKey] &&
+               [clean isKindOfClass:[NSString class]]) {
+                NSData *utf8 = [(NSString *)clean dataUsingEncoding:NSUTF8StringEncoding];
+#if !__has_feature(objc_arc)
+                [clean release];
+#endif
+                if(utf8) {
+                    result[key] = utf8;
+                }
+                continue;
+            }
             result[key] = clean;
 #if !__has_feature(objc_arc)
             [clean release];
@@ -222,6 +234,23 @@ NSMutableDictionary *LC32SanitizeItemDictionary(NSDictionary *source) {
         }
     }
     return result;
+}
+
+CFDictionaryRef LC32CopyHostSanitizedDictionary(CFDictionaryRef sourceRef) {
+    if(!sourceRef) return nullptr;
+    NSDictionary *source = (__bridge NSDictionary *)sourceRef;
+    NSString *genericKey = (__bridge NSString *)kSecAttrGeneric;
+    id genericVal = source[genericKey];
+    if(!genericVal || ![genericVal isKindOfClass:[NSString class]]) {
+        return (CFDictionaryRef)CFRetain(sourceRef);
+    }
+    NSData *utf8 = [(NSString *)genericVal dataUsingEncoding:NSUTF8StringEncoding];
+    if(!utf8) {
+        return (CFDictionaryRef)CFRetain(sourceRef);
+    }
+    NSMutableDictionary *copy = [source mutableCopy];
+    copy[genericKey] = utf8;
+    return (CFDictionaryRef)copy;
 }
 
 NSDictionary *LC32BuildMatchCriteria(NSDictionary *query) {
@@ -232,17 +261,61 @@ NSDictionary *LC32BuildMatchCriteria(NSDictionary *query) {
     return criteria;
 }
 
-BOOL LC32ValuesEqual(id a, id b) {
+BOOL LC32ValuesEqual(id a, id b, NSString *key = nil) {
     if(a == b) return YES;
     if(!a || !b) return NO;
-    return [a isEqual:b];
+    if([a isEqual:b]) return YES;
+    if(key && [key isEqualToString:(__bridge NSString *)kSecAttrGeneric]) {
+        if([a isKindOfClass:[NSString class]] &&
+           [b isKindOfClass:[NSData class]]) {
+            NSData *utf8 = [(NSString *)a dataUsingEncoding:NSUTF8StringEncoding];
+            return utf8 && [utf8 isEqualToData:(NSData *)b];
+        }
+        if([a isKindOfClass:[NSData class]] &&
+           [b isKindOfClass:[NSString class]]) {
+            NSData *utf8 = [(NSString *)b dataUsingEncoding:NSUTF8StringEncoding];
+            return utf8 && [(NSData *)a isEqualToData:utf8];
+        }
+    }
+    return NO;
 }
 
-NSArray<NSString *> *LC32PrimaryKeyAttributesForClass(NSString *secClass) {
+BOOL LC32StringAttributeIsAbsentOrEmpty(NSDictionary *dict, NSString *key) {
+    id value = dict[key];
+    if(!value) return YES;
+    if([value isKindOfClass:[NSString class]]) {
+        return [(NSString *)value length] == 0;
+    }
+    return NO;
+}
+
+id LC32NormalizedGenericPasswordAttr(NSDictionary *dict, NSString *key) {
+    id value = dict[key];
+    if(!value &&
+       ([key isEqualToString:(__bridge NSString *)kSecAttrService] ||
+        [key isEqualToString:(__bridge NSString *)kSecAttrAccount])) {
+        return @"";
+    }
+    return value;
+}
+
+NSArray<NSString *> *LC32PrimaryKeyAttributesForClass(
+        NSString *secClass, NSDictionary *item = nil) {
     if([secClass isEqualToString:(__bridge NSString *)kSecClassGenericPassword]) {
+        NSString *serviceKey = (__bridge NSString *)kSecAttrService;
+        NSString *accountKey = (__bridge NSString *)kSecAttrAccount;
+        if(item &&
+           LC32StringAttributeIsAbsentOrEmpty(item, serviceKey) &&
+           LC32StringAttributeIsAbsentOrEmpty(item, accountKey)) {
+            return @[
+                serviceKey,
+                accountKey,
+                (__bridge NSString *)kSecAttrGeneric,
+            ];
+        }
         return @[
-            (__bridge NSString *)kSecAttrService,
-            (__bridge NSString *)kSecAttrAccount,
+            serviceKey,
+            accountKey,
         ];
     }
     if([secClass isEqualToString:(__bridge NSString *)kSecClassInternetPassword]) {
@@ -288,16 +361,30 @@ BOOL LC32ItemsHaveSamePrimaryKey(NSDictionary *a, NSDictionary *b) {
     NSString *classA = a[classKey];
     NSString *classB = b[classKey];
     if(!LC32ValuesEqual(classA, classB)) return NO;
-    NSArray<NSString *> *keys = LC32PrimaryKeyAttributesForClass(classA);
+    BOOL isGeneric =
+        [classA isEqualToString:(__bridge NSString *)kSecClassGenericPassword];
+    NSArray<NSString *> *keys = LC32PrimaryKeyAttributesForClass(classA, a);
+    if(isGeneric) {
+        NSArray<NSString *> *keysB = LC32PrimaryKeyAttributesForClass(classB, b);
+        if(keysB.count > keys.count) keys = keysB;
+    }
     for(NSString *key in keys) {
-        if(!LC32ValuesEqual(a[key], b[key])) return NO;
+        id valA = isGeneric ? LC32NormalizedGenericPasswordAttr(a, key) : a[key];
+        id valB = isGeneric ? LC32NormalizedGenericPasswordAttr(b, key) : b[key];
+        if(!LC32ValuesEqual(valA, valB, key)) return NO;
     }
     return YES;
 }
 
 BOOL LC32ItemMatchesCriteria(NSDictionary *item, NSDictionary *criteria) {
+    BOOL isGeneric = [criteria[(__bridge NSString *)kSecClass]
+        isEqualToString:(__bridge NSString *)kSecClassGenericPassword];
     for(NSString *key in criteria) {
-        if(!LC32ValuesEqual(item[key], criteria[key])) return NO;
+        id itemVal = isGeneric
+            ? LC32NormalizedGenericPasswordAttr(item, key) : item[key];
+        id critVal = isGeneric
+            ? LC32NormalizedGenericPasswordAttr(criteria, key) : criteria[key];
+        if(!LC32ValuesEqual(itemVal, critVal, key)) return NO;
     }
     return YES;
 }
@@ -308,7 +395,7 @@ NSData *LC32MakePersistentRef(NSDictionary *item) {
     if(!secClass) return nil;
     NSMutableDictionary *refDict = [NSMutableDictionary dictionary];
     refDict[classKey] = secClass;
-    for(NSString *key in LC32PrimaryKeyAttributesForClass(secClass)) {
+    for(NSString *key in LC32PrimaryKeyAttributesForClass(secClass, item)) {
         if(item[key]) refDict[key] = item[key];
     }
     return [NSPropertyListSerialization
@@ -595,27 +682,41 @@ OSStatus LocalItemDelete(CFDictionaryRef queryRef) {
 
 OSStatus CallItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
     if(!LC32UseHostKeychain()) return LocalItemAdd(attributes, result);
+    CFDictionaryRef hostAttributes = LC32CopyHostSanitizedDictionary(attributes);
     SecurityHostCallQuiescence quiescence;
-    return SecItemAdd(attributes, result);
+    OSStatus status = SecItemAdd(hostAttributes, result);
+    if(hostAttributes) CFRelease(hostAttributes);
+    return status;
 }
 
 OSStatus CallItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
     if(!LC32UseHostKeychain()) return LocalItemCopyMatching(query, result);
+    CFDictionaryRef hostQuery = LC32CopyHostSanitizedDictionary(query);
     SecurityHostCallQuiescence quiescence;
-    return SecItemCopyMatching(query, result);
+    OSStatus status = SecItemCopyMatching(hostQuery, result);
+    if(hostQuery) CFRelease(hostQuery);
+    return status;
 }
 
 OSStatus CallItemDelete(CFDictionaryRef query) {
     if(!LC32UseHostKeychain()) return LocalItemDelete(query);
+    CFDictionaryRef hostQuery = LC32CopyHostSanitizedDictionary(query);
     SecurityHostCallQuiescence quiescence;
-    return SecItemDelete(query);
+    OSStatus status = SecItemDelete(hostQuery);
+    if(hostQuery) CFRelease(hostQuery);
+    return status;
 }
 
 OSStatus CallItemUpdate(CFDictionaryRef query,
                         CFDictionaryRef attributes) {
     if(!LC32UseHostKeychain()) return LocalItemUpdate(query, attributes);
+    CFDictionaryRef hostQuery = LC32CopyHostSanitizedDictionary(query);
+    CFDictionaryRef hostAttributes = LC32CopyHostSanitizedDictionary(attributes);
     SecurityHostCallQuiescence quiescence;
-    return SecItemUpdate(query, attributes);
+    OSStatus status = SecItemUpdate(hostQuery, hostAttributes);
+    if(hostQuery) CFRelease(hostQuery);
+    if(hostAttributes) CFRelease(hostAttributes);
+    return status;
 }
 
 CFDictionaryRef CallTrustCopyInfo(SecTrustRef trust) {

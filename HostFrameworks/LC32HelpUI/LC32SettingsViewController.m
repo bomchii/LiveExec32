@@ -1,4 +1,6 @@
 #import "LC32SettingsViewController.h"
+#import "LC32EnvFile.h"
+#import "LC32GameLibrary.h"
 #include "../../include/LC32JBRoot.h"
 
 #import <dlfcn.h>
@@ -34,7 +36,8 @@ static const uint64_t kLC32RAMCriticalThresholdBytes = 1024ULL * 1024ULL * 1024U
 typedef NS_ENUM(NSInteger, LC32SettingsSection) {
     LC32SettingsSectionStatus = 0,
     LC32SettingsSectionCompatibility = 1,
-    LC32SettingsSectionGameOverrides = 2,
+    LC32SettingsSectionInstalledGames = 2,
+    LC32SettingsSectionGameOverrides = 3,
 };
 
 typedef NS_ENUM(NSInteger, LC32StatusRow) {
@@ -251,7 +254,9 @@ static NSString *LC32VersionString(void) {
 @interface LC32SettingsViewController ()
 @property(nonatomic, copy) NSString *envFilePath;
 @property(nonatomic, assign) BOOL isGameOverride;
+@property(nonatomic, strong) LC32EnvFile *envFile;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *envValues;
+@property(nonatomic, strong) NSArray<LC32GameEntry *> *installedGames;
 @property(nonatomic, strong) NSMutableArray<NSString *> *gameOverrides;
 @property(nonatomic, assign) BOOL hasAvailableMemory;
 @property(nonatomic, assign) uint64_t availableMemoryBytes;
@@ -333,7 +338,9 @@ static NSString *LC32VersionString(void) {
     if (self != nil) {
         _envFilePath = [envFilePath copy];
         _isGameOverride = isGameOverride;
+        _envFile = [[LC32EnvFile alloc] initWithPath:_envFilePath];
         _envValues = [NSMutableDictionary dictionary];
+        _installedGames = @[];
         _gameOverrides = [NSMutableArray array];
         self.title = title;
     }
@@ -377,6 +384,7 @@ static NSString *LC32VersionString(void) {
     [self loadEnvFile];
     if (!self.isGameOverride) {
         [self refreshRuntimeHealth];
+        self.installedGames = [LC32GameLibrary gamesForSettingsPath:self.envFilePath];
         [self loadGameOverrides];
     }
 }
@@ -414,71 +422,51 @@ static NSString *LC32VersionString(void) {
 
 - (void)loadEnvFile {
     [self.envValues removeAllObjects];
-    NSError *error = nil;
-    NSString *contents = [NSString stringWithContentsOfFile:self.envFilePath
-                                                  encoding:NSUTF8StringEncoding
-                                                     error:&error];
-    if (contents == nil) {
-        return;
+    if (self.envFile == nil) {
+        self.envFile = [[LC32EnvFile alloc] initWithPath:self.envFilePath];
+    } else {
+        [self.envFile reload];
     }
-
-    NSCharacterSet *whitespace = [NSCharacterSet whitespaceCharacterSet];
-    NSArray<NSString *> *lines = [contents componentsSeparatedByCharactersInSet:
-        [NSCharacterSet newlineCharacterSet]];
-    for (NSString *rawLine in lines) {
-        NSString *line = [rawLine stringByTrimmingCharactersInSet:whitespace];
-        if (line.length == 0 || [line hasPrefix:@"#"]) {
-            continue;
-        }
-        NSRange eqRange = [line rangeOfString:@"="];
-        if (eqRange.location == NSNotFound) {
-            continue;
-        }
-        NSString *key = [[line substringToIndex:eqRange.location]
-            stringByTrimmingCharactersInSet:whitespace];
-        NSString *value = [[line substringFromIndex:NSMaxRange(eqRange)]
-            stringByTrimmingCharactersInSet:whitespace];
-        if (key.length > 0 && value.length > 0) {
-            self.envValues[key] = value;
+    for (NSString *key in [self.envFile keys]) {
+        if ([self.envFile isEnabled:key]) {
+            NSString *value = [self.envFile valueForKey:key];
+            if (value.length > 0) {
+                self.envValues[key] = value;
+            }
         }
     }
 }
 
 - (BOOL)saveEnvFile {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *parentDir = [self.envFilePath stringByDeletingLastPathComponent];
-
-    NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    NSMutableSet<NSString *> *writtenKeys = [NSMutableSet set];
-
-    for (LC32SettingSpec *spec in LC32SwitchSpecs()) {
-        NSString *value = self.envValues[spec.key];
-        if (value.length > 0 && !LC32IsDefaultOrEmptyValue(value)) {
-            [lines addObject:[NSString stringWithFormat:@"%@=%@", spec.key, value]];
-            [writtenKeys addObject:spec.key];
-        }
-    }
-    for (LC32SettingSpec *spec in LC32PickerSpecs()) {
-        NSString *value = self.envValues[spec.key];
-        if (value.length > 0 && !LC32IsDefaultOrEmptyValue(value)) {
-            [lines addObject:[NSString stringWithFormat:@"%@=%@", spec.key, value]];
-            [writtenKeys addObject:spec.key];
-        }
+    if (self.envFile == nil) {
+        self.envFile = [[LC32EnvFile alloc] initWithPath:self.envFilePath];
     }
 
-    NSArray<NSString *> *remainingKeys = [[self.envValues.allKeys
-        filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSString *key, NSDictionary *bindings) {
-            (void)bindings;
-            return ![writtenKeys containsObject:key] && ![LC32ManagedKeys() containsObject:key];
-        }]] sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
-    for (NSString *key in remainingKeys) {
+    NSMutableSet<NSString *> *managedKeys = [LC32ManagedKeys() mutableCopy];
+    for (NSString *key in managedKeys) {
         NSString *value = self.envValues[key];
-        if (value.length > 0) {
-            [lines addObject:[NSString stringWithFormat:@"%@=%@", key, value]];
+        if (value.length > 0 && !LC32IsDefaultOrEmptyValue(value)) {
+            [self.envFile setValue:value forKey:key enabled:YES];
+        } else if ([self.envFile isEnabled:key]) {
+            [self.envFile disableKey:key];
         }
     }
 
-    if (lines.count == 0) {
+    // Preserve any non-managed LC32_* keys already set in self.envValues.
+    for (NSString *key in self.envValues) {
+        if ([managedKeys containsObject:key]) {
+            continue;
+        }
+        NSString *value = self.envValues[key];
+        if ([LC32EnvFile isValidKey:key] && [LC32EnvFile isValidValue:value] &&
+            value.length > 0) {
+            [self.envFile setValue:value forKey:key enabled:YES];
+        }
+    }
+
+    // Remove the file cleanly when no enabled or commented entries remain.
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![self.envFile hasEnabledEntries] && [self.envFile keys].count == 0) {
         if ([fm fileExistsAtPath:self.envFilePath]) {
             NSError *removeError = nil;
             if (![fm removeItemAtPath:self.envFilePath error:&removeError]) {
@@ -490,22 +478,8 @@ static NSString *LC32VersionString(void) {
         return YES;
     }
 
-    NSError *dirError = nil;
-    if (![fm createDirectoryAtPath:parentDir
-       withIntermediateDirectories:YES
-                        attributes:nil
-                             error:&dirError]) {
-        [self presentErrorAlertWithTitle:@"Unable to Create Settings Directory"
-                                 message:dirError.localizedDescription];
-        return NO;
-    }
-
-    NSString *output = [[lines componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
     NSError *writeError = nil;
-    if (![output writeToFile:self.envFilePath
-                  atomically:YES
-                    encoding:NSUTF8StringEncoding
-                       error:&writeError]) {
+    if (![self.envFile save:&writeError]) {
         [self presentErrorAlertWithTitle:@"Unable to Save Settings"
                                  message:writeError.localizedDescription];
         return NO;
@@ -544,6 +518,9 @@ static NSString *LC32VersionString(void) {
     if (self.isGameOverride) {
         return LC32SettingsSectionCompatibility;
     }
+    if (self.installedGames.count == 0 && section >= LC32SettingsSectionInstalledGames) {
+        return (LC32SettingsSection)(section + 1);
+    }
     return (LC32SettingsSection)section;
 }
 
@@ -563,7 +540,10 @@ static NSString *LC32VersionString(void) {
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     (void)tableView;
-    return self.isGameOverride ? 1 : 3;
+    if (self.isGameOverride) {
+        return 1;
+    }
+    return self.installedGames.count > 0 ? 4 : 3;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -573,6 +553,8 @@ static NSString *LC32VersionString(void) {
             return LC32StatusRowCount;
         case LC32SettingsSectionCompatibility:
             return [self switchCount] + [self pickerCount] + 1;
+        case LC32SettingsSectionInstalledGames:
+            return (NSInteger)self.installedGames.count;
         case LC32SettingsSectionGameOverrides:
             return self.gameOverrides.count > 0 ? (NSInteger)self.gameOverrides.count : 1;
     }
@@ -589,6 +571,8 @@ static NSString *LC32VersionString(void) {
             return self.isGameOverride
                 ? @"Compatibility Overrides"
                 : @"Global Compatibility Settings";
+        case LC32SettingsSectionInstalledGames:
+            return @"Installed 32-Bit Games";
         case LC32SettingsSectionGameOverrides:
             return @"Per-Game Overrides";
     }
@@ -606,9 +590,11 @@ static NSString *LC32VersionString(void) {
             return @"LiveExec32 requires installation inside LiveContainer to launch 32-bit apps.";
         case LC32SettingsSectionCompatibility:
             if (self.isGameOverride) {
-                return [NSString stringWithFormat:@"Overrides stored in %@.env. Values set to default or auto are omitted.", self.title];
+                return [NSString stringWithFormat:@"Overrides stored in %@. Values set to default or auto are omitted.", self.envFilePath.lastPathComponent];
             }
-            return [NSString stringWithFormat:@"Stored in %@. Values set to default or auto are omitted.", self.envFilePath.lastPathComponent];
+            return [NSString stringWithFormat:@"Stored in %@. Comments and switched-off entries are preserved.", self.envFilePath.lastPathComponent];
+        case LC32SettingsSectionInstalledGames:
+            return @"Detected 32-bit apps in Applications/. Tap a game to edit LiveExec32-Games/<folder>.env.";
         case LC32SettingsSectionGameOverrides:
             return @"Overrides live in LiveExec32-Games/<bundleID>.env. Swipe left to delete.";
     }
@@ -622,6 +608,8 @@ static NSString *LC32VersionString(void) {
             return [self statusCellForTableView:tableView row:(LC32StatusRow)indexPath.row];
         case LC32SettingsSectionCompatibility:
             return [self compatibilityCellForTableView:tableView row:indexPath.row];
+        case LC32SettingsSectionInstalledGames:
+            return [self installedGameCellForTableView:tableView row:indexPath.row];
         case LC32SettingsSectionGameOverrides:
             return [self gameOverrideCellForTableView:tableView row:indexPath.row];
     }
@@ -792,6 +780,31 @@ static NSString *LC32VersionString(void) {
     return cell;
 }
 
+- (UITableViewCell *)installedGameCellForTableView:(UITableView *)tableView row:(NSInteger)row {
+    static NSString *const kInstalledReuseID = @"LC32InstalledGameCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kInstalledReuseID];
+    if (cell == nil) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                      reuseIdentifier:kInstalledReuseID];
+    }
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+
+    LC32GameEntry *entry = self.installedGames[(NSUInteger)row];
+    UIListContentConfiguration *content = [UIListContentConfiguration subtitleCellConfiguration];
+    content.text = entry.displayName;
+    content.secondaryText = [NSString stringWithFormat:@"%@ \u2022 %@",
+        [entry sdkDescription], [entry originalShapeDescription]];
+    content.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+    content.secondaryTextProperties.numberOfLines = 2;
+    content.image = entry.icon ?: [UIImage systemImageNamed:@"gamecontroller"];
+    content.imageProperties.maximumSize = CGSizeMake(36.0, 36.0);
+    content.imageProperties.cornerRadius = 8.0;
+    cell.contentConfiguration = content;
+    return cell;
+}
+
 - (UITableViewCell *)gameOverrideCellForTableView:(UITableView *)tableView row:(NSInteger)row {
     static NSString *const kGameReuseID = @"LC32GameOverrideCell";
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kGameReuseID];
@@ -833,6 +846,15 @@ static NSString *LC32VersionString(void) {
         } else if (indexPath.row == [self resetRowIndex]) {
             [self promptResetToDefaults];
         }
+    } else if (section == LC32SettingsSectionInstalledGames &&
+               indexPath.row >= 0 &&
+               (NSUInteger)indexPath.row < self.installedGames.count) {
+        LC32GameEntry *entry = self.installedGames[(NSUInteger)indexPath.row];
+        LC32SettingsViewController *gameVC = [[LC32SettingsViewController alloc]
+            initWithEnvFilePath:entry.settingsPath
+                          title:entry.displayName
+                 isGameOverride:YES];
+        [self.navigationController pushViewController:gameVC animated:YES];
     } else if (section == LC32SettingsSectionGameOverrides && self.gameOverrides.count > 0) {
         NSString *bundleID = self.gameOverrides[(NSUInteger)indexPath.row];
         LC32SettingsViewController *gameVC = [[LC32SettingsViewController alloc]
@@ -908,9 +930,15 @@ static NSString *LC32VersionString(void) {
 }
 
 - (void)presentPickerForSpec:(LC32SettingSpec *)spec sourceCell:(nullable UITableViewCell *)cell {
+    NSString *sheetMessage = spec.key;
+    if ([spec.key isEqualToString:@"LC32_ASPECT"]) {
+        // Reflect 4cdc065 (GTA III 1.3.13): wide forces 16:9 even on SDK 11+
+        // and iPhone X launch-art bundles.
+        sheetMessage = @"LC32_ASPECT \u2022 wide forces 16:9 (320\u00d7568, or 375\u00d7667 / 414\u00d7736 for iOS 8+ games), even for 3:2 or iPhone X games.";
+    }
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:spec.label
-                         message:spec.key
+                         message:sheetMessage
                   preferredStyle:UIAlertControllerStyleActionSheet];
 
     NSString *currentValue = self.envValues[spec.key];

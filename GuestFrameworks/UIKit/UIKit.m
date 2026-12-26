@@ -1228,6 +1228,130 @@ CGContextRef UIGraphicsGetCurrentContext(void) {
         : NULL;
 }
 
+@interface LC32UIGraphicsPDFContextState : NSObject
+@property(nonatomic, assign) CGContextRef context;
+@property(nonatomic, assign) CGRect bounds;
+@property(nonatomic, assign) BOOL pageOpen;
+@end
+
+@implementation LC32UIGraphicsPDFContextState
+- (void)dealloc {
+    if(_context) {
+        CGContextRelease(_context);
+        _context = NULL;
+    }
+}
+@end
+
+static NSString *const LC32UIGraphicsPDFContextStackKey =
+    @"LC32UIGraphicsPDFContextStack";
+
+static NSMutableArray *LC32UIGraphicsPDFContextStack(BOOL create) {
+    NSMutableDictionary *dict = NSThread.currentThread.threadDictionary;
+    NSMutableArray *stack = [dict objectForKey:LC32UIGraphicsPDFContextStackKey];
+    if(!stack && create) {
+        stack = [NSMutableArray array];
+        [dict setObject:stack forKey:LC32UIGraphicsPDFContextStackKey];
+    }
+    return stack;
+}
+
+static CGRect LC32UIGraphicsEffectivePDFBounds(CGRect bounds) {
+    return CGRectIsEmpty(bounds) ? CGRectMake(0.0f, 0.0f, 612.0f, 792.0f)
+                                 : bounds;
+}
+
+BOOL UIGraphicsBeginPDFContextToFile(NSString *path, CGRect bounds,
+                                    NSDictionary *documentInfo) {
+    const CGRect mediaBox = LC32UIGraphicsEffectivePDFBounds(bounds);
+    NSURL *url = path.length ? [NSURL fileURLWithPath:path] : nil;
+    if(!url) return NO;
+    CGContextRef context = CGPDFContextCreateWithURL(
+        (__bridge CFURLRef)url, &mediaBox,
+        (__bridge CFDictionaryRef)documentInfo);
+    if(!context) return NO;
+    LC32UIGraphicsPDFContextState *state =
+        [[LC32UIGraphicsPDFContextState alloc] init];
+    state.context = context;
+    state.bounds = mediaBox;
+    state.pageOpen = NO;
+    [LC32UIGraphicsPDFContextStack(YES) addObject:state];
+    UIGraphicsPushContext(context);
+    return YES;
+}
+
+void UIGraphicsBeginPDFContextToData(NSMutableData *data, CGRect bounds,
+                                     NSDictionary *documentInfo) {
+    const CGRect mediaBox = LC32UIGraphicsEffectivePDFBounds(bounds);
+    NSMutableData *target = data ?: [NSMutableData data];
+    CGDataConsumerRef consumer = CGDataConsumerCreateWithCFData(
+        (__bridge CFMutableDataRef)target);
+    if(!consumer) return;
+    CGContextRef context = CGPDFContextCreate(
+        consumer, &mediaBox, (__bridge CFDictionaryRef)documentInfo);
+    CGDataConsumerRelease(consumer);
+    if(!context) return;
+    LC32UIGraphicsPDFContextState *state =
+        [[LC32UIGraphicsPDFContextState alloc] init];
+    state.context = context;
+    state.bounds = mediaBox;
+    state.pageOpen = NO;
+    [LC32UIGraphicsPDFContextStack(YES) addObject:state];
+    UIGraphicsPushContext(context);
+}
+
+void UIGraphicsBeginPDFPageWithInfo(CGRect bounds, NSDictionary *pageInfo) {
+    LC32UIGraphicsPDFContextState *state =
+        [LC32UIGraphicsPDFContextStack(NO) lastObject];
+    if(!state || !state.context) return;
+    if(state.pageOpen) {
+        CGPDFContextEndPDFPage(state.context);
+        state.pageOpen = NO;
+    }
+    const CGRect mediaBox = CGRectIsEmpty(bounds) ? state.bounds : bounds;
+    state.bounds = mediaBox;
+    NSMutableDictionary *merged = pageInfo
+        ? [pageInfo mutableCopy]
+        : [NSMutableDictionary dictionary];
+    NSString *mediaBoxKey = (__bridge NSString *)kCGPDFContextMediaBox;
+    if(mediaBoxKey && ![merged objectForKey:mediaBoxKey]) {
+        NSData *boxData = [NSData dataWithBytes:&mediaBox
+                                         length:sizeof(mediaBox)];
+        [merged setObject:boxData forKey:mediaBoxKey];
+    }
+    CGPDFContextBeginPDFPage(state.context,
+        (__bridge CFDictionaryRef)merged);
+    state.pageOpen = YES;
+}
+
+void UIGraphicsBeginPDFPage(void) {
+    LC32UIGraphicsPDFContextState *state =
+        [LC32UIGraphicsPDFContextStack(NO) lastObject];
+    if(!state) return;
+    UIGraphicsBeginPDFPageWithInfo(state.bounds, nil);
+}
+
+void UIGraphicsEndPDFContext(void) {
+    NSMutableArray *stack = LC32UIGraphicsPDFContextStack(NO);
+    LC32UIGraphicsPDFContextState *state = [stack lastObject];
+    if(!state) return;
+    if(state.pageOpen && state.context) {
+        CGPDFContextEndPDFPage(state.context);
+        state.pageOpen = NO;
+    }
+    if(state.context) {
+        CGPDFContextClose(state.context);
+    }
+    UIGraphicsPopContext();
+    [stack removeLastObject];
+}
+
+CGRect UIGraphicsGetPDFContextBounds(void) {
+    LC32UIGraphicsPDFContextState *state =
+        [LC32UIGraphicsPDFContextStack(NO) lastObject];
+    return state ? state.bounds : CGRectZero;
+}
+
 void UIRectFill(CGRect rect) {
     CGContextRef context = UIGraphicsGetCurrentContext();
     if(context) CGContextFillRect(context, rect);

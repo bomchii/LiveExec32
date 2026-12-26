@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#import <WebKit/WebKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import "../LC32/host_selector_hooks.h"
@@ -103,7 +104,50 @@ static Class LC32LoadWKUserScriptClass(void) {
 }
 @end
 
-@interface LC32FallbackUIWebView : UIView
+static Class sHostUIWebViewClass = Nil;
+
+static NSTimeInterval LC32JSEvalTimeoutSeconds(void) {
+    const char *env = getenv("LC32_JS_EVAL_TIMEOUT_MS");
+    if (env && env[0] != '\0') {
+        char *end = NULL;
+        long ms = strtol(env, &end, 10);
+        if (end != env && ms > 0) {
+            if (ms < 10) ms = 10;
+            if (ms > 30000) ms = 30000;
+            return (NSTimeInterval)ms / 1000.0;
+        }
+    }
+    return 1.0;
+}
+
+static NSString *LC32StringFromJSResult(id result) {
+    if (!result || [result isKindOfClass:[NSNull class]]) {
+        return @"";
+    }
+    if ([result isKindOfClass:[NSString class]]) {
+        return (NSString *)result;
+    }
+    if (CFGetTypeID((CFTypeRef)result) == CFBooleanGetTypeID()) {
+        return CFBooleanGetValue((CFBooleanRef)result) ? @"true" : @"false";
+    }
+    return [NSString stringWithFormat:@"%@", result];
+}
+
+static NSString *LC32EscapeHTMLAttribute(NSString *value) {
+    if (!value) return @"";
+    NSMutableString *escaped = [value mutableCopy];
+    [escaped replaceOccurrencesOfString:@"&" withString:@"&amp;"
+                                options:0 range:NSMakeRange(0, escaped.length)];
+    [escaped replaceOccurrencesOfString:@"\"" withString:@"&quot;"
+                                options:0 range:NSMakeRange(0, escaped.length)];
+    [escaped replaceOccurrencesOfString:@"<" withString:@"&lt;"
+                                options:0 range:NSMakeRange(0, escaped.length)];
+    [escaped replaceOccurrencesOfString:@">" withString:@"&gt;"
+                                options:0 range:NSMakeRange(0, escaped.length)];
+    return [escaped autorelease];
+}
+
+@interface LC32FallbackUIWebView : UIView <WKUIDelegate>
 @end
 
 @implementation LC32FallbackUIWebView {
@@ -120,6 +164,8 @@ static Class LC32LoadWKUserScriptClass(void) {
     BOOL _hasExplicitOpaque;
     BOOL _explicitOpaque;
     BOOL _hasViewportScript;
+    BOOL _hasStartedNavigation;
+    BOOL _configDirty;
     NSUInteger _dataDetectorTypes;
     NSInteger _paginationMode;
     CGFloat _pageLength;
@@ -127,24 +173,49 @@ static Class LC32LoadWKUserScriptClass(void) {
     UIColor *_explicitBackgroundColor;
     UIView *_webView;
     NSURLRequest *_lastRequest;
+    NSString *_tempHTMLPath;
+}
+
+- (void)_lc32RemoveTempHTMLFile {
+    if (_tempHTMLPath) {
+        [[NSFileManager defaultManager] removeItemAtPath:_tempHTMLPath error:nil];
+        [_tempHTMLPath release];
+        _tempHTMLPath = nil;
+    }
+}
+
+- (void)_lc32DestroyWebView {
+    if (!_webView) return;
+    SEL setNavDel = @selector(setNavigationDelegate:);
+    if ([_webView respondsToSelector:setNavDel]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(_webView, setNavDel, nil);
+    }
+    SEL setUIDel = @selector(setUIDelegate:);
+    if ([_webView respondsToSelector:setUIDel]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(_webView, setUIDel, nil);
+    }
+    [_webView removeFromSuperview];
+    [_webView release];
+    _webView = nil;
+    _hasViewportScript = NO;
 }
 
 - (void)dealloc {
     _delegate = nil;
-    if (_webView) {
-        SEL setNavDel = @selector(setNavigationDelegate:);
-        if ([_webView respondsToSelector:setNavDel]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(_webView, setNavDel, nil);
-        }
-        [_webView removeFromSuperview];
-        [_webView release];
-        _webView = nil;
-    }
+    [self _lc32DestroyWebView];
+    [self _lc32RemoveTempHTMLFile];
     [_explicitBackgroundColor release];
     _explicitBackgroundColor = nil;
     [_lastRequest release];
     _lastRequest = nil;
     [super dealloc];
+}
+
+- (BOOL)isKindOfClass:(Class)aClass {
+    if (sHostUIWebViewClass && aClass == sHostUIWebViewClass) {
+        return YES;
+    }
+    return [super isKindOfClass:aClass];
 }
 
 - (void)_lc32ApplyTransparencyToWebView:(UIView *)wk {
@@ -206,6 +277,9 @@ static Class LC32LoadWKUserScriptClass(void) {
 }
 
 - (UIView *)_lc32EnsureWebView {
+    if (_webView && _configDirty && !_hasStartedNavigation) {
+        [self _lc32DestroyWebView];
+    }
     if (_webView) return _webView;
     Class wkClass = LC32LoadWKWebViewClass();
     if (!wkClass) return nil;
@@ -244,13 +318,21 @@ static Class LC32LoadWKUserScriptClass(void) {
             }
         } @catch (NSException *) {
         }
-        @try {
-            if (config) {
-                // WKAudiovisualMediaTypeNone = 0, All = NSUIntegerMax
-                [config setValue:@(_mediaPlaybackRequiresUserAction ? (NSUInteger)NSUIntegerMax : 0u)
-                          forKey:@"mediaTypesRequiringUserActionForPlayback"];
+        SEL mediaActionSel = @selector(setMediaTypesRequiringUserActionForPlayback:);
+        NSUInteger mediaTypes = _mediaPlaybackRequiresUserAction
+            ? (NSUInteger)WKAudiovisualMediaTypeAll
+            : (NSUInteger)WKAudiovisualMediaTypeNone;
+        if (config && [config respondsToSelector:mediaActionSel]) {
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(
+                config, mediaActionSel, mediaTypes);
+        } else {
+            @try {
+                if (config) {
+                    [config setValue:@(mediaTypes)
+                              forKey:@"mediaTypesRequiringUserActionForPlayback"];
+                }
+            } @catch (NSException *) {
             }
-        } @catch (NSException *) {
         }
         [self _lc32InstallViewportScriptIfNeededOnConfig:config];
     }
@@ -273,9 +355,14 @@ static Class LC32LoadWKUserScriptClass(void) {
     if ([wkView respondsToSelector:setNavDel]) {
         ((void (*)(id, SEL, id))objc_msgSend)(wkView, setNavDel, self);
     }
+    SEL setUIDel = @selector(setUIDelegate:);
+    if ([wkView respondsToSelector:setUIDel]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(wkView, setUIDel, self);
+    }
     [self _lc32ApplyTransparencyToWebView:wkView];
     [self addSubview:wkView];
     _webView = wkView; // retained by alloc/init
+    _configDirty = NO;
     return _webView;
 }
 
@@ -288,15 +375,14 @@ static Class LC32LoadWKUserScriptClass(void) {
     _paginationMode = 0;
     _pageLength = 0.0;
     _gapBetweenPages = 0.0;
+    _hasStartedNavigation = NO;
+    _configDirty = NO;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
         [self _lc32InitDefaults];
-        if (NSThread.isMainThread) {
-            [self _lc32EnsureWebView];
-        }
     }
     return self;
 }
@@ -305,9 +391,6 @@ static Class LC32LoadWKUserScriptClass(void) {
     self = [super initWithCoder:coder];
     if (self) {
         [self _lc32InitDefaults];
-        if (NSThread.isMainThread) {
-            [self _lc32EnsureWebView];
-        }
     }
     return self;
 }
@@ -411,7 +494,12 @@ static Class LC32LoadWKUserScriptClass(void) {
 }
 
 - (void)setDataDetectorTypes:(NSUInteger)dataDetectorTypes {
-    _dataDetectorTypes = dataDetectorTypes;
+    if (_dataDetectorTypes != dataDetectorTypes) {
+        _dataDetectorTypes = dataDetectorTypes;
+        if (!_hasStartedNavigation) {
+            _configDirty = YES;
+        }
+    }
 }
 
 - (BOOL)allowsInlineMediaPlayback {
@@ -419,7 +507,12 @@ static Class LC32LoadWKUserScriptClass(void) {
 }
 
 - (void)setAllowsInlineMediaPlayback:(BOOL)allowsInlineMediaPlayback {
-    _allowsInlineMediaPlayback = allowsInlineMediaPlayback;
+    if (_allowsInlineMediaPlayback != allowsInlineMediaPlayback) {
+        _allowsInlineMediaPlayback = allowsInlineMediaPlayback;
+        if (!_hasStartedNavigation) {
+            _configDirty = YES;
+        }
+    }
 }
 
 - (BOOL)mediaPlaybackRequiresUserAction {
@@ -427,7 +520,12 @@ static Class LC32LoadWKUserScriptClass(void) {
 }
 
 - (void)setMediaPlaybackRequiresUserAction:(BOOL)requiresUserAction {
-    _mediaPlaybackRequiresUserAction = requiresUserAction;
+    if (_mediaPlaybackRequiresUserAction != requiresUserAction) {
+        _mediaPlaybackRequiresUserAction = requiresUserAction;
+        if (!_hasStartedNavigation) {
+            _configDirty = YES;
+        }
+    }
 }
 
 - (BOOL)mediaPlaybackAllowsAirPlay {
@@ -435,7 +533,12 @@ static Class LC32LoadWKUserScriptClass(void) {
 }
 
 - (void)setMediaPlaybackAllowsAirPlay:(BOOL)allowsAirPlay {
-    _mediaPlaybackAllowsAirPlay = allowsAirPlay;
+    if (_mediaPlaybackAllowsAirPlay != allowsAirPlay) {
+        _mediaPlaybackAllowsAirPlay = allowsAirPlay;
+        if (!_hasStartedNavigation) {
+            _configDirty = YES;
+        }
+    }
 }
 
 - (BOOL)suppressesIncrementalRendering {
@@ -443,7 +546,12 @@ static Class LC32LoadWKUserScriptClass(void) {
 }
 
 - (void)setSuppressesIncrementalRendering:(BOOL)suppresses {
-    _suppressesIncrementalRendering = suppresses;
+    if (_suppressesIncrementalRendering != suppresses) {
+        _suppressesIncrementalRendering = suppresses;
+        if (!_hasStartedNavigation) {
+            _configDirty = YES;
+        }
+    }
 }
 
 - (BOOL)keyboardDisplayRequiresUserAction {
@@ -460,11 +568,10 @@ static Class LC32LoadWKUserScriptClass(void) {
 
 - (void)setDetectsPhoneNumbers:(BOOL)detectsPhoneNumbers {
     _detectsPhoneNumbers = detectsPhoneNumbers;
-    if (detectsPhoneNumbers) {
-        _dataDetectorTypes |= (1u << 0); // UIDataDetectorTypePhoneNumber
-    } else {
-        _dataDetectorTypes &= ~(1u << 0);
-    }
+    NSUInteger updated = detectsPhoneNumbers
+        ? (_dataDetectorTypes | (1u << 0)) // UIDataDetectorTypePhoneNumber
+        : (_dataDetectorTypes & ~(1u << 0));
+    [self setDataDetectorTypes:updated];
 }
 
 - (NSInteger)paginationMode {
@@ -506,6 +613,7 @@ static Class LC32LoadWKUserScriptClass(void) {
             [copiedRequest release];
             return;
         }
+        _hasStartedNavigation = YES;
         NSURL *url = copiedRequest.URL;
         if (url && url.isFileURL) {
             SEL loadFileSel = @selector(loadFileURL:allowingReadAccessToURL:);
@@ -549,10 +657,75 @@ static Class LC32LoadWKUserScriptClass(void) {
     void (^doLoad)(void) = ^{
         UIView *wk = [self _lc32EnsureWebView];
         if (wk) {
+            _hasStartedNavigation = YES;
+            NSString *html = copiedString ?: @"";
+            if (copiedURL && copiedURL.isFileURL) {
+                @try {
+                    id config = [wk valueForKey:@"configuration"];
+                    id prefs = config ? [config valueForKey:@"preferences"] : nil;
+                    if (prefs) {
+                        [prefs setValue:@YES forKey:@"allowFileAccessFromFileURLs"];
+                        [prefs setValue:@YES forKey:@"allowUniversalAccessFromFileURLs"];
+                    }
+                } @catch (NSException *) {
+                }
+                SEL loadFileSel = @selector(loadFileURL:allowingReadAccessToURL:);
+                if ([wk respondsToSelector:loadFileSel] && copiedURL.path.length > 0) {
+                    NSFileManager *fm = [NSFileManager defaultManager];
+                    BOOL isDir = NO;
+                    BOOL exists = [fm fileExistsAtPath:copiedURL.path isDirectory:&isDir];
+                    NSURL *dirURL = (exists && isDir)
+                        ? copiedURL
+                        : [copiedURL URLByDeletingLastPathComponent];
+                    BOOL dirIsDir = NO;
+                    if (dirURL && dirURL.path.length > 0 &&
+                        [fm fileExistsAtPath:dirURL.path isDirectory:&dirIsDir] &&
+                        dirIsDir &&
+                        [fm isReadableFileAtPath:dirURL.path]) {
+                        BOOL dirWritable = [fm isWritableFileAtPath:dirURL.path];
+                        NSURL *targetDir = dirWritable
+                            ? dirURL
+                            : [NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES];
+                        NSString *fileName = [NSString stringWithFormat:@"lc32-webview-%@.html",
+                                              [[NSUUID UUID] UUIDString]];
+                        NSURL *tempFileURL = [targetDir URLByAppendingPathComponent:fileName];
+                        NSString *htmlToWrite = html;
+                        if (!dirWritable) {
+                            NSRange baseRange = [html rangeOfString:@"<base "
+                                                            options:NSCaseInsensitiveSearch];
+                            if (baseRange.location == NSNotFound) {
+                                NSString *baseTag = [NSString stringWithFormat:@"<base href=\"%@\">",
+                                                     LC32EscapeHTMLAttribute(dirURL.absoluteString)];
+                                NSRange headRange = [html rangeOfString:@"<head>"
+                                                                options:NSCaseInsensitiveSearch];
+                                if (headRange.location != NSNotFound) {
+                                    NSMutableString *patched = [html mutableCopy];
+                                    [patched insertString:baseTag
+                                                  atIndex:NSMaxRange(headRange)];
+                                    htmlToWrite = [patched autorelease];
+                                } else {
+                                    htmlToWrite = [baseTag stringByAppendingString:html];
+                                }
+                            }
+                        }
+                        NSData *htmlData = [htmlToWrite dataUsingEncoding:NSUTF8StringEncoding];
+                        if (htmlData && [htmlData writeToURL:tempFileURL atomically:YES]) {
+                            [self _lc32RemoveTempHTMLFile];
+                            _tempHTMLPath = [tempFileURL.path copy];
+                            NSURL *accessURL = dirWritable ? dirURL : tempFileURL;
+                            ((id (*)(id, SEL, NSURL *, NSURL *))objc_msgSend)(
+                                wk, loadFileSel, tempFileURL, accessURL);
+                            [copiedString release];
+                            [copiedURL release];
+                            return;
+                        }
+                    }
+                }
+            }
             SEL sel = @selector(loadHTMLString:baseURL:);
             if ([wk respondsToSelector:sel]) {
                 ((id (*)(id, SEL, NSString *, NSURL *))objc_msgSend)(
-                    wk, sel, copiedString ?: @"", copiedURL);
+                    wk, sel, html, copiedURL);
             }
         }
         [copiedString release];
@@ -573,6 +746,7 @@ textEncodingName:(NSString *)textEncodingName
     void (^doLoad)(void) = ^{
         UIView *wk = [self _lc32EnsureWebView];
         if (wk && copiedData) {
+            _hasStartedNavigation = YES;
             SEL sel = @selector(loadData:MIMEType:characterEncodingName:baseURL:);
             if ([wk respondsToSelector:sel]) {
                 ((id (*)(id, SEL, NSData *, NSString *, NSString *, NSURL *))objc_msgSend)(
@@ -624,6 +798,7 @@ textEncodingName:(NSString *)textEncodingName
 - (NSString *)stringByEvaluatingJavaScriptFromString:(NSString *)script {
     if (!script.length) return @"";
     SEL evalSel = @selector(evaluateJavaScript:completionHandler:);
+    const NSTimeInterval timeoutSec = LC32JSEvalTimeoutSeconds();
 
     LC32JSEvalResultBox *box = [[LC32JSEvalResultBox alloc] init];
     if (NSThread.isMainThread) {
@@ -635,17 +810,13 @@ textEncodingName:(NSString *)textEncodingName
         ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(
             wk, evalSel, script, ^(id result, NSError *error) {
                 (void)error;
-                if (result) {
-                    NSString *str = [result isKindOfClass:NSString.class]
-                        ? [(NSString *)result copy]
-                        : [[NSString stringWithFormat:@"%@", result] copy];
-                    [box->_value release];
-                    box->_value = str;
-                }
+                NSString *str = [LC32StringFromJSResult(result) copy];
+                [box->_value release];
+                box->_value = str;
                 box->_done = YES;
             });
-        // Best-effort short bounded pump on main thread without deadlocking.
-        CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 0.15;
+        // Best-effort bounded pump on main thread without deadlocking.
+        CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + timeoutSec;
         while (!box->_done && CFAbsoluteTimeGetCurrent() < deadline) {
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
         }
@@ -671,16 +842,10 @@ textEncodingName:(NSString *)textEncodingName
         ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(
             wk, evalSel, script, ^(id result, NSError *error) {
                 (void)error;
-                if (result) {
-                    NSString *str = [result isKindOfClass:NSString.class]
-                        ? [(NSString *)result copy]
-                        : [[NSString stringWithFormat:@"%@", result] copy];
-                    @synchronized(box) {
-                        [box->_value release];
-                        box->_value = str;
-                    }
-                }
+                NSString *str = [LC32StringFromJSResult(result) copy];
                 @synchronized(box) {
+                    [box->_value release];
+                    box->_value = str;
                     box->_done = YES;
                 }
                 if (box->_sem) {
@@ -688,8 +853,9 @@ textEncodingName:(NSString *)textEncodingName
                 }
             });
     });
+    const int64_t waitMs = (int64_t)(timeoutSec * 1000.0) + 100;
     long timedOut = dispatch_semaphore_wait(
-        sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)));
+        sem, dispatch_time(DISPATCH_TIME_NOW, waitMs * (int64_t)NSEC_PER_MSEC));
     NSString *output = nil;
     @synchronized(box) {
         output = (timedOut == 0 && box->_done && box->_value)
@@ -697,6 +863,211 @@ textEncodingName:(NSString *)textEncodingName
     }
     [box release];
     return [output autorelease];
+}
+
+#pragma mark - Dynamic WKUIDelegate callbacks
+
+- (UIViewController *)_lc32PresentingViewController {
+    UIResponder *responder = self;
+    while (responder) {
+        if ([responder isKindOfClass:[UIViewController class]]) {
+            UIViewController *vc = (UIViewController *)responder;
+            while (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) {
+                vc = vc.presentedViewController;
+            }
+            return vc;
+        }
+        responder = responder.nextResponder;
+    }
+    UIWindow *window = self.window;
+    if (!window) {
+        UIApplication *app = UIApplication.sharedApplication;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        window = app.keyWindow;
+        if (!window) window = app.windows.firstObject;
+#pragma clang diagnostic pop
+        if (!window) {
+            for (UIScene *scene in app.connectedScenes) {
+                if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+                UIWindowScene *ws = (UIWindowScene *)scene;
+                for (UIWindow *candidate in ws.windows) {
+                    if (candidate.isKeyWindow) {
+                        window = candidate;
+                        break;
+                    }
+                    if (!window) window = candidate;
+                }
+                if (window) break;
+            }
+        }
+    }
+    UIViewController *vc = window.rootViewController;
+    while (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) {
+        vc = vc.presentedViewController;
+    }
+    return vc;
+}
+
+- (void)webView:(WKWebView *)webView
+    runJavaScriptAlertPanelWithMessage:(NSString *)message
+                      initiatedByFrame:(WKFrameInfo *)frame
+                     completionHandler:(void (^)(void))completionHandler {
+    void (^done)(void) = [completionHandler copy];
+    if (!NSThread.isMainThread) {
+        NSString *msg = [message copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self webView:webView
+                runJavaScriptAlertPanelWithMessage:msg
+                                  initiatedByFrame:frame
+                                 completionHandler:done];
+            [msg release];
+            [done release];
+        });
+        return;
+    }
+    UIViewController *vc = [self _lc32PresentingViewController];
+    if (!vc) {
+        if (done) done();
+        [done release];
+        return;
+    }
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:nil
+                                            message:message ?: @""
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        (void)action;
+        if (done) done();
+    }]];
+    [vc presentViewController:alert animated:YES completion:nil];
+    [done release];
+}
+
+- (void)webView:(WKWebView *)webView
+    runJavaScriptConfirmPanelWithMessage:(NSString *)message
+                        initiatedByFrame:(WKFrameInfo *)frame
+                       completionHandler:(void (^)(BOOL result))completionHandler {
+    void (^done)(BOOL) = [completionHandler copy];
+    if (!NSThread.isMainThread) {
+        NSString *msg = [message copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self webView:webView
+                runJavaScriptConfirmPanelWithMessage:msg
+                                    initiatedByFrame:frame
+                                   completionHandler:done];
+            [msg release];
+            [done release];
+        });
+        return;
+    }
+    UIViewController *vc = [self _lc32PresentingViewController];
+    if (!vc) {
+        if (done) done(NO);
+        [done release];
+        return;
+    }
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:nil
+                                            message:message ?: @""
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                              style:UIAlertActionStyleCancel
+                                            handler:^(UIAlertAction *action) {
+        (void)action;
+        if (done) done(NO);
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        (void)action;
+        if (done) done(YES);
+    }]];
+    [vc presentViewController:alert animated:YES completion:nil];
+    [done release];
+}
+
+- (void)webView:(WKWebView *)webView
+    runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt
+                              defaultText:(NSString *)defaultText
+                         initiatedByFrame:(WKFrameInfo *)frame
+                        completionHandler:(void (^)(NSString *result))completionHandler {
+    void (^done)(NSString *) = [completionHandler copy];
+    if (!NSThread.isMainThread) {
+        NSString *p = [prompt copy];
+        NSString *def = [defaultText copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self webView:webView
+                runJavaScriptTextInputPanelWithPrompt:p
+                                          defaultText:def
+                                     initiatedByFrame:frame
+                                    completionHandler:done];
+            [p release];
+            [def release];
+            [done release];
+        });
+        return;
+    }
+    UIViewController *vc = [self _lc32PresentingViewController];
+    if (!vc) {
+        if (done) done(nil);
+        [done release];
+        return;
+    }
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:nil
+                                            message:prompt ?: @""
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    __block UITextField *inputField = nil;
+    NSString *initialText = defaultText ?: @"";
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.text = initialText;
+        inputField = textField;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                              style:UIAlertActionStyleCancel
+                                            handler:^(UIAlertAction *action) {
+        (void)action;
+        if (done) done(nil);
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        (void)action;
+        if (done) done(inputField.text ?: @"");
+    }]];
+    [vc presentViewController:alert animated:YES completion:nil];
+    [done release];
+}
+
+- (WKWebView *)webView:(WKWebView *)webView
+    createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+               forNavigationAction:(WKNavigationAction *)navigationAction
+                    windowFeatures:(WKWindowFeatures *)windowFeatures {
+    (void)webView;
+    (void)configuration;
+    (void)windowFeatures;
+    if (navigationAction && !navigationAction.targetFrame) {
+        NSURLRequest *request = navigationAction.request;
+        if (request) {
+            BOOL allow = YES;
+            id delegate = _delegate;
+            SEL shouldStartSel =
+                @selector(webView:shouldStartLoadWithRequest:navigationType:);
+            if (delegate && [delegate respondsToSelector:shouldStartSel]) {
+                NSInteger navType = [self _lc32MapNavigationType:
+                    (NSInteger)navigationAction.navigationType];
+                allow = ((BOOL (*)(id, SEL, id, NSURLRequest *, NSInteger))objc_msgSend)(
+                    delegate, shouldStartSel, self, request, navType);
+            }
+            if (allow) {
+                [self loadRequest:request];
+            }
+        }
+    }
+    return nil;
 }
 
 #pragma mark - Dynamic WKNavigationDelegate callbacks
@@ -758,6 +1129,7 @@ textEncodingName:(NSString *)textEncodingName
 - (void)webView:(id)webView didStartProvisionalNavigation:(id)navigation {
     (void)webView;
     (void)navigation;
+    _hasStartedNavigation = YES;
     _loading = YES;
     id delegate = _delegate;
     SEL sel = @selector(webViewDidStartLoad:);
@@ -806,324 +1178,6 @@ textEncodingName:(NSString *)textEncodingName
 }
 
 @end
-
-#pragma mark - In-memory isolated named UIPasteboard (MRC)
-
-@interface LC32LocalPasteboard : NSObject {
-@private
-    NSString *_name;
-    NSMutableArray<NSMutableDictionary<NSString *, id> *> *_items;
-    NSInteger _changeCount;
-    BOOL _persistent;
-}
-- (instancetype)initWithName:(NSString *)name;
-@end
-
-@implementation LC32LocalPasteboard
-
-- (instancetype)initWithName:(NSString *)name {
-    self = [super init];
-    if (self) {
-        _name = [name copy];
-        _items = [[NSMutableArray alloc] init];
-        _changeCount = 0;
-        _persistent = NO;
-    }
-    return self;
-}
-
-- (void)dealloc {
-    [_name release];
-    [_items release];
-    [super dealloc];
-}
-
-- (NSString *)name {
-    return _name;
-}
-
-- (NSInteger)changeCount {
-    @synchronized(self) {
-        return _changeCount;
-    }
-}
-
-- (NSInteger)numberOfItems {
-    @synchronized(self) {
-        return (NSInteger)_items.count;
-    }
-}
-
-- (BOOL)isPersistent {
-    return _persistent;
-}
-
-- (void)setPersistent:(BOOL)persistent {
-    _persistent = persistent;
-}
-
-- (NSArray<NSDictionary<NSString *, id> *> *)items {
-    @synchronized(self) {
-        return [[_items copy] autorelease];
-    }
-}
-
-- (void)setItems:(NSArray<NSDictionary<NSString *, id> *> *)items {
-    @synchronized(self) {
-        [_items removeAllObjects];
-        for (NSDictionary *item in items) {
-            if ([item isKindOfClass:NSDictionary.class]) {
-                NSMutableDictionary *copy = [item mutableCopy];
-                [_items addObject:copy];
-                [copy release];
-            }
-        }
-        _changeCount += 1;
-    }
-}
-
-- (void)setItems:(NSArray<NSDictionary<NSString *, id> *> *)items
-         options:(NSDictionary *)options {
-    (void)options;
-    [self setItems:items];
-}
-
-- (void)addItems:(NSArray<NSDictionary<NSString *, id> *> *)items {
-    @synchronized(self) {
-        for (NSDictionary *item in items) {
-            if ([item isKindOfClass:NSDictionary.class]) {
-                NSMutableDictionary *copy = [item mutableCopy];
-                [_items addObject:copy];
-                [copy release];
-            }
-        }
-        _changeCount += 1;
-    }
-}
-
-- (NSArray<NSString *> *)pasteboardTypes {
-    @synchronized(self) {
-        if (!_items.count) return @[];
-        return _items.firstObject.allKeys;
-    }
-}
-
-- (BOOL)containsPasteboardTypes:(NSArray<NSString *> *)pasteboardTypes {
-    @synchronized(self) {
-        if (!_items.count) return NO;
-        NSDictionary *first = _items.firstObject;
-        for (NSString *type in pasteboardTypes) {
-            if (first[type]) return YES;
-        }
-        return NO;
-    }
-}
-
-- (NSData *)dataForPasteboardType:(NSString *)pasteboardType {
-    if (!pasteboardType) return nil;
-    @synchronized(self) {
-        if (!_items.count) return nil;
-        id value = _items.firstObject[pasteboardType];
-        if ([value isKindOfClass:NSData.class]) return value;
-        if ([value isKindOfClass:NSString.class]) {
-            return [(NSString *)value dataUsingEncoding:NSUTF8StringEncoding];
-        }
-        return nil;
-    }
-}
-
-- (id)valueForPasteboardType:(NSString *)pasteboardType {
-    if (!pasteboardType) return nil;
-    @synchronized(self) {
-        if (!_items.count) return nil;
-        return _items.firstObject[pasteboardType];
-    }
-}
-
-- (void)setData:(NSData *)data forPasteboardType:(NSString *)pasteboardType {
-    if (!pasteboardType) return;
-    @synchronized(self) {
-        if (!_items.count) {
-            NSMutableDictionary *dict = [[NSMutableDictionary alloc] init];
-            [_items addObject:dict];
-            [dict release];
-        }
-        if (data) {
-            _items.firstObject[pasteboardType] = data;
-        } else {
-            [_items.firstObject removeObjectForKey:pasteboardType];
-        }
-        _changeCount += 1;
-    }
-}
-
-- (void)setValue:(id)value forPasteboardType:(NSString *)pasteboardType {
-    if (!pasteboardType) return;
-    @synchronized(self) {
-        if (!_items.count) {
-            NSMutableDictionary *dict = [[NSMutableDictionary alloc] init];
-            [_items addObject:dict];
-            [dict release];
-        }
-        if (value) {
-            _items.firstObject[pasteboardType] = value;
-        } else {
-            [_items.firstObject removeObjectForKey:pasteboardType];
-        }
-        _changeCount += 1;
-    }
-}
-
-- (NSString *)string {
-    id val = [self valueForPasteboardType:@"public.utf8-plain-text"];
-    if ([val isKindOfClass:NSString.class]) return val;
-    if ([val isKindOfClass:NSData.class]) {
-        return [[[NSString alloc] initWithData:val
-                                      encoding:NSUTF8StringEncoding] autorelease];
-    }
-    return nil;
-}
-
-- (void)setString:(NSString *)string {
-    [self setValue:string forPasteboardType:@"public.utf8-plain-text"];
-}
-
-- (NSArray<NSString *> *)strings {
-    NSString *s = self.string;
-    return s ? @[s] : nil;
-}
-
-- (void)setStrings:(NSArray<NSString *> *)strings {
-    self.string = strings.firstObject;
-}
-
-- (NSURL *)URL {
-    id val = [self valueForPasteboardType:@"public.url"];
-    if ([val isKindOfClass:NSURL.class]) return val;
-    if ([val isKindOfClass:NSString.class]) return [NSURL URLWithString:val];
-    return nil;
-}
-
-- (void)setURL:(NSURL *)URL {
-    [self setValue:URL forPasteboardType:@"public.url"];
-}
-
-- (NSArray<NSURL *> *)URLs {
-    NSURL *u = self.URL;
-    return u ? @[u] : nil;
-}
-
-- (void)setURLs:(NSArray<NSURL *> *)URLs {
-    self.URL = URLs.firstObject;
-}
-
-- (UIImage *)image {
-    id val = [self valueForPasteboardType:@"public.image"];
-    return [val isKindOfClass:UIImage.class] ? val : nil;
-}
-
-- (void)setImage:(UIImage *)image {
-    [self setValue:image forPasteboardType:@"public.image"];
-}
-
-- (NSArray<UIImage *> *)images {
-    UIImage *img = self.image;
-    return img ? @[img] : nil;
-}
-
-- (void)setImages:(NSArray<UIImage *> *)images {
-    self.image = images.firstObject;
-}
-
-- (UIColor *)color {
-    id val = [self valueForPasteboardType:@"com.apple.uikit.color"];
-    return [val isKindOfClass:UIColor.class] ? val : nil;
-}
-
-- (void)setColor:(UIColor *)color {
-    [self setValue:color forPasteboardType:@"com.apple.uikit.color"];
-}
-
-- (NSArray<UIColor *> *)colors {
-    UIColor *c = self.color;
-    return c ? @[c] : nil;
-}
-
-- (void)setColors:(NSArray<UIColor *> *)colors {
-    self.color = colors.firstObject;
-}
-
-@end
-
-static NSMutableDictionary<NSString *, LC32LocalPasteboard *> *LC32LocalPasteboards(void) {
-    static NSMutableDictionary *sPasteboards = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        sPasteboards = [[NSMutableDictionary alloc] init];
-    });
-    return sPasteboards;
-}
-
-static BOOL LC32IsIsolatedPasteboardName(NSString *name) {
-    if (!name || !name.length) return NO;
-    if ([name isEqualToString:UIPasteboardNameGeneral]) return NO;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    if ([name isEqualToString:UIPasteboardNameFind]) return NO;
-#pragma clang diagnostic pop
-    return YES;
-}
-
-@interface UIPasteboard (LC32LocalIsolation)
-+ (UIPasteboard *)lc32_guestPasteboardWithName:(NSString *)name create:(BOOL)create;
-+ (void)lc32_guestRemovePasteboardWithName:(NSString *)name;
-@end
-
-@implementation UIPasteboard (LC32LocalIsolation)
-
-+ (void)load {
-    Class meta = object_getClass(self);
-    LC32RegisterHostSelectorHook(meta, @selector(pasteboardWithName:create:),
-        {@selector(lc32_guestPasteboardWithName:create:), nullptr});
-    LC32RegisterHostSelectorHook(meta, @selector(removePasteboardWithName:),
-        {@selector(lc32_guestRemovePasteboardWithName:), nullptr});
-}
-
-+ (UIPasteboard *)lc32_guestPasteboardWithName:(NSString *)name create:(BOOL)create {
-    if (LC32IsIsolatedPasteboardName(name)) {
-        NSMutableDictionary *table = LC32LocalPasteboards();
-        @synchronized(table) {
-            LC32LocalPasteboard *pb = table[name];
-            if (!pb && create) {
-                pb = [[LC32LocalPasteboard alloc] initWithName:name];
-                table[name] = pb;
-                [pb release];
-            }
-            return (UIPasteboard *)pb;
-        }
-    }
-    const SEL original = @selector(pasteboardWithName:create:);
-    using Factory = UIPasteboard *(*)(id, SEL, NSString *, BOOL);
-    return ((Factory)LC32NativeHostMethod(self, original))(
-        self, original, name, create);
-}
-
-+ (void)lc32_guestRemovePasteboardWithName:(NSString *)name {
-    if (LC32IsIsolatedPasteboardName(name)) {
-        NSMutableDictionary *table = LC32LocalPasteboards();
-        @synchronized(table) {
-            [table removeObjectForKey:name];
-        }
-        return;
-    }
-    const SEL original = @selector(removePasteboardWithName:);
-    using Remover = void (*)(id, SEL, NSString *);
-    ((Remover)LC32NativeHostMethod(self, original))(self, original, name);
-}
-
-@end
-
-static Class sHostUIWebViewClass = Nil;
 
 static id LC32UIWebViewAllocHook(id self, SEL _cmd) {
     if (self == sHostUIWebViewClass && LC32ShouldForceWKWebView()) {

@@ -24,6 +24,7 @@
 - (CGRect)lc32_guestScreenNativeBounds;
 - (CGRect)lc32_classicScreenBounds;
 - (CGRect)lc32_classicApplicationFrame;
+- (id<UICoordinateSpace>)lc32_fixedCoordinateSpace;
 @end
 
 namespace {
@@ -276,6 +277,129 @@ CGFloat LegacyScale(UIScreen *screen, CGFloat nativeScale) {
 }
 @end
 
+/* Clean-room upright coordinate space wrapper (MRC — no ARC!). Reports
+ * portrait-ordered guest bounds for UIScreen.fixedCoordinateSpace and maps
+ * points/rects between the guest upright space and any other coordinate space. */
+@interface LC32FixedCoordinateSpace : NSObject <UICoordinateSpace> {
+@private
+    UIScreen *_screen;
+    id<UICoordinateSpace> _nativeSpace;
+}
+- (instancetype)initWithScreen:(UIScreen *)screen
+                   nativeSpace:(id<UICoordinateSpace>)nativeSpace;
+@end
+
+@implementation LC32FixedCoordinateSpace
+
+- (instancetype)initWithScreen:(UIScreen *)screen
+                   nativeSpace:(id<UICoordinateSpace>)nativeSpace {
+    self = [super init];
+    if(self) {
+        _screen = screen;
+        _nativeSpace = [nativeSpace retain];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [_nativeSpace release];
+    [super dealloc];
+}
+
+- (CGRect)bounds {
+    LC32ClassicScreenGeometry saved;
+    if(!IPadClassicScreenDisabled() && LC32GetClassicScreenGeometry(_screen, &saved)) {
+        const CGFloat w = saved.bounds.size.width;
+        const CGFloat h = saved.bounds.size.height;
+        if(std::isfinite(w) && std::isfinite(h) && w > 0 && h > 0) {
+            return CGRectMake(0, 0, std::min(w, h), std::max(w, h));
+        }
+    }
+    const CGRect nativeBounds = _nativeSpace ? _nativeSpace.bounds : CGRectZero;
+    const CGFloat w = nativeBounds.size.width;
+    const CGFloat h = nativeBounds.size.height;
+    if(std::isfinite(w) && std::isfinite(h) && w > 0 && h > 0) {
+        return CGRectMake(0, 0, std::min(w, h), std::max(w, h));
+    }
+    return nativeBounds;
+}
+
+- (CGPoint)scalePoint:(CGPoint)point fromSize:(CGSize)fromSize toSize:(CGSize)toSize {
+    if(fromSize.width <= 0 || fromSize.height <= 0 ||
+            toSize.width <= 0 || toSize.height <= 0 ||
+            !std::isfinite(fromSize.width) || !std::isfinite(fromSize.height) ||
+            !std::isfinite(toSize.width) || !std::isfinite(toSize.height)) {
+        return point;
+    }
+    return CGPointMake(point.x * (toSize.width / fromSize.width),
+                       point.y * (toSize.height / fromSize.height));
+}
+
+- (CGRect)scaleRect:(CGRect)rect fromSize:(CGSize)fromSize toSize:(CGSize)toSize {
+    if(fromSize.width <= 0 || fromSize.height <= 0 ||
+            toSize.width <= 0 || toSize.height <= 0 ||
+            !std::isfinite(fromSize.width) || !std::isfinite(fromSize.height) ||
+            !std::isfinite(toSize.width) || !std::isfinite(toSize.height)) {
+        return rect;
+    }
+    const CGFloat sx = toSize.width / fromSize.width;
+    const CGFloat sy = toSize.height / fromSize.height;
+    return CGRectMake(rect.origin.x * sx, rect.origin.y * sy,
+                      rect.size.width * sx, rect.size.height * sy);
+}
+
+- (CGPoint)convertPoint:(CGPoint)point toCoordinateSpace:(id<UICoordinateSpace>)coordinateSpace {
+    if(!coordinateSpace || coordinateSpace == self || !_nativeSpace) return point;
+    const CGPoint nativePoint = [self scalePoint:point
+                                        fromSize:self.bounds.size
+                                          toSize:_nativeSpace.bounds.size];
+    if(coordinateSpace == _nativeSpace) return nativePoint;
+    return [_nativeSpace convertPoint:nativePoint toCoordinateSpace:coordinateSpace];
+}
+
+- (CGPoint)convertPoint:(CGPoint)point fromCoordinateSpace:(id<UICoordinateSpace>)coordinateSpace {
+    if(!coordinateSpace || coordinateSpace == self || !_nativeSpace) return point;
+    const CGPoint nativePoint = (coordinateSpace == _nativeSpace)
+        ? point
+        : [_nativeSpace convertPoint:point fromCoordinateSpace:coordinateSpace];
+    return [self scalePoint:nativePoint
+                   fromSize:_nativeSpace.bounds.size
+                     toSize:self.bounds.size];
+}
+
+- (CGRect)convertRect:(CGRect)rect toCoordinateSpace:(id<UICoordinateSpace>)coordinateSpace {
+    if(!coordinateSpace || coordinateSpace == self || !_nativeSpace) return rect;
+    const CGRect nativeRect = [self scaleRect:rect
+                                     fromSize:self.bounds.size
+                                       toSize:_nativeSpace.bounds.size];
+    if(coordinateSpace == _nativeSpace) return nativeRect;
+    return [_nativeSpace convertRect:nativeRect toCoordinateSpace:coordinateSpace];
+}
+
+- (CGRect)convertRect:(CGRect)rect fromCoordinateSpace:(id<UICoordinateSpace>)coordinateSpace {
+    if(!coordinateSpace || coordinateSpace == self || !_nativeSpace) return rect;
+    const CGRect nativeRect = (coordinateSpace == _nativeSpace)
+        ? rect
+        : [_nativeSpace convertRect:rect fromCoordinateSpace:coordinateSpace];
+    return [self scaleRect:nativeRect
+                  fromSize:_nativeSpace.bounds.size
+                    toSize:self.bounds.size];
+}
+
+@end
+
+@implementation UIScreen (LC32FixedCoordinateSpaceHook)
+- (id<UICoordinateSpace>)lc32_fixedCoordinateSpace {
+    const SEL selector = @selector(fixedCoordinateSpace);
+    using Getter = id<UICoordinateSpace> (*)(id, SEL);
+    id<UICoordinateSpace> nativeSpace =
+        ((Getter)LC32NativeHostMethod(self, selector))(self, selector);
+    if(!nativeSpace) return nil;
+    return [[[LC32FixedCoordinateSpace alloc]
+        initWithScreen:self nativeSpace:nativeSpace] autorelease];
+}
+@end
+
 LC32ClassicScreenGeometry LC32CaptureGuestScreenGeometry(UIScreen *screen) {
     // Preserve the effective application scale, including older UIKit's
     // caller-sensitive mode API; do not reconstruct it from the native scale
@@ -308,6 +432,10 @@ LC32ClassicScreenGeometry LC32CaptureGuestScreenGeometry(UIScreen *screen) {
     if(class_getInstanceMethod(screenClass, @selector(nativeBounds)) != nullptr) {
         LC32RegisterHostSelectorHook(screenClass, @selector(nativeBounds),
             {@selector(lc32_guestScreenNativeBounds), nullptr});
+    }
+    if(class_getInstanceMethod(screenClass, @selector(fixedCoordinateSpace)) != nullptr) {
+        LC32RegisterHostSelectorHook(screenClass, @selector(fixedCoordinateSpace),
+            {@selector(lc32_fixedCoordinateSpace), nullptr});
     }
 }
 @end

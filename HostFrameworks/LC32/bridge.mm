@@ -3086,6 +3086,238 @@ static LC32CollectionDispatchInfo LC32ClassifyCollectionDispatch(
     return info;
 }
 
+static std::atomic<uint64_t> gHostSelectorPlanCacheEpoch{1};
+
+void LC32InvalidateHostSelectorPlanCache(void) {
+    gHostSelectorPlanCacheEpoch.fetch_add(1, std::memory_order_release);
+}
+
+enum class LC32HostReturnKind : u8 {
+    Integer,
+    Float,
+    Double,
+};
+
+struct LC32HostSelectorArgPlan {
+    u8 typeChar = 0;
+    u8 pointeeTypeChar = 0;
+    bool isBlock = false;
+    bool isObject = false;
+    bool isPointerToObject = false;
+    bool isNSRange = false;
+    bool isNSDecimal = false;
+    bool isAggregate = false;
+    bool isValidObjectArrayCountType = false;
+    bool hasExactRawSlotCount = false;
+    u8 rawSlotCount = 1;
+    u16 aggregateNativeSize = 0;
+    u16 aggregateNativeAlign = 0;
+};
+
+struct LC32HostSelectorPlan {
+    Class rawDispatchClass = nullptr;
+    SEL originalSelector = nullptr;
+    u64 cacheEpoch = 0;
+    u64 hookGeneration = 0;
+    Class dispatchClass = nullptr;
+    SEL resolvedSelector = nullptr;
+    LC32HostSelectorHook hook = {};
+    Method method = nullptr;
+    u32 methodArgumentCount = 0;
+    bool invokeSuper = false;
+    bool isMetaClass = false;
+    bool hasMethodSignature = false;
+    bool usesHostStackVarargs = false;
+    bool isZeroArgFixedMethod = false;
+    bool isInitializerFamily = false;
+    LC32HostReturnKind returnKind = LC32HostReturnKind::Integer;
+    bool returnsObject = false;
+    bool returnsBlock = false;
+    bool returnsNSRange = false;
+    char returnHFA = 0;
+    u8 returnHFACount = 0;
+    u16 indirectStructReturnSize = 0;
+    u8 requiredRawSlots = 9;
+    int8_t objectArrayCountArgIndex = -1;
+    LC32CollectionDispatchInfo collectionInfo = {};
+    LC32HostSelectorArgPlan args[9] = {};
+};
+
+constexpr size_t kLC32HostSelectorPlanCacheSize = 512;
+
+static inline size_t LC32HostSelectorPlanSlot(Class cls, SEL sel) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(cls);
+    const uintptr_t b = reinterpret_cast<uintptr_t>(sel);
+    uintptr_t h = (a >> 4) ^ ((b >> 3) * 0x9e3779b97f4a7c15ull);
+    h ^= h >> 16;
+    return static_cast<size_t>(h) & (kLC32HostSelectorPlanCacheSize - 1);
+}
+
+static inline const char *LC32SkipTypeQualifiers(const char *type) {
+    while(type && *type && strchr("rnNoORVA", *type)) {
+        type++;
+    }
+    return type;
+}
+
+static void LC32BuildHostSelectorPlan(
+        LC32HostSelectorPlan &plan,
+        Class rawDispatchClass,
+        SEL originalSelector,
+        Class dispatchClass,
+        bool invokeSuper,
+        bool isMetaClass,
+        const LC32HostSelectorHook &hook,
+        SEL resolvedSelector,
+        Method method,
+        NSMethodSignature *forwardingSignature,
+        u64 cacheEpoch,
+        u64 hookGeneration) {
+    plan = {};
+    plan.rawDispatchClass = rawDispatchClass;
+    plan.originalSelector = originalSelector;
+    plan.cacheEpoch = cacheEpoch;
+    plan.hookGeneration = hookGeneration;
+    plan.dispatchClass = dispatchClass;
+    plan.resolvedSelector = resolvedSelector;
+    plan.hook = hook;
+    plan.method = method;
+    plan.invokeSuper = invokeSuper;
+    plan.isMetaClass = isMetaClass;
+
+    const NSUInteger methodArgumentCount = method
+        ? method_getNumberOfArguments(method)
+        : [forwardingSignature numberOfArguments];
+    plan.methodArgumentCount = (u32)methodArgumentCount;
+    plan.hasMethodSignature =
+        (method || forwardingSignature) && methodArgumentCount >= 2;
+    plan.usesHostStackVarargs =
+        LC32SelectorUsesHostStackVarargs(resolvedSelector);
+    plan.isZeroArgFixedMethod =
+        plan.hasMethodSignature && !plan.usesHostStackVarargs &&
+        methodArgumentCount == 2;
+    plan.isInitializerFamily =
+        LC32SelectorIsInInitializerFamily(resolvedSelector);
+
+    auto copyArgumentType = [&](NSUInteger index) -> char * {
+        if(method) return method_copyArgumentType(method, (unsigned int)index);
+        if(!forwardingSignature || index >= methodArgumentCount) return nullptr;
+        const char *type =
+            [forwardingSignature getArgumentTypeAtIndex:index];
+        return type ? strdup(type) : nullptr;
+    };
+    auto copyReturnType = [&]() -> char * {
+        if(method) return method_copyReturnType(method);
+        const char *type = [forwardingSignature methodReturnType];
+        return type ? strdup(type) : nullptr;
+    };
+
+    if(plan.hasMethodSignature) {
+        const unsigned int argCount =
+            (unsigned int)MIN(methodArgumentCount - 2, (NSUInteger)9);
+        bool needObjectArrayCountIndex = false;
+        size_t rawSlots = 0;
+        bool exactRawSlots = (methodArgumentCount - 2) <= 9;
+        for(unsigned int index = 0; index < argCount; index++) {
+            LC32HostSelectorArgPlan &ap = plan.args[index];
+            char *argumentType = copyArgumentType(index + 2);
+            if(!argumentType) {
+                exactRawSlots = false;
+                continue;
+            }
+            const char *unqual = LC32SkipTypeQualifiers(argumentType);
+            ap.typeChar = (u8)*unqual;
+            ap.isBlock = unqual[0] == '@' && unqual[1] == '?';
+            ap.isObject = unqual[0] == '@' && !ap.isBlock;
+            ap.isPointerToObject = unqual[0] == '^' && unqual[1] == '@';
+            ap.isValidObjectArrayCountType =
+                strchr("CILQS", *unqual) != nullptr;
+            if(ap.isPointerToObject) needObjectArrayCountIndex = true;
+            if(*unqual == '^') {
+                const char *pointee = LC32SkipTypeQualifiers(unqual + 1);
+                ap.pointeeTypeChar = (u8)*pointee;
+            }
+            if(*unqual == '{' || *unqual == '(') {
+                ap.isAggregate = true;
+                ap.isNSRange = (*unqual == '{') && LC32NativeNSRangeType(unqual);
+                ap.isNSDecimal = LC32NativeNSDecimalType(unqual);
+                NSUInteger nativeSize = 0;
+                NSUInteger nativeAlignment = 0;
+                if(ap.isNSDecimal) {
+                    nativeSize = sizeof(NSDecimal);
+                    nativeAlignment = alignof(NSDecimal);
+                } else {
+                    NSGetSizeAndAlignment(unqual, &nativeSize, &nativeAlignment);
+                }
+                if(nativeSize <= UINT16_MAX) {
+                    ap.aggregateNativeSize = (u16)nativeSize;
+                }
+                if(nativeAlignment <= UINT16_MAX) {
+                    ap.aggregateNativeAlign = (u16)nativeAlignment;
+                }
+                if(exactRawSlots) {
+                    if(ap.isNSRange) {
+                        if(rawSlots == 5) rawSlots = 6;
+                        rawSlots += 2;
+                        ap.hasExactRawSlotCount = true;
+                        ap.rawSlotCount = 2;
+                    } else if(nativeSize) {
+                        const size_t slots =
+                            (nativeSize + sizeof(u64) - 1) / sizeof(u64);
+                        rawSlots += slots;
+                        ap.hasExactRawSlotCount = true;
+                        ap.rawSlotCount = (u8)MIN(slots, (size_t)UINT8_MAX);
+                    } else {
+                        exactRawSlots = false;
+                    }
+                }
+            } else {
+                ap.hasExactRawSlotCount = true;
+                ap.rawSlotCount = 1;
+                if(exactRawSlots) rawSlots += 1;
+            }
+            free(argumentType);
+        }
+        if(needObjectArrayCountIndex) {
+            const int idx = LC32UniqueSelectorArgumentIndexNamed(
+                resolvedSelector, "count");
+            if(idx >= 0 && idx < 127) {
+                plan.objectArrayCountArgIndex = (int8_t)idx;
+            }
+        }
+        if(exactRawSlots) {
+            plan.requiredRawSlots = (u8)std::min<size_t>(rawSlots, 9u);
+        }
+
+        char *returnType = copyReturnType();
+        if(returnType) {
+            const char *unqual = LC32SkipTypeQualifiers(returnType);
+            if(*unqual == 'f') {
+                plan.returnKind = LC32HostReturnKind::Float;
+            } else if(*unqual == 'd') {
+                plan.returnKind = LC32HostReturnKind::Double;
+            }
+            plan.returnsBlock = unqual[0] == '@' && unqual[1] == '?';
+            plan.returnsObject = unqual[0] == '@' && !plan.returnsBlock;
+            plan.returnsNSRange = LC32NativeNSRangeType(unqual);
+            LC32PODType pod = {};
+            if(LC32PODStructType(unqual, true, &pod)) {
+                plan.returnHFA = LC32PODHomogeneousFloat(&pod);
+                plan.returnHFACount = (u8)pod.count;
+                if(pod.size > 16 && !plan.returnHFA &&
+                   pod.size <= UINT16_MAX) {
+                    plan.indirectStructReturnSize = (u16)pod.size;
+                }
+            }
+            free(returnType);
+        }
+    }
+
+    plan.collectionInfo = LC32ClassifyCollectionDispatch(
+        dispatchClass, resolvedSelector, isMetaClass, plan.returnsObject,
+        plan.isInitializerFamily);
+}
+
 static void LC32PublishHostExceptionContext(const char *receiverClassName,
         SEL selector, NSException *raised);
 
@@ -3208,80 +3440,119 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
             return 0;
         }
     }
-    if(invokeSuper) {
-        do {
-            dispatchClass = class_getSuperclass(dispatchClass);
-        } while(dispatchClass && [(id)dispatchClass isGuestClass]);
+    Class rawDispatchClass = dispatchClass;
+    const u64 cacheEpoch =
+        gHostSelectorPlanCacheEpoch.load(std::memory_order_acquire);
+    const u64 hookGeneration = LC32HostSelectorHookGeneration();
+    static thread_local std::unique_ptr<
+        std::array<LC32HostSelectorPlan, kLC32HostSelectorPlanCacheSize>>
+        planCache;
+    LC32HostSelectorPlan localPlan;
+    const LC32HostSelectorPlan *activePlan = nullptr;
+    size_t planSlot = 0;
+    if(rawDispatchClass && originalSelector) {
+        if(!planCache) {
+            planCache = std::make_unique<
+                std::array<LC32HostSelectorPlan,
+                           kLC32HostSelectorPlanCacheSize>>();
+        }
+        planSlot = LC32HostSelectorPlanSlot(rawDispatchClass, originalSelector);
+        const LC32HostSelectorPlan &cached = (*planCache)[planSlot];
+        if(cached.method &&
+           cached.cacheEpoch == cacheEpoch &&
+           cached.hookGeneration == hookGeneration &&
+           cached.rawDispatchClass == rawDispatchClass &&
+           cached.originalSelector == originalSelector) {
+            activePlan = &cached;
+            dispatchClass = cached.dispatchClass;
+            selector = cached.resolvedSelector;
+            host_cmd = (u64)selector;
+        }
     }
-    const LC32HostSelectorHook hook = LC32FindHostSelectorHook(dispatchClass, selector);
-    if(hook.replacement) {
-        selector = hook.replacement;
-        host_cmd = (u64)selector;
-    }
-    Method method = dispatchClass
-        ? class_getInstanceMethod(dispatchClass, selector)
-        : nullptr;
-    if(!method && invokeSuper) {
-        LC32OperationTraceRawSelector(receiver, originalSelector, 0);
-        /*
-         * A guest-backed mirror forwarded this message to the host, but the
-         * host class chain has no implementation for it.  The guest framework
-         * shims (e.g. the iOS-10 UITableView) carry delegate-callback methods
-         * such as scrollViewDidEndDecelerating: which the newer host UIKit
-         * refactored away, so the mirror legitimately responds to them while
-         * the host dispatch finds nothing.  Real iOS would run the class's
-         * own inherited implementation; the correct emulation is a no-op, not
-         * raising "unrecognized selector" through the host forwarder.
-         */
-        printf("LC32: host dispatch for %s on guest-mirror %s has no "
-               "implementation; ignoring\n",
-               sel_getName(selector),
-               receiver ? class_getName(object_getClass(receiver)) : "<nil>");
-        return 0;
-    }
-    /* A native object may implement a selector through Objective-C message
-     * forwarding without installing a concrete Method. GameKit uses this
-     * for achievement properties, including double-valued accessors. Their
-     * forwarding signature is still authoritative for the native ABI; an
-     * integer-only fallback would read x0 instead of the returned d0.
-     *
-     * Keep ordinary Method lookups on their existing fast path. Only query
-     * native receivers after the missing guest-super case above has exited:
-     * a mirror's signature can describe ARM32 guest code or reenter it.
-     * Hold the returned signature for this invocation, not in a global cache,
-     * since forwarding can depend on the individual receiver's current state. */
+    LC32HostSelectorHook hook = activePlan ? activePlan->hook : LC32HostSelectorHook{};
+    Method method = activePlan ? activePlan->method : nullptr;
     LC32HostInvocationReceiverGuard forwardingSignatureGuard;
     NSMethodSignature *forwardingSignature = nil;
-    if(!method && receiver) {
-        LC32GuestHostCallQuiescence quiescence;
-        @try {
-            forwardingSignature = [receiver methodSignatureForSelector:selector];
-        } @catch(NSException *exc) {
-            if(LC32IsGuestCrashException(exc)) {
-                @throw;
-            }
-            fprintf(stderr,
-                "LC32: NSProxy/forwarding methodSignatureForSelector: %s "
-                "raised %s (%s); ignoring\n",
-                selector ? sel_getName(selector) : "<null>",
-                exc.name.UTF8String ?: "?",
-                exc.reason.UTF8String ?: "?");
-            forwardingSignature = nil;
+    if(!activePlan) {
+        if(invokeSuper) {
+            do {
+                dispatchClass = class_getSuperclass(dispatchClass);
+            } while(dispatchClass && [(id)dispatchClass isGuestClass]);
         }
-        forwardingSignatureGuard.acquireUnmapped(forwardingSignature);
+        hook = LC32FindHostSelectorHook(dispatchClass, selector);
+        if(hook.replacement) {
+            selector = hook.replacement;
+            host_cmd = (u64)selector;
+        }
+        method = dispatchClass
+            ? class_getInstanceMethod(dispatchClass, selector)
+            : nullptr;
+        if(!method && invokeSuper) {
+            LC32OperationTraceRawSelector(receiver, originalSelector, 0);
+            /*
+             * A guest-backed mirror forwarded this message to the host, but the
+             * host class chain has no implementation for it.  The guest framework
+             * shims (e.g. the iOS-10 UITableView) carry delegate-callback methods
+             * such as scrollViewDidEndDecelerating: which the newer host UIKit
+             * refactored away, so the mirror legitimately responds to them while
+             * the host dispatch finds nothing.  Real iOS would run the class's
+             * own inherited implementation; the correct emulation is a no-op, not
+             * raising "unrecognized selector" through the host forwarder.
+             */
+            printf("LC32: host dispatch for %s on guest-mirror %s has no "
+                   "implementation; ignoring\n",
+                   sel_getName(selector),
+                   receiver ? class_getName(object_getClass(receiver)) : "<nil>");
+            return 0;
+        }
+        /* A native object may implement a selector through Objective-C message
+         * forwarding without installing a concrete Method. GameKit uses this
+         * for achievement properties, including double-valued accessors. Their
+         * forwarding signature is still authoritative for the native ABI; an
+         * integer-only fallback would read x0 instead of the returned d0.
+         *
+         * Keep ordinary Method lookups on their existing fast path. Only query
+         * native receivers after the missing guest-super case above has exited:
+         * a mirror's signature can describe ARM32 guest code or reenter it.
+         * Hold the returned signature for this invocation, not in a global cache,
+         * since forwarding can depend on the individual receiver's current state. */
+        if(!method && receiver) {
+            LC32GuestHostCallQuiescence quiescence;
+            @try {
+                forwardingSignature = [receiver methodSignatureForSelector:selector];
+            } @catch(NSException *exc) {
+                if(LC32IsGuestCrashException(exc)) {
+                    @throw;
+                }
+                fprintf(stderr,
+                    "LC32: NSProxy/forwarding methodSignatureForSelector: %s "
+                    "raised %s (%s); ignoring\n",
+                    selector ? sel_getName(selector) : "<null>",
+                    exc.name.UTF8String ?: "?",
+                    exc.reason.UTF8String ?: "?");
+                forwardingSignature = nil;
+            }
+            forwardingSignatureGuard.acquireUnmapped(forwardingSignature);
+        }
+        LC32BuildHostSelectorPlan(
+            localPlan, rawDispatchClass, originalSelector, dispatchClass,
+            invokeSuper, isMetaClass, hook, selector, method,
+            forwardingSignature, cacheEpoch, hookGeneration);
+        if(method && rawDispatchClass && originalSelector && planCache) {
+            (*planCache)[planSlot] = localPlan;
+            activePlan = &(*planCache)[planSlot];
+        } else {
+            activePlan = &localPlan;
+        }
     }
-    const NSUInteger methodArgumentCount = method
-        ? method_getNumberOfArguments(method)
-        : [forwardingSignature numberOfArguments];
-    const bool hasMethodSignature =
-        (method || forwardingSignature) && methodArgumentCount >= 2;
+    const NSUInteger methodArgumentCount = activePlan->methodArgumentCount;
+    const bool hasMethodSignature = activePlan->hasMethodSignature;
 
     // Read all 9 guest argument slots in ONE permission-checked 72-byte copy
     // instead of nine MemoryRead64 calls. Fixed 0-arg methods skip the read.
     // If the bulk read fails (guard page within 72 bytes of SP), fall back to
     // per-slot checked reads up to the first unreadable slot.
-    const bool usesHostStackVarargs =
-        LC32SelectorUsesHostStackVarargs(selector);
+    const bool usesHostStackVarargs = activePlan->usesHostStackVarargs;
     u64 args[9] = {};
     size_t slotsRead = 0;
     auto faultGuestArgSlot = [&](size_t slotIndex) {
@@ -3296,8 +3567,7 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
         (void)Dynarmic_current_user_callbacks()->MemoryRead64(
             static_cast<u32>(faultAddr));
     };
-    const bool isZeroArgFixedMethod =
-        hasMethodSignature && !usesHostStackVarargs && methodArgumentCount == 2;
+    const bool isZeroArgFixedMethod = activePlan->isZeroArgFixedMethod;
     if(!isZeroArgFixedMethod) {
         if(LC32ReadGuestBytesChecked(va_args, args, sizeof(args))) {
             slotsRead = 9;
@@ -3364,49 +3634,43 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
             [forwardingSignature getArgumentTypeAtIndex:index];
         return type ? strdup(type) : nullptr;
     };
-    auto copyReturnType = [&]() -> char * {
-        if(method) return method_copyReturnType(method);
-        const char *type = [forwardingSignature methodReturnType];
-        return type ? strdup(type) : nullptr;
-    };
 
     bool hasTaggedAggregate = false;
     if(hasMethodSignature) {
         const unsigned int argumentCount =
             (unsigned int)MIN(methodArgumentCount - 2, (NSUInteger)9);
         for(unsigned int index = 0; index < argumentCount; index++) {
-            char *argumentType = copyArgumentType(index + 2);
-            if(!argumentType) continue;
-            const char *unqualifiedType = argumentType;
-            while(*unqualifiedType &&
-                    strchr("rnNoORVA", *unqualifiedType)) {
-                unqualifiedType++;
-            }
-            if(unqualifiedType[0] == '@' &&
-               unqualifiedType[1] != '?') {
+            const LC32HostSelectorArgPlan &argPlan = activePlan->args[index];
+            const char argType = (char)argPlan.typeChar;
+            if(!argType) continue;
+            if(argPlan.isObject) {
                 LC32TraceNativeNetworkObject(
                     "guest->host", selector, index, (id)args[index]);
             }
-            if(unqualifiedType[0] == '@' &&
+            if((argPlan.isObject || argPlan.isBlock) &&
                     LC32BlockArgumentTraceEnabled()) {
                 id nativeBlock = (id)args[index];
                 const char *argumentClass = nativeBlock
                     ? class_getName(object_getClass(nativeBlock))
                     : nullptr;
                 const bool isNativeBlock =
-                    unqualifiedType[1] == '?' ||
+                    argPlan.isBlock ||
                     (argumentClass && strstr(argumentClass, "Block"));
                 if(isNativeBlock) {
+                    char *declaredType = copyArgumentType(index + 2);
+                    const char *declaredUnqual =
+                        declaredType ? LC32SkipTypeQualifiers(declaredType) : "?";
                     fprintf(stderr,
                         "LC32 block argument: -[%s %s] index=%u "
                         "declared=%s native=%p class=%s guest=0x%08x\n",
                         receiver
                             ? class_getName(object_getClass(receiver))
                             : "(null)",
-                        sel_getName(selector), index, unqualifiedType,
+                        sel_getName(selector), index, declaredUnqual,
                         nativeBlock, argumentClass ?: "(null)",
                         nativeBlock ? [nativeBlock guest_selfOrNull] : 0);
                     fflush(stderr);
+                    free(declaredType);
                 }
             }
             /*
@@ -3414,43 +3678,34 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
              * bit 63 so the guest can release them after this synchronous
              * call. That ownership bit is not part of the native address.
              */
-            if(*unqualifiedType == '*' &&
+            if(argType == '*' &&
                (args[index] & DynarmicHostString_NEED_FREE)) {
                 args[index] &= ~DynarmicHostString_NEED_FREE;
             }
             const u64 argumentTag =
                 args[index] & LC32_GUEST_ARGUMENT_TAG_MASK;
-            const char *unqualifiedPointeeType = nullptr;
-            if(*unqualifiedType == '^') {
-                unqualifiedPointeeType = unqualifiedType + 1;
-                while(*unqualifiedPointeeType &&
-                        strchr("rnNoORVA", *unqualifiedPointeeType)) {
-                    unqualifiedPointeeType++;
-                }
-            }
+            const char pointeeType = (char)argPlan.pointeeTypeChar;
             const bool isTaggedPointer =
-                *unqualifiedType == '^' &&
+                argType == '^' &&
                 argumentTag == LC32_GUEST_INDIRECT_ARGUMENT_TAG &&
                 (u32)args[index] != 0;
             const bool isTaggedFloatingPointer =
-                unqualifiedPointeeType &&
-                (*unqualifiedPointeeType == 'f' ||
-                 *unqualifiedPointeeType == 'd') &&
+                argType == '^' &&
+                (pointeeType == 'f' || pointeeType == 'd') &&
                 argumentTag ==
                     LC32_GUEST_FLOATING_INDIRECT_ARGUMENT_TAG &&
                 (u32)args[index] != 0;
             const bool isTaggedSizedPointer =
-                *unqualifiedType == '^' &&
+                argType == '^' &&
                 argumentTag ==
                     LC32_GUEST_SIZED_INDIRECT_ARGUMENT_TAG &&
                 (u32)args[index] != 0;
             const bool isTaggedObjectArray =
-                unqualifiedType[0] == '^' &&
-                unqualifiedType[1] == '@' &&
+                argPlan.isPointerToObject &&
                 argumentTag == LC32_GUEST_OBJECT_ARRAY_ARGUMENT_TAG &&
                 (u32)args[index] != 0;
             const bool isTaggedAggregate =
-                (unqualifiedType[0] == '{' || unqualifiedType[0] == '(') &&
+                argPlan.isAggregate &&
                 argumentTag == LC32_GUEST_AGGREGATE_ARGUMENT_TAG &&
                 (u32)args[index] != 0;
             if(argumentTag == LC32_GUEST_OBJECT_ARRAY_ARGUMENT_TAG &&
@@ -3458,7 +3713,6 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                 printf("LC32: refusing object-array argument %u for "
                        "non-object-pointer selector %s\n", index,
                        sel_getName(selector));
-                free(argumentType);
                 return 0;
             }
             if(argumentTag == LC32_GUEST_INDIRECT_ARGUMENT_TAG &&
@@ -3466,7 +3720,6 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                 printf("LC32: refusing indirect argument %u for "
                        "non-pointer selector %s\n", index,
                        sel_getName(selector));
-                free(argumentType);
                 return 0;
             }
             if(argumentTag ==
@@ -3475,7 +3728,6 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                 printf("LC32: refusing floating-indirect argument %u for "
                        "non-floating-pointer selector %s\n", index,
                        sel_getName(selector));
-                free(argumentType);
                 return 0;
             }
             if(argumentTag ==
@@ -3484,7 +3736,6 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                 printf("LC32: refusing sized-indirect argument %u for "
                        "non-pointer selector %s\n", index,
                        sel_getName(selector));
-                free(argumentType);
                 return 0;
             }
             if(argumentTag == LC32_GUEST_AGGREGATE_ARGUMENT_TAG &&
@@ -3492,14 +3743,13 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                 printf("LC32: refusing aggregate argument %u for "
                        "non-aggregate selector %s\n", index,
                        sel_getName(selector));
-                free(argumentType);
                 return 0;
             }
             if(isTaggedObjectArray) {
                 const u32 guestStorage = (u32)args[index];
                 LC32HostObjectArrayDescriptor descriptor = {};
                 const int selectorCountArgumentIndex =
-                    LC32UniqueSelectorArgumentIndexNamed(selector, "count");
+                    activePlan->objectArrayCountArgIndex;
                 if(Dynarmic_mem_1read(guestStorage, sizeof(descriptor),
                         reinterpret_cast<char *>(&descriptor)) != 0 ||
                    descriptor.magic != LC32_HOST_OBJECT_ARRAY_MAGIC ||
@@ -3513,26 +3763,17 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                     printf("LC32: invalid object-array descriptor for "
                            "argument %u of %s\n", index,
                            sel_getName(selector));
-                    free(argumentType);
                     return 0;
                 }
 
-                char *countType = copyArgumentType(
-                    descriptor.countArgumentIndex + 2);
-                const char *unqualifiedCountType = countType;
-                while(unqualifiedCountType && *unqualifiedCountType &&
-                        strchr("rnNoORVA", *unqualifiedCountType)) {
-                    unqualifiedCountType++;
-                }
-                const bool validCountType = unqualifiedCountType &&
-                    strchr("CILQS", *unqualifiedCountType) != nullptr;
-                free(countType);
+                const bool validCountType =
+                    activePlan->args[descriptor.countArgumentIndex]
+                        .isValidObjectArrayCountType;
                 if(!validCountType ||
                    args[descriptor.countArgumentIndex] != descriptor.count) {
                     printf("LC32: mismatched object-array count for "
                            "argument %u of %s\n", index,
                            sel_getName(selector));
-                    free(argumentType);
                     return 0;
                 }
 
@@ -3544,7 +3785,6 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                     printf("LC32: overflowing object-array descriptor for "
                            "argument %u of %s\n", index,
                            sel_getName(selector));
-                    free(argumentType);
                     return 0;
                 }
 
@@ -3556,7 +3796,6 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                         printf("LC32: cannot allocate object-array argument "
                                "%u of %s\n", index,
                                sel_getName(selector));
-                        free(argumentType);
                         return 0;
                     }
                     if(objectBytes && Dynarmic_mem_1read(
@@ -3566,30 +3805,17 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                         printf("LC32: unreadable object-array descriptor for "
                                "argument %u of %s\n", index,
                                sel_getName(selector));
-                        free(argumentType);
                         return 0;
                     }
                     args[index] = (u64)s.objectArrayHostStorage[index].get();
                 } else {
                     args[index] = 0;
                 }
-                free(argumentType);
                 continue;
             }
             if(isTaggedAggregate) {
-                NSUInteger nativeSize = 0;
-                NSUInteger nativeAlignment = 0;
-                if(LC32NativeNSDecimalType(unqualifiedType)) {
-                    static_assert(sizeof(NSDecimal) == 20,
-                        "unexpected native NSDecimal layout");
-                    static_assert(alignof(NSDecimal) == 4,
-                        "unexpected native NSDecimal alignment");
-                    nativeSize = sizeof(NSDecimal);
-                    nativeAlignment = alignof(NSDecimal);
-                } else {
-                    NSGetSizeAndAlignment(unqualifiedType, &nativeSize,
-                                          &nativeAlignment);
-                }
+                const NSUInteger nativeSize = argPlan.aggregateNativeSize;
+                const NSUInteger nativeAlignment = argPlan.aggregateNativeAlign;
                 auto &s = ensureScratch();
                 if(nativeSize &&
                    nativeSize <= s.aggregateHostStorage[index].size()) {
@@ -3604,12 +3830,10 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                            "(size=%lu alignment=%lu)\n", index,
                            sel_getName(selector), (unsigned long)nativeSize,
                            (unsigned long)nativeAlignment);
-                    free(argumentType);
                     return 0;
                 }
                 s.aggregateHostSize[index] = nativeSize;
                 hasTaggedAggregate = true;
-                free(argumentType);
                 continue;
             }
             if(isTaggedSizedPointer) {
@@ -3638,14 +3862,12 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                 if(!validDescriptor) {
                     printf("LC32: invalid sized-indirect argument %u of %s\n",
                            index, sel_getName(selector));
-                    free(argumentType);
                     return 0;
                 }
                 s.sizedIndirectGuestStorage[index] = descriptor.storage;
                 s.sizedIndirectSize[index] = descriptor.size;
                 s.hasIndirectWriteback = true;
                 args[index] = (u64)s.sizedIndirectHostStorage[index].data();
-                free(argumentType);
                 continue;
             }
             if(isTaggedFloatingPointer) {
@@ -3655,13 +3877,12 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                 if(Dynarmic_mem_1read(
                         guestStorage, sizeof(canonicalValue),
                         reinterpret_cast<char *>(&canonicalValue)) != 0) {
-                    free(argumentType);
                     continue;
                 }
                 auto &s = ensureScratch();
                 s.indirectGuestStorage[index] = guestStorage;
                 s.hasIndirectWriteback = true;
-                if(*unqualifiedPointeeType == 'f') {
+                if(pointeeType == 'f') {
                     s.floatingIndirectType[index] =
                         LC32FloatingIndirectType::Float;
                     s.floatingIndirectFloatStorage[index] =
@@ -3675,10 +3896,8 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                     args[index] =
                         (u64)&s.floatingIndirectDoubleStorage[index];
                 }
-                free(argumentType);
                 continue;
             }
-            free(argumentType);
             if(!isTaggedPointer) continue;
 
             const u32 guestStorage = (u32)args[index];
@@ -3785,14 +4004,9 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
 
         for(unsigned int index = 0;
                 useTypedScalarArguments && index < argumentCount; index++) {
-            char *argumentType = copyArgumentType(index + 2);
-            const char *unqualifiedType = argumentType;
-            while(unqualifiedType && *unqualifiedType &&
-                    strchr("rnNoORVA", *unqualifiedType)) {
-                unqualifiedType++;
-            }
+            const LC32HostSelectorArgPlan &argPlan = activePlan->args[index];
 
-            switch(unqualifiedType ? *unqualifiedType : '\0') {
+            switch((char)argPlan.typeChar) {
                 case 'f': {
                     if(floatingArgumentCount >= 8) {
                         useTypedScalarArguments = false;
@@ -3822,7 +4036,7 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                         useTypedScalarArguments = false;
                         break;
                     }
-                    if(LC32NativeNSRangeType(unqualifiedType)) {
+                    if(argPlan.isNSRange) {
                         if(nativeSize != sizeof(NSRange)) {
                             useTypedScalarArguments = false;
                             break;
@@ -3906,7 +4120,6 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                     useTypedScalarArguments = false;
                     break;
             }
-            free(argumentType);
         }
         if(hasTaggedAggregate && !useTypedScalarArguments) {
             printf("LC32: cannot pack tagged aggregate arguments for %s\n",
@@ -3937,97 +4150,24 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
         }
     }
     if(!useTypedScalarArguments) {
-        if(slotsRead < 9) {
-            size_t requiredRawSlots = 9;
-            if(hasMethodSignature) {
-                const NSUInteger argumentCount = methodArgumentCount - 2;
-                size_t rawSlots = 0;
-                bool exactSize = true;
-                for(unsigned int i = 0; i < argumentCount; i++) {
-                    char *argType = copyArgumentType(i + 2);
-                    const char *unqual = argType;
-                    while(unqual && *unqual && strchr("rnNoORVA", *unqual)) {
-                        unqual++;
-                    }
-                    if(unqual && (*unqual == '{' || *unqual == '(')) {
-                        if(LC32NativeNSRangeType(unqual)) {
-                            if(rawSlots == 5) rawSlots = 6;
-                            rawSlots += 2;
-                        } else {
-                            NSUInteger sz = 0, align = 0;
-                            if(LC32NativeNSDecimalType(unqual)) {
-                                sz = sizeof(NSDecimal);
-                            } else {
-                                NSGetSizeAndAlignment(unqual, &sz, &align);
-                            }
-                            if(!sz) {
-                                exactSize = false;
-                                free(argType);
-                                break;
-                            }
-                            rawSlots += (sz + sizeof(u64) - 1) / sizeof(u64);
-                        }
-                    } else {
-                        rawSlots += 1;
-                    }
-                    free(argType);
-                }
-                if(exactSize) {
-                    requiredRawSlots = std::min<size_t>(rawSlots, 9u);
-                }
-            }
-            if(slotsRead < requiredRawSlots) {
-                faultGuestArgSlot(slotsRead);
-                return 0;
-            }
+        if(slotsRead < activePlan->requiredRawSlots) {
+            faultGuestArgSlot(slotsRead);
+            return 0;
         }
         memcpy(integerArguments, args, sizeof(integerArguments));
         memcpy(floatingArguments, args, sizeof(floatingArguments));
     }
 
-    enum class HostReturnKind {
-        Integer,
-        Float,
-        Double,
-    } returnKind = HostReturnKind::Integer;
-    bool returnsObject = false;
-    bool returnsBlock = false;
-    bool returnsNSRange = false;
-    char returnHFA = 0;
-    unsigned returnHFACount = 0;
-    unsigned indirectStructReturnSize = 0;
-    if(hasMethodSignature) {
-        char *returnType = copyReturnType();
-        if(returnType) {
-            const char *unqualifiedType = returnType;
-            while(*unqualifiedType &&
-                    strchr("rnNoORVA", *unqualifiedType)) {
-                unqualifiedType++;
-            }
-            if(*unqualifiedType == 'f') {
-                returnKind = HostReturnKind::Float;
-            } else if(*unqualifiedType == 'd') {
-                returnKind = HostReturnKind::Double;
-            }
-            returnsBlock = unqualifiedType[0] == '@' &&
-                unqualifiedType[1] == '?';
-            returnsObject = unqualifiedType[0] == '@' && !returnsBlock;
-            returnsNSRange = LC32NativeNSRangeType(unqualifiedType);
-            LC32PODType pod = {};
-            if(LC32PODStructType(unqualifiedType, true, &pod)) {
-                returnHFA = LC32PODHomogeneousFloat(&pod);
-                returnHFACount = pod.count;
-                if(pod.size > 16 && !returnHFA) {
-                    indirectStructReturnSize = pod.size;
-                }
-            }
-            free(returnType);
-        }
-    }
-    const LC32CollectionDispatchInfo collectionInfo =
-        LC32ClassifyCollectionDispatch(
-            dispatchClass, selector, isMetaClass, returnsObject,
-            LC32SelectorIsInInitializerFamily(selector));
+    using HostReturnKind = LC32HostReturnKind;
+    const HostReturnKind returnKind = activePlan->returnKind;
+    const bool returnsBlock = activePlan->returnsBlock;
+    const bool returnsNSRange = activePlan->returnsNSRange;
+    const char returnHFA = activePlan->returnHFA;
+    const unsigned returnHFACount = activePlan->returnHFACount;
+    const unsigned indirectStructReturnSize =
+        activePlan->indirectStructReturnSize;
+    const LC32CollectionDispatchInfo &collectionInfo =
+        activePlan->collectionInfo;
 
     auto makeHostMessageInvocation = [&](bool invokeSuper, u64 target) {
         LC32HostMessageInvocation invocation = {};
@@ -4046,7 +4186,7 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
             makeHostMessageInvocation(invokeSuper, target);
         LC32GuestHostCallQuiescence quiescence;
         const bool trackInitializerOwnership =
-            LC32SelectorIsInInitializerFamily(selector) &&
+            activePlan->isInitializerFamily &&
             receiverGuard.ownsReference();
         LC32HostInitializerInvocationScope initializerScope(
             trackInitializerOwnership ? receiver : nil);
@@ -9353,61 +9493,173 @@ static char LC32VoidSingleFloatingArgumentType(const char *types) {
     return *types == '\0' ? argumentType : '\0';
 }
 
-static const char *LC32ProtocolMethodTypes(Protocol *protocol, SEL selector,
+using LC32ProtocolMethodMap = std::unordered_map<SEL, const char *>;
+
+static void LC32CollectProtocolMethodTypes(Protocol *protocol,
                                            BOOL instanceMethod,
+                                           LC32ProtocolMethodMap &map,
                                            unsigned int depth) {
-    if(!protocol || depth > 16) return nullptr;
+    if(!protocol || depth > 16) return;
 
     for(BOOL required : {YES, NO}) {
-        const struct objc_method_description description =
-            protocol_getMethodDescription(protocol, selector, required,
-                                          instanceMethod);
-        if(description.name && description.types) return description.types;
+        unsigned int count = 0;
+        struct objc_method_description *descriptions =
+            protocol_copyMethodDescriptionList(
+                protocol, required, instanceMethod, &count);
+        for(unsigned int index = 0; index < count; index++) {
+            if(descriptions[index].name && descriptions[index].types) {
+                map.emplace(descriptions[index].name,
+                            descriptions[index].types);
+            }
+        }
+        free(descriptions);
     }
 
     unsigned int adoptedCount = 0;
     Protocol *__unsafe_unretained *adoptedProtocols =
         protocol_copyProtocolList(protocol, &adoptedCount);
     for(unsigned int index = 0; index < adoptedCount; index++) {
-        const char *types = LC32ProtocolMethodTypes(
-            adoptedProtocols[index], selector, instanceMethod, depth + 1);
-        if(types) {
-            free(adoptedProtocols);
-            return types;
-        }
+        LC32CollectProtocolMethodTypes(
+            adoptedProtocols[index], instanceMethod, map, depth + 1);
     }
     free(adoptedProtocols);
-    return nullptr;
 }
 
-static const char *LC32ClassProtocolMethodTypes(Class cls, SEL selector,
-                                                BOOL instanceMethod) {
-    if(!cls) return nullptr;
+static const LC32ProtocolMethodMap *LC32CachedProtocolMethodTypes(
+        Protocol *protocol, BOOL instanceMethod) {
+    if(!protocol) return nullptr;
+    struct Key {
+        Protocol *protocol;
+        bool instanceMethod;
+        bool operator==(const Key &other) const {
+            return protocol == other.protocol &&
+                instanceMethod == other.instanceMethod;
+        }
+    };
+    struct KeyHash {
+        size_t operator()(const Key &k) const {
+            return std::hash<const void *>{}((__bridge const void *)k.protocol) ^
+                (k.instanceMethod ? size_t(0x9e3779b97f4a7c15ull) : 0);
+        }
+    };
+    struct Cache {
+        std::mutex mutex;
+        std::unordered_map<Key, std::unique_ptr<LC32ProtocolMethodMap>, KeyHash>
+            entries;
+    };
+    static auto *cache = new Cache;
+    const Key key{protocol, instanceMethod != NO};
+    {
+        const std::lock_guard<std::mutex> lock(cache->mutex);
+        const auto it = cache->entries.find(key);
+        if(it != cache->entries.end()) return it->second.get();
+    }
+    auto map = std::make_unique<LC32ProtocolMethodMap>();
+    LC32CollectProtocolMethodTypes(protocol, instanceMethod, *map, 0);
+    const std::lock_guard<std::mutex> lock(cache->mutex);
+    auto [it, inserted] = cache->entries.emplace(key, std::move(map));
+    return it->second.get();
+}
 
-    unsigned int protocolCount = 0;
-    Protocol *__unsafe_unretained *protocols =
-        class_copyProtocolList(cls, &protocolCount);
-    for(unsigned int index = 0; index < protocolCount; index++) {
-        const char *types = LC32ProtocolMethodTypes(
-            protocols[index], selector, instanceMethod, 0);
-        if(types) {
+static const LC32ProtocolMethodMap *LC32CachedNativeClassProtocolMethodTypes(
+        Class nativeCls, BOOL instanceMethod) {
+    if(!nativeCls) return nullptr;
+    struct Key {
+        Class cls;
+        bool instanceMethod;
+        bool operator==(const Key &other) const {
+            return cls == other.cls && instanceMethod == other.instanceMethod;
+        }
+    };
+    struct KeyHash {
+        size_t operator()(const Key &k) const {
+            return std::hash<const void *>{}((__bridge const void *)k.cls) ^
+                (k.instanceMethod ? size_t(0x9e3779b97f4a7c15ull) : 0);
+        }
+    };
+    struct Cache {
+        std::mutex mutex;
+        std::unordered_map<Key, std::unique_ptr<LC32ProtocolMethodMap>, KeyHash>
+            entries;
+    };
+    static auto *cache = new Cache;
+    const Key key{nativeCls, instanceMethod != NO};
+    {
+        const std::lock_guard<std::mutex> lock(cache->mutex);
+        const auto it = cache->entries.find(key);
+        if(it != cache->entries.end()) return it->second.get();
+    }
+    auto map = std::make_unique<LC32ProtocolMethodMap>();
+    for(Class current = nativeCls; current;
+            current = class_getSuperclass(current)) {
+        unsigned int protocolCount = 0;
+        Protocol *__unsafe_unretained *protocols =
+            class_copyProtocolList(current, &protocolCount);
+        for(unsigned int index = 0; index < protocolCount; index++) {
+            const LC32ProtocolMethodMap *protoMap =
+                LC32CachedProtocolMethodTypes(protocols[index], instanceMethod);
+            if(!protoMap) continue;
+            for(const auto &entry : *protoMap) {
+                map->emplace(entry.first, entry.second);
+            }
+        }
+        free(protocols);
+    }
+    const std::lock_guard<std::mutex> lock(cache->mutex);
+    auto [it, inserted] = cache->entries.emplace(key, std::move(map));
+    return it->second.get();
+}
+
+struct LC32ClassProtocolLookup {
+    std::vector<const LC32ProtocolMethodMap *> guestProtocols;
+    const LC32ProtocolMethodMap *nativeHierarchy = nullptr;
+
+    void populate(Class ownerCls, BOOL instanceMethod) {
+        guestProtocols.clear();
+        nativeHierarchy = nullptr;
+        Class current = ownerCls;
+        bool firstClass = true;
+        for(; current; current = class_getSuperclass(current)) {
+            if(!firstClass && ![(id)current isGuestClass]) {
+                nativeHierarchy = LC32CachedNativeClassProtocolMethodTypes(
+                    current, instanceMethod);
+                break;
+            }
+            firstClass = false;
+            unsigned int protocolCount = 0;
+            Protocol *__unsafe_unretained *protocols =
+                class_copyProtocolList(current, &protocolCount);
+            for(unsigned int index = 0; index < protocolCount; index++) {
+                const LC32ProtocolMethodMap *protoMap =
+                    LC32CachedProtocolMethodTypes(
+                        protocols[index], instanceMethod);
+                if(protoMap && !protoMap->empty()) {
+                    guestProtocols.push_back(protoMap);
+                }
+            }
             free(protocols);
-            return types;
         }
     }
-    free(protocols);
-    return nullptr;
-}
+
+    const char *lookup(SEL selector) const {
+        for(const LC32ProtocolMethodMap *protoMap : guestProtocols) {
+            const auto it = protoMap->find(selector);
+            if(it != protoMap->end()) return it->second;
+        }
+        if(nativeHierarchy) {
+            const auto it = nativeHierarchy->find(selector);
+            if(it != nativeHierarchy->end()) return it->second;
+        }
+        return nullptr;
+    }
+};
 
 static const char *LC32ClassHierarchyProtocolMethodTypes(
         Class cls, SEL selector, BOOL instanceMethod) {
-    for(Class current = cls; current;
-            current = class_getSuperclass(current)) {
-        const char *types = LC32ClassProtocolMethodTypes(
-            current, selector, instanceMethod);
-        if(types) return types;
-    }
-    return nullptr;
+    if(!cls) return nullptr;
+    LC32ClassProtocolLookup lookup;
+    lookup.populate(cls, instanceMethod);
+    return lookup.lookup(selector);
 }
 
 // Protocol adoption belongs to the ordinary class, but class methods are
@@ -9658,6 +9910,51 @@ static std::string LC32RepairGuestMethodTypes(const char *types) {
     return types;
 }
 
+static bool LC32SelectorIsUntypedCGFloatTypedef(const char *selectorName) {
+    if(!selectorName) return false;
+    return !strcmp(selectorName, "setWindowLevel:") ||
+           !strcmp(selectorName, "windowLevel") ||
+           !strcmp(selectorName, "setDecelerationRate:") ||
+           !strcmp(selectorName, "decelerationRate") ||
+           !strcmp(selectorName, "systemFontOfSize:weight:") ||
+           strstr(selectorName, "ZoomScale") != nullptr ||
+           strstr(selectorName, "zoomScale") != nullptr;
+}
+
+static std::string LC32NarrowTopLevelDoublesToFloats(const char *types) {
+    if(!types) return {};
+    std::string result(types);
+    int depth = 0;
+    bool inQuotes = false;
+    for(size_t i = 0; i < result.size(); ++i) {
+        const char ch = result[i];
+        if(inQuotes) {
+            if(ch == '\\' && i + 1 < result.size()) {
+                ++i;
+                continue;
+            }
+            if(ch == '"') inQuotes = false;
+            continue;
+        }
+        if(ch == '"') {
+            inQuotes = true;
+            continue;
+        }
+        if(ch == '{' || ch == '(' || ch == '[') {
+            ++depth;
+            continue;
+        }
+        if(ch == '}' || ch == ')' || ch == ']') {
+            if(depth > 0) --depth;
+            continue;
+        }
+        if(depth == 0 && ch == 'd') {
+            result[i] = 'f';
+        }
+    }
+    return result;
+}
+
 + (BOOL)addGuestMethod:(u32)guest_method selector:(SEL)sel toClass:(Class)cls {
     objc_method_32 host_method_32;
     Dynarmic_mem_1read(guest_method, sizeof(host_method_32), (char *)&host_method_32);
@@ -9681,16 +9978,23 @@ static std::string LC32RepairGuestMethodTypes(const char *types) {
         return NO;
     }
 
-    const std::string repairedGuestMethodTypes =
+    const char *expectedHostTypes =
+        LC32ExpectedHostMethodTypes(cls, sel);
+    std::string repairedGuestMethodTypes =
         LC32RepairGuestMethodTypes(host_method_types.hostPtr);
+    if(repairedGuestMethodTypes.empty() && expectedHostTypes &&
+       LC32SelectorIsUntypedCGFloatTypedef(selectorName)) {
+        // Untyped CGFloat-typedef selectors use `d` on ARM64 and `f` on ARM32
+        // when no captured 32-bit method encoding is present.
+        repairedGuestMethodTypes =
+            LC32NarrowTopLevelDoublesToFloats(expectedHostTypes);
+    }
     const char *guestMethodTypes = repairedGuestMethodTypes.c_str();
     const char *installedMethodTypes = guestMethodTypes;
     const char guestReturnType = *LC32UnqualifiedType(guestMethodTypes);
     char hostReturnType = guestReturnType;
     IMP floatingImplementation = nullptr;
     if(guestReturnType == 'f' || guestReturnType == 'd') {
-        const char *expectedHostTypes =
-            LC32ExpectedHostMethodTypes(cls, sel);
         if(expectedHostTypes) {
             const char expectedReturnType =
                 *LC32UnqualifiedType(expectedHostTypes);
@@ -9719,8 +10023,6 @@ static std::string LC32RepairGuestMethodTypes(const char *types) {
     IMP implementation = floatingImplementation
         ? floatingImplementation
         : (IMP)&LC32InvokeGuestSelector;
-    const char *expectedHostTypes =
-        LC32ExpectedHostMethodTypes(cls, sel);
     LC32ScalarCallbackSignature scalarSignature;
     const char *scalarHostTypes = installedMethodTypes;
     if(expectedHostTypes && LC32ParseScalarCallbackSignature(

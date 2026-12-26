@@ -15,9 +15,12 @@ void PrintUsage(const char* argv0) {
               << "Options:\n"
               << "  --input <macho>       Input decrypted ARM32 or universal Mach-O binary\n"
               << "  --out-dir <dir>       Output directory for generated C++ shards and table\n"
-              << "  --max-blocks <N>      Maximum number of basic blocks to lift (default: 8192)\n"
+              << "  --max-blocks <N>      Maximum number of basic blocks to lift (default: 65536)\n"
               << "  --shards <N>          Number of aot_shard_NNN.cpp files (default: 8)\n"
               << "  --fpscr-mode <hex>    Expected FPSCR mode masked by 0x07F70000 (default: 0x0)\n"
+              << "  --scan-prologues      Enable second-pass ARM/Thumb prologue scanner\n"
+              << "  --no-scan-prologues   Disable prologue scanner even when LC_FUNCTION_STARTS is absent\n"
+              << "  --exact-fp            Route FP arithmetic through soft-FP runtime helper\n"
               << "  --verbose             Print detailed progress information\n"
               << "  --help, -h            Show this help message\n";
 }
@@ -68,6 +71,14 @@ int main(int argc, char** argv) {
                 return 2;
             }
             options.fpscr_mode = raw_mode & 0x07F70000u;
+        } else if (arg == "--scan-prologues") {
+            options.scan_prologues = true;
+            options.scan_prologues_set = true;
+        } else if (arg == "--no-scan-prologues") {
+            options.scan_prologues = false;
+            options.scan_prologues_set = true;
+        } else if (arg == "--exact-fp") {
+            options.exact_fp = true;
         } else if (arg == "--verbose") {
             options.verbose = true;
         } else {
@@ -96,6 +107,7 @@ int main(int argc, char** argv) {
                   << " pie=" << (image.is_pie ? 1 : 0)
                   << " base=0x" << std::hex << image.expected_base << std::dec
                   << " segments=" << image.segments.size()
+                  << " func_starts=" << (image.has_function_starts ? 1 : 0)
                   << " seeds=" << image.seed_targets.size() << "\n";
         std::cout << "lc32-aot: sha256=";
         for (uint8_t b : image.sha256) {

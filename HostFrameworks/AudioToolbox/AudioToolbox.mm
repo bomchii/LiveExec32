@@ -6141,3 +6141,118 @@ extern "C" u32 LC32_AudioToolbox_Dispatch(u32 opcode, u32 guestCall, u32) {
     }
     return static_cast<u32>(kAudio_ParamError);
 }
+
+namespace {
+
+constexpr u32 kLC32MaxAVAudioBuffers = 16;
+
+struct LC32AVAudioBufferDesc {
+    u32 channelCount;
+    u32 frameLength;
+    u32 frameCapacity;
+    u32 commonFormat; // 0=Other, 1=Float32, 2=Float64, 3=Int16, 4=Int32
+    u32 bufferCount;
+    u32 isNonInterleaved;
+    u32 bytesPerBuffer[kLC32MaxAVAudioBuffers];
+    u32 channelsPerBuffer[kLC32MaxAVAudioBuffers];
+};
+
+const AudioBufferList *GetHostAVAudioBufferList(id buffer, bool mutableList) {
+    if(!buffer) return nullptr;
+    SEL sel = sel_registerName(
+        mutableList ? "mutableAudioBufferList" : "audioBufferList");
+    if(![buffer respondsToSelector:sel]) return nullptr;
+    using ListIMP = const AudioBufferList *(*)(id, SEL);
+    IMP imp = class_getMethodImplementation(object_getClass(buffer), sel);
+    return imp ? reinterpret_cast<ListIMP>(imp)(buffer, sel) : nullptr;
+}
+
+} // namespace
+
+extern "C" u32 LC32_AudioToolbox_DescribeAVAudioPCMBuffer(
+        u64 hostBuffer, u32 guestDescPtr) {
+    if(!hostBuffer || !guestDescPtr) return 0;
+    id buffer = reinterpret_cast<id>(static_cast<uintptr_t>(hostBuffer));
+    const AudioBufferList *list = GetHostAVAudioBufferList(buffer, false);
+    if(!list || list->mNumberBuffers == 0 ||
+       list->mNumberBuffers > kLC32MaxAVAudioBuffers) {
+        return 0;
+    }
+
+    LC32AVAudioBufferDesc desc = {};
+    desc.bufferCount = list->mNumberBuffers;
+
+    SEL frameLenSel = sel_registerName("frameLength");
+    SEL frameCapSel = sel_registerName("frameCapacity");
+    SEL formatSel = sel_registerName("format");
+    using U32IMP = uint32_t (*)(id, SEL);
+    using ObjIMP = id (*)(id, SEL);
+    using NSUIntIMP = NSUInteger (*)(id, SEL);
+    using BoolIMP = BOOL (*)(id, SEL);
+
+    if([buffer respondsToSelector:frameLenSel]) {
+        IMP imp = class_getMethodImplementation(
+            object_getClass(buffer), frameLenSel);
+        if(imp) desc.frameLength = reinterpret_cast<U32IMP>(imp)(buffer, frameLenSel);
+    }
+    if([buffer respondsToSelector:frameCapSel]) {
+        IMP imp = class_getMethodImplementation(
+            object_getClass(buffer), frameCapSel);
+        if(imp) desc.frameCapacity = reinterpret_cast<U32IMP>(imp)(buffer, frameCapSel);
+    }
+    if([buffer respondsToSelector:formatSel]) {
+        IMP imp = class_getMethodImplementation(
+            object_getClass(buffer), formatSel);
+        id format = imp ? reinterpret_cast<ObjIMP>(imp)(buffer, formatSel) : nil;
+        if(format) {
+            SEL chSel = sel_registerName("channelCount");
+            SEL fmtSel = sel_registerName("commonFormat");
+            SEL intSel = sel_registerName("isInterleaved");
+            if([format respondsToSelector:chSel]) {
+                IMP cImp = class_getMethodImplementation(
+                    object_getClass(format), chSel);
+                if(cImp) desc.channelCount =
+                    reinterpret_cast<U32IMP>(cImp)(format, chSel);
+            }
+            if([format respondsToSelector:fmtSel]) {
+                IMP fImp = class_getMethodImplementation(
+                    object_getClass(format), fmtSel);
+                if(fImp) desc.commonFormat = static_cast<u32>(
+                    reinterpret_cast<NSUIntIMP>(fImp)(format, fmtSel));
+            }
+            if([format respondsToSelector:intSel]) {
+                IMP iImp = class_getMethodImplementation(
+                    object_getClass(format), intSel);
+                if(iImp) desc.isNonInterleaved =
+                    reinterpret_cast<BoolIMP>(iImp)(format, intSel) ? 0u : 1u;
+            }
+        }
+    }
+
+    for(u32 i = 0; i < desc.bufferCount; ++i) {
+        const u32 byteSize = list->mBuffers[i].mDataByteSize;
+        if(byteSize > kMaximumAudioBytes) return 0;
+        desc.bytesPerBuffer[i] = byteSize;
+        desc.channelsPerBuffer[i] = list->mBuffers[i].mNumberChannels;
+    }
+
+    return WriteGuestBytes(guestDescPtr, sizeof(desc), &desc) ? 1u : 0u;
+}
+
+extern "C" u32 LC32_AudioToolbox_CopyAVAudioPCMBufferData(
+        u64 hostBuffer, u32 bufferIndex, u32 guestDataPtr,
+        u32 byteCapacity, u32 toHost) {
+    if(!hostBuffer || !guestDataPtr) return 0;
+    id buffer = reinterpret_cast<id>(static_cast<uintptr_t>(hostBuffer));
+    const AudioBufferList *list =
+        GetHostAVAudioBufferList(buffer, toHost != 0);
+    if(!list || bufferIndex >= list->mNumberBuffers) return 0;
+    const AudioBuffer &audioBuffer = list->mBuffers[bufferIndex];
+    if(!audioBuffer.mData || audioBuffer.mDataByteSize == 0) return 1;
+    const u32 copyBytes = std::min(byteCapacity, audioBuffer.mDataByteSize);
+    if(copyBytes == 0) return 1;
+    if(copyBytes > kMaximumAudioBytes) return 0;
+    return toHost
+        ? (ReadGuestBytes(guestDataPtr, copyBytes, audioBuffer.mData) ? 1u : 0u)
+        : (WriteGuestBytes(guestDataPtr, copyBytes, audioBuffer.mData) ? 1u : 0u);
+}

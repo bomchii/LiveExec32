@@ -40,6 +40,7 @@ struct MachOImage {
     uint32_t slide = 0;
     bool is_pie = false;
     bool has_entry = false;
+    bool has_function_starts = false;
     uint32_t entry_pc_and_thumb = 0;
 
     std::vector<MachOSegment> segments;
@@ -48,6 +49,7 @@ struct MachOImage {
 
     bool IsExecutable(uint32_t vaddr) const;
     bool IsExecutableCode(uint32_t vaddr, bool thumb) const;
+    bool IsInTextSection(uint32_t vaddr) const;
     bool ReadBytes(uint32_t vaddr, void* dst, size_t len) const;
     std::optional<uint8_t> ReadU8(uint32_t vaddr) const;
     std::optional<uint16_t> ReadU16(uint32_t vaddr) const;

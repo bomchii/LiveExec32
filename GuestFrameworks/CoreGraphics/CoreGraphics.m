@@ -5,10 +5,25 @@
 #import "CoreGraphics+LC32.h"
 #import "LC32CoreGraphicsBridge.h"
 
+#include <dlfcn.h>
 #include <pthread.h>
 #include <float.h>
 #include <math.h>
 #include <string.h>
+
+static const void *kLC32CGDataConsumerData = &kLC32CGDataConsumerData;
+static const void *kLC32CGPDFContextData = &kLC32CGPDFContextData;
+
+static void LC32CGInvalidateDataGuestBuffer(id data) {
+    if(!data) return;
+    typedef void (*InvalidateFn)(id);
+    static InvalidateFn fn;
+    static dispatch_once_t dOnce;
+    dispatch_once(&dOnce, ^{
+        fn = (InvalidateFn)dlsym(RTLD_DEFAULT, "LC32InvalidateDataGuestBuffer");
+    });
+    if(fn) fn(data);
+}
 
 @interface NSObject (LC32CoreGraphicsOwnership)
 - (void)LC32_releaseGuestOwnershipOnly;
@@ -2204,9 +2219,15 @@ CGColorSpaceRef CGColorSpaceCreateIndexed(CGColorSpaceRef baseSpace,
 }
 
 CGDataConsumerRef CGDataConsumerCreateWithCFData(CFMutableDataRef data) {
-    return data ? (CGDataConsumerRef)LC32_CG_CALL(
+    if(!data) return NULL;
+    CGDataConsumerRef consumer = (CGDataConsumerRef)LC32_CG_CALL(
         LC32CoreGraphicsOpDataConsumerCreateWithCFData,
-        LC32_CG_HOST(data)) : NULL;
+        LC32_CG_HOST(data));
+    if(consumer) {
+        objc_setAssociatedObject((id)consumer, kLC32CGDataConsumerData,
+            (id)data, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return consumer;
 }
 
 CGDataConsumerRef CGDataConsumerCreateWithURL(CFURLRef url) {
@@ -2530,4 +2551,141 @@ void CGFunctionRelease(CGFunctionRef function) {
     const uint64_t hostFunction = LC32_CG_HOST(function);
     [(id)function LC32_releaseGuestOwnershipOnly];
     LC32_CG_CALL(LC32CoreGraphicsOpFunctionRelease, hostFunction);
+}
+
+CGPatternRef CGPatternCreate(void *info, CGRect bounds,
+                             CGAffineTransform matrix, CGFloat xStep,
+                             CGFloat yStep, CGPatternTiling tiling,
+                             bool isColored,
+                             const CGPatternCallbacks *callbacks) {
+    if(!callbacks || callbacks->version != 0) return NULL;
+    const uint64_t packedTilingColored =
+        ((uint64_t)(uint32_t)tiling) |
+        ((uint64_t)(isColored ? 1u : 0u) << 32);
+    return (CGPatternRef)LC32_CG_CALL(LC32CoreGraphicsOpPatternCreate,
+        LC32_CG_U32((uintptr_t)info),
+        LC32_CG_F32(bounds.origin.x), LC32_CG_F32(bounds.origin.y),
+        LC32_CG_F32(bounds.size.width), LC32_CG_F32(bounds.size.height),
+        LC32_CG_F32(matrix.a), LC32_CG_F32(matrix.b),
+        LC32_CG_F32(matrix.c), LC32_CG_F32(matrix.d),
+        LC32_CG_F32(matrix.tx), LC32_CG_F32(matrix.ty),
+        LC32_CG_F32(xStep), LC32_CG_F32(yStep),
+        packedTilingColored,
+        LC32_CG_U32((uintptr_t)callbacks->drawPattern),
+        LC32_CG_U32((uintptr_t)callbacks->releaseInfo));
+}
+
+CGPatternRef CGPatternRetain(CGPatternRef pattern) {
+    return pattern ? (CGPatternRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpPatternRetain, LC32_CG_HOST(pattern)) : NULL;
+}
+
+void CGPatternRelease(CGPatternRef pattern) {
+    if(!pattern) return;
+    const uint64_t hostPattern = LC32_CG_HOST(pattern);
+    [(id)pattern LC32_releaseGuestOwnershipOnly];
+    LC32_CG_CALL(LC32CoreGraphicsOpPatternRelease, hostPattern);
+}
+
+CFTypeID CGPatternGetTypeID(void) {
+    return (CFTypeID)LC32_CG_CALL0(LC32CoreGraphicsOpPatternGetTypeID);
+}
+
+CGColorRef CGColorCreateWithPattern(CGColorSpaceRef space,
+                                    CGPatternRef pattern,
+                                    const CGFloat *components) {
+    if(!space || !pattern || !components) return NULL;
+    return (CGColorRef)LC32_CG_CALL(LC32CoreGraphicsOpColorCreateWithPattern,
+        LC32_CG_HOST(space), LC32_CG_HOST(pattern),
+        LC32_CG_U32((uintptr_t)components));
+}
+
+void CGContextSetFillPattern(CGContextRef context, CGPatternRef pattern,
+                             const CGFloat *components) {
+    if(!context || !pattern || !components) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpContextSetFillPattern,
+        LC32_CG_HOST(context), LC32_CG_HOST(pattern),
+        LC32_CG_U32((uintptr_t)components));
+}
+
+void CGContextSetStrokePattern(CGContextRef context, CGPatternRef pattern,
+                               const CGFloat *components) {
+    if(!context || !pattern || !components) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpContextSetStrokePattern,
+        LC32_CG_HOST(context), LC32_CG_HOST(pattern),
+        LC32_CG_U32((uintptr_t)components));
+}
+
+void CGContextSetPatternPhase(CGContextRef context, CGSize phase) {
+    if(!context) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpContextSetPatternPhase,
+        LC32_CG_HOST(context), LC32_CG_F32(phase.width),
+        LC32_CG_F32(phase.height));
+}
+
+CGContextRef CGPDFContextCreate(CGDataConsumerRef consumer,
+                                const CGRect *mediaBox,
+                                CFDictionaryRef auxiliaryInfo) {
+    if(!consumer) return NULL;
+    CGContextRef context = (CGContextRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpPDFContextCreate,
+        LC32_CG_HOST(consumer),
+        LC32_CG_U32(mediaBox != NULL),
+        mediaBox ? LC32_CG_F32(mediaBox->origin.x) : 0,
+        mediaBox ? LC32_CG_F32(mediaBox->origin.y) : 0,
+        mediaBox ? LC32_CG_F32(mediaBox->size.width) : 0,
+        mediaBox ? LC32_CG_F32(mediaBox->size.height) : 0,
+        LC32_CG_HOST(auxiliaryInfo));
+    if(context) {
+        id data = objc_getAssociatedObject((id)consumer,
+            kLC32CGDataConsumerData);
+        if(data) {
+            objc_setAssociatedObject((id)context, kLC32CGPDFContextData,
+                data, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    return context;
+}
+
+CGContextRef CGPDFContextCreateWithURL(CFURLRef url, const CGRect *mediaBox,
+                                       CFDictionaryRef auxiliaryInfo) {
+    if(!url) return NULL;
+    return (CGContextRef)LC32_CG_CALL(LC32CoreGraphicsOpPDFContextCreateWithURL,
+        LC32_CG_HOST(url),
+        LC32_CG_U32(mediaBox != NULL),
+        mediaBox ? LC32_CG_F32(mediaBox->origin.x) : 0,
+        mediaBox ? LC32_CG_F32(mediaBox->origin.y) : 0,
+        mediaBox ? LC32_CG_F32(mediaBox->size.width) : 0,
+        mediaBox ? LC32_CG_F32(mediaBox->size.height) : 0,
+        LC32_CG_HOST(auxiliaryInfo));
+}
+
+void CGPDFContextBeginPDFPage(CGContextRef context, CFDictionaryRef pageInfo) {
+    if(!context) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpPDFContextBeginPDFPage,
+        LC32_CG_HOST(context), LC32_CG_HOST(pageInfo));
+}
+
+void CGPDFContextEndPDFPage(CGContextRef context) {
+    if(!context) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpPDFContextEndPDFPage,
+        LC32_CG_HOST(context));
+}
+
+void CGPDFContextClose(CGContextRef context) {
+    if(!context) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpPDFContextClose, LC32_CG_HOST(context));
+    id data = objc_getAssociatedObject((id)context, kLC32CGPDFContextData);
+    if(data) {
+        LC32CGInvalidateDataGuestBuffer(data);
+    }
+}
+
+void CGPDFContextSetURLForRect(CGContextRef context, CFURLRef url,
+                               CGRect rect) {
+    if(!context || !url) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpPDFContextSetURLForRect,
+        LC32_CG_HOST(context), LC32_CG_HOST(url),
+        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
+        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height));
 }

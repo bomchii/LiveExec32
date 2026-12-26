@@ -927,20 +927,10 @@ u32 GuestUlockWait(
         auto deadline = std::chrono::steady_clock::now() +
             std::chrono::microseconds(timeout);
         while (!waiter->signaled) {
-            if (timeout == 0) {
-                waiter->condition.wait(lock, [&] {
-                    return waiter->signaled ||
-                        NativeThreadStatePauseRequestedForCurrent() ||
-                        debuggerAllStopRequested.load(
-                            std::memory_order_acquire) ||
-                        nativeShutdownRequested.load(
-                            std::memory_order_acquire) ||
-                        guestProcessExitRequested.load(
-                            std::memory_order_acquire);
-                });
-            } else {
-                woke = waiter->condition.wait_until(
-                    lock, deadline, [&] {
+            {
+                GuestVmEpochParkGuard parkGuard;
+                if (timeout == 0) {
+                    waiter->condition.wait(lock, [&] {
                         return waiter->signaled ||
                             NativeThreadStatePauseRequestedForCurrent() ||
                             debuggerAllStopRequested.load(
@@ -950,9 +940,22 @@ u32 GuestUlockWait(
                             guestProcessExitRequested.load(
                                 std::memory_order_acquire);
                     });
-                if (!woke) {
-                    break;
+                } else {
+                    woke = waiter->condition.wait_until(
+                        lock, deadline, [&] {
+                            return waiter->signaled ||
+                                NativeThreadStatePauseRequestedForCurrent() ||
+                                debuggerAllStopRequested.load(
+                                    std::memory_order_acquire) ||
+                                nativeShutdownRequested.load(
+                                    std::memory_order_acquire) ||
+                                guestProcessExitRequested.load(
+                                    std::memory_order_acquire);
+                        });
                 }
+            }
+            if (timeout != 0 && !woke) {
+                break;
             }
             if (waiter->signaled) {
                 break;

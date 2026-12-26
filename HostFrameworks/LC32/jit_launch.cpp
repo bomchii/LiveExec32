@@ -10,6 +10,7 @@
 #include <mutex>
 #include <pthread.h>
 #include <sys/stat.h>
+#include <tuple>
 #include <unistd.h>
 #include <unordered_map>
 #include <utility>

@@ -228,6 +228,12 @@ static LC32CoreFoundationCallbacksMode LC32DictionaryValueMode(
     return modes ? modes->valueMode : LC32CoreFoundationCallbacksCFType;
 }
 
+Boolean LC32CFDictionaryHasNullCallbacks(CFDictionaryRef dictionary) {
+    if(!dictionary || LC32AsCustomDictionary(dictionary)) return false;
+    return LC32DictionaryKeyMode(dictionary) == LC32CoreFoundationCallbacksNull ||
+        LC32DictionaryValueMode(dictionary) == LC32CoreFoundationCallbacksNull;
+}
+
 static uint64_t LC32DictionaryOperand(
         const void *value, LC32CoreFoundationCallbacksMode mode) {
     return mode == LC32CoreFoundationCallbacksNull
@@ -365,14 +371,15 @@ static LC32CoreFoundationCallbacksMode LC32DictionaryValueCallbacksMode(
             return LC32CoreFoundationCallbacksWeakCFTypeNoDescription;
     }
     /*
-     * Legacy Objective-C frameworks commonly wrap -retain/-release in value
-     * callbacks solely to assert a private protocol or class.  Native CF
-     * cannot execute those ARM32 function pointers, but this strict shape
-     * has ordinary strong-object ownership and pointer-style optional value
-     * operations.  Preserve those semantics with native retain/release
-     * callbacks on the corresponding host object.
+     * Only bridge standard CFType retain/release callbacks directly to native
+     * CF.  Arbitrary guest retain/release pointers may manage raw C structs
+     * (e.g., FontLabel's FontTable cmap cache) or custom ObjC assertions
+     * rather than plain CFType objects, so route them through
+     * LC32CustomCFDictionary where the guest callbacks actually execute.
      */
-    if(callbacks->version == 0 && callbacks->retain && callbacks->release &&
+    if(callbacks->version == 0 &&
+       callbacks->retain == (CFDictionaryRetainCallBack)__CFTypeCollectionRetain &&
+       callbacks->release == (CFDictionaryReleaseCallBack)__CFTypeCollectionRelease &&
        !callbacks->copyDescription && !callbacks->equal) {
         return
             LC32CoreFoundationCallbacksRetainedObjectNoDescriptionOrEqual;

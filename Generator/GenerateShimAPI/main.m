@@ -1524,6 +1524,8 @@ static BOOL LC32MethodHasIndirectObjectBuffer(NSString *className,
     [string appendString:@"#import <CoreLocation/CLLocation.h>\n"];
     [string appendFormat:@"#import <CoreGraphics/CoreGraphics+LC32.h>\n"];
     [string appendFormat:@"#import <UIKit/UIKit+LC32.h>\n"];
+    [string appendString:@"#import <GLKit/GLKMathTypes.h>\n"];
+    [string appendString:@"#import <SceneKit/SceneKitTypes.h>\n"];
     [string appendString:
         @"// Proxy methods intentionally forward across an ABI boundary; "
          "source-level noescape and guest self/super checks do not apply.\n"
@@ -1579,6 +1581,18 @@ static BOOL LC32MethodHasIndirectObjectBuffer(NSString *className,
     }
     if([self.className isEqualToString:@"UIDevice"]) {
         [string appendString:@"@dynamic userInterfaceIdiom;\n"];
+    }
+    if([self.className isEqualToString:@"AVAudioPCMBuffer"]) {
+        [string appendString:@"@dynamic floatChannelData, int16ChannelData, int32ChannelData;\n"];
+    }
+    if([self.className isEqualToString:@"AVAudioBuffer"]) {
+        [string appendString:@"@dynamic audioBufferList, mutableAudioBufferList;\n"];
+    }
+    if([self.className isEqualToString:@"JSContext"]) {
+        [string appendString:@"@dynamic JSGlobalContextRef;\n"];
+    }
+    if([self.className isEqualToString:@"JSValue"]) {
+        [string appendString:@"@dynamic JSValueRef;\n"];
     }
     NSArray<NSString *> *methodKeys =
         [self.methods.allKeys sortedArrayUsingSelector:@selector(compare:)];

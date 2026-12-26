@@ -1,5 +1,8 @@
+@import CoreMedia;
 @import CoreVideo;
 @import OpenGLES;
+#import <objc/message.h>
+#import <objc/runtime.h>
 #include "bridge.h"
 #include "../../GuestFrameworks/CoreVideo/LC32CoreVideoBridge.h"
 #include <algorithm>
@@ -314,5 +317,30 @@ extern "C" u32 LC32_CoreVideo_Dispatch(u32 operation, u32 guestCall) {
 #undef PIXEL
 #undef SCALAR
 #undef TYPEID
+}
+
+extern "C" u32 LC32_CoreVideo_CopyPixelBufferForItemTime(
+        u64 hostOutput, u32 guestItemTimePtr, u32 guestOutDisplayTimePtr) {
+    if(!hostOutput || !guestItemTimePtr) return 0;
+    id output = reinterpret_cast<id>(static_cast<uintptr_t>(hostOutput));
+    SEL sel = sel_registerName("copyPixelBufferForItemTime:itemTimeForDisplay:");
+    if(![output respondsToSelector:sel]) return 0;
+    static_assert(sizeof(CMTime) == 24, "CMTime must match the 24-byte layout");
+    CMTime itemTime = kCMTimeInvalid;
+    if(!Range(guestItemTimePtr, sizeof(itemTime)) ||
+       Dynarmic_mem_1read(guestItemTimePtr, sizeof(itemTime),
+           reinterpret_cast<char *>(&itemTime)) != 0) {
+        return 0;
+    }
+    CMTime displayTime = kCMTimeInvalid;
+    using CopyPBIMP = CVPixelBufferRef (*)(id, SEL, CMTime, CMTime *);
+    IMP imp = class_getMethodImplementation(object_getClass(output), sel);
+    if(!imp) return 0;
+    CVPixelBufferRef pixelBuffer = reinterpret_cast<CopyPBIMP>(imp)(
+        output, sel, itemTime, guestOutDisplayTimePtr ? &displayTime : nullptr);
+    if(guestOutDisplayTimePtr) {
+        (void)Write(guestOutDisplayTimePtr, displayTime);
+    }
+    return pixelBuffer ? LC32GuestObjectForOwnedHostObject(pixelBuffer) : 0;
 }
 #pragma clang diagnostic pop

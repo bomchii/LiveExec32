@@ -123,7 +123,7 @@ new file mode 100644
 index 0000000..2f40178
 --- /dev/null
 +++ b/src/dynarmic/backend/arm64/a32_ir_interpreter.cpp
-@@ -0,0 +1,3277 @@
+@@ -0,0 +1,3302 @@
 +/* This file is part of the dynarmic project.
 + * Copyright (c) 2026 LiveExec32 contributors
 + * SPDX-License-Identifier: 0BSD
@@ -488,6 +488,14 @@ index 0000000..2f40178
 +    }
 +}
 +
++inline u32 LoadHaltRelaxed(volatile u32* halt_reason) {
++#if defined(__clang__) || defined(__GNUC__)
++    return __atomic_load_n(halt_reason, __ATOMIC_RELAXED);
++#else
++    return Atomic::Load(halt_reason);
++#endif
++}
++
 +inline bool CheckMemoryAbort(const A32::UserConfig& conf, volatile u32* halt_reason, A32JitState& state, u64 loc_desc) {
 +    if (!conf.check_halt_on_memory_access) {
 +        return false;
@@ -521,6 +529,7 @@ index 0000000..2f40178
 +
 +void A32IRInterpreter::ClearCache() {
 +    ++cache_epoch;
++    rsb.fill({});
 +    block_cache.clear();
 +    block_ranges.ClearCache();
 +}
@@ -531,6 +540,7 @@ index 0000000..2f40178
 +        return;
 +    }
 +    ++cache_epoch;
++    rsb.fill({});
 +    for (const auto& loc : locs) {
 +        block_cache.erase(loc.Value());
 +    }
@@ -630,6 +640,8 @@ index 0000000..2f40178
 +        void operator()(const IR::Term::Interpret& t) const {
 +            out[idx].kind = InterpTermNode::Kind::Interpret;
 +            out[idx].target_desc = t.next.Value();
++            out[idx].target_upper = UpperFromLocation(self.conf, t.next.Value());
++            out[idx].target_pc = A32::LocationDescriptor{t.next}.PC();
 +            out[idx].interpret_count = t.num_instructions;
 +        }
 +        void operator()(const IR::Term::ReturnToDispatch&) const {
@@ -638,10 +650,14 @@ index 0000000..2f40178
 +        void operator()(const IR::Term::LinkBlock& t) const {
 +            out[idx].kind = InterpTermNode::Kind::LinkBlock;
 +            out[idx].target_desc = t.next.Value();
++            out[idx].target_upper = UpperFromLocation(self.conf, t.next.Value());
++            out[idx].target_pc = A32::LocationDescriptor{t.next}.PC();
 +        }
 +        void operator()(const IR::Term::LinkBlockFast& t) const {
 +            out[idx].kind = InterpTermNode::Kind::LinkBlockFast;
 +            out[idx].target_desc = t.next.Value();
++            out[idx].target_upper = UpperFromLocation(self.conf, t.next.Value());
++            out[idx].target_pc = A32::LocationDescriptor{t.next}.PC();
 +        }
 +        void operator()(const IR::Term::PopRSBHint&) const {
 +            out[idx].kind = InterpTermNode::Kind::PopRSBHint;
@@ -1092,7 +1108,11 @@ index 0000000..2f40178
 +            if (use_rsb) {
 +                rsb_ptr = (rsb_ptr + 1) & RSB_MASK;
 +                const u64 target = inst.imm[0];
-+                rsb[rsb_ptr] = {target, 0, nullptr};
++                const u64 cached_ep = inst.imm[1];
++                InterpBlock* cached_blk = (cached_ep == cache_epoch)
++                    ? reinterpret_cast<InterpBlock*>(static_cast<uintptr_t>(inst.imm[2]))
++                    : nullptr;
++                rsb[rsb_ptr] = {target, cached_blk ? cached_ep : 0, cached_blk, &inst};
 +            }
 +        OP_END();
 +
@@ -3275,16 +3295,16 @@ index 0000000..2f40178
 +                t_idx = node.else_idx;
 +                break;
 +            case InterpTermNode::Kind::LinkBlock: {
-+                state.upper_location_descriptor = UpperFromLocation(conf, node.target_desc);
-+                const u32 target_pc = A32::LocationDescriptor{IR::LocationDescriptor{node.target_desc}}.PC();
++                state.upper_location_descriptor = node.target_upper;
++                const u32 target_pc = node.target_pc;
 +                if (single_step) {
 +                    state.regs[15] = target_pc;
 +                    flush_ticks();
-+                    const u32 hr = Atomic::Load(halt_reason);
++                    const u32 hr = LoadHaltRelaxed(halt_reason);
 +                    return hr ? TakeHaltReason() : HaltReason::Step;
 +                }
 +                if (use_block_linking) {
-+                    if (Atomic::Load(halt_reason) == 0 && (!cycle_counting || ticks_remaining > 0)) {
++                    if (LoadHaltRelaxed(halt_reason) == 0 && (!cycle_counting || ticks_remaining > 0)) {
 +                        if (node.cached_epoch == cache_epoch && node.cached_target) {
 +                            next_block = node.cached_target;
 +                        } else {
@@ -3296,7 +3316,7 @@ index 0000000..2f40178
 +                    }
 +                }
 +                state.regs[15] = target_pc;
-+                if (Atomic::Load(halt_reason) != 0 || (cycle_counting && ticks_remaining <= 0)) {
++                if (LoadHaltRelaxed(halt_reason) != 0 || (cycle_counting && ticks_remaining <= 0)) {
 +                    flush_ticks();
 +                    return TakeHaltReason();
 +                }
@@ -3304,12 +3324,12 @@ index 0000000..2f40178
 +                break;
 +            }
 +            case InterpTermNode::Kind::LinkBlockFast: {
-+                state.upper_location_descriptor = UpperFromLocation(conf, node.target_desc);
-+                const u32 target_pc = A32::LocationDescriptor{IR::LocationDescriptor{node.target_desc}}.PC();
++                state.upper_location_descriptor = node.target_upper;
++                const u32 target_pc = node.target_pc;
 +                if (single_step) {
 +                    state.regs[15] = target_pc;
 +                    flush_ticks();
-+                    const u32 hr = Atomic::Load(halt_reason);
++                    const u32 hr = LoadHaltRelaxed(halt_reason);
 +                    return hr ? TakeHaltReason() : HaltReason::Step;
 +                }
 +                if (use_block_linking) {
@@ -3323,7 +3343,7 @@ index 0000000..2f40178
 +                    break;
 +                }
 +                state.regs[15] = target_pc;
-+                if (Atomic::Load(halt_reason) != 0 || (cycle_counting && ticks_remaining <= 0)) {
++                if (LoadHaltRelaxed(halt_reason) != 0 || (cycle_counting && ticks_remaining <= 0)) {
 +                    flush_ticks();
 +                    return TakeHaltReason();
 +                }
@@ -3333,10 +3353,10 @@ index 0000000..2f40178
 +            case InterpTermNode::Kind::PopRSBHint: {
 +                if (single_step) {
 +                    flush_ticks();
-+                    const u32 hr = Atomic::Load(halt_reason);
++                    const u32 hr = LoadHaltRelaxed(halt_reason);
 +                    return hr ? TakeHaltReason() : HaltReason::Step;
 +                }
-+                if (Atomic::Load(halt_reason) != 0 || (cycle_counting && ticks_remaining <= 0)) {
++                if (LoadHaltRelaxed(halt_reason) != 0 || (cycle_counting && ticks_remaining <= 0)) {
 +                    flush_ticks();
 +                    return TakeHaltReason();
 +                }
@@ -3352,6 +3372,11 @@ index 0000000..2f40178
 +                        next_block = GetOrCompileBlock(next_desc);
 +                        rsb_entry.block = next_block;
 +                        rsb_entry.epoch = cache_epoch;
++                        if (rsb_entry.push_inst) {
++                            auto& pi = const_cast<InterpInst&>(*rsb_entry.push_inst);
++                            pi.imm[1] = cache_epoch;
++                            pi.imm[2] = static_cast<u64>(reinterpret_cast<uintptr_t>(next_block));
++                        }
 +                        break;
 +                    }
 +                }
@@ -3362,10 +3387,10 @@ index 0000000..2f40178
 +            case InterpTermNode::Kind::ReturnToDispatch: {
 +                if (single_step) {
 +                    flush_ticks();
-+                    const u32 hr = Atomic::Load(halt_reason);
++                    const u32 hr = LoadHaltRelaxed(halt_reason);
 +                    return hr ? TakeHaltReason() : HaltReason::Step;
 +                }
-+                if (Atomic::Load(halt_reason) != 0 || (cycle_counting && ticks_remaining <= 0)) {
++                if (LoadHaltRelaxed(halt_reason) != 0 || (cycle_counting && ticks_remaining <= 0)) {
 +                    flush_ticks();
 +                    return TakeHaltReason();
 +                }
@@ -3374,8 +3399,8 @@ index 0000000..2f40178
 +            }
 +            case InterpTermNode::Kind::Interpret: {
 +                const A32::LocationDescriptor next_loc{IR::LocationDescriptor{node.target_desc}};
-+                state.upper_location_descriptor = UpperFromLocation(conf, node.target_desc);
-+                state.regs[15] = next_loc.PC();
++                state.upper_location_descriptor = node.target_upper;
++                state.regs[15] = node.target_pc;
 +                flush_ticks();
 +                conf.callbacks->InterpreterFallback(next_loc.PC(), node.interpret_count);
 +                reload_ticks();
@@ -3406,7 +3431,7 @@ new file mode 100644
 index 0000000..0f3c01d
 --- /dev/null
 +++ b/src/dynarmic/backend/arm64/a32_ir_interpreter.h
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,220 @@
 +/* This file is part of the dynarmic project.
 + * Copyright (c) 2026 LiveExec32 contributors
 + * SPDX-License-Identifier: 0BSD
@@ -3537,6 +3562,8 @@ index 0000000..0f3c01d
 +    u32 then_idx = 0;
 +    u32 else_idx = 0;
 +    u64 target_desc = 0;
++    u32 target_upper = 0;
++    u32 target_pc = 0;
 +    size_t interpret_count = 0;
 +    mutable InterpBlock* cached_target = nullptr;
 +    mutable u64 cached_epoch = 0;
@@ -3588,6 +3615,7 @@ index 0000000..0f3c01d
 +        u64 desc = ~u64{0};
 +        u64 epoch = 0;
 +        InterpBlock* block = nullptr;
++        const InterpInst* push_inst = nullptr;
 +    };
 +
 +    InterpBlock* GetOrCompileBlock(IR::LocationDescriptor descriptor);
@@ -3629,7 +3657,7 @@ new file mode 100644
 index 0000000..b5342bb
 --- /dev/null
 +++ b/src/dynarmic/backend/arm64/a32_ir_interpreter_fp.cpp
-@@ -0,0 +1,1267 @@
+@@ -0,0 +1,1421 @@
 +/* This file is part of the dynarmic project.
 + * Copyright (c) 2026 LiveExec32 contributors
 + * SPDX-License-Identifier: 0BSD
@@ -3638,8 +3666,10 @@ index 0000000..b5342bb
 +#include "dynarmic/backend/arm64/a32_ir_interpreter.h"
 +
 +#include <array>
++#include <cmath>
 +#include <cstddef>
 +#include <cstdint>
++#include <cstring>
 +#include <tuple>
 +#include <type_traits>
 +
@@ -3731,6 +3761,33 @@ index 0000000..b5342bb
 +
 +template<typename FPT>
 +FPT FPAddOp(FPT op1, FPT op2, FP::FPCR fpcr, FP::FPSR& fpsr) {
++    if (fpcr.Value() == 0) {
++        if constexpr (sizeof(FPT) == 4) {
++            float fa, fb;
++            std::memcpy(&fa, &op1, 4);
++            std::memcpy(&fb, &op2, 4);
++            if (!std::isnan(fa) && !std::isnan(fb)) {
++                const float fr = fa + fb;
++                if (!std::isnan(fr)) {
++                    u32 r;
++                    std::memcpy(&r, &fr, 4);
++                    return r;
++                }
++            }
++        } else if constexpr (sizeof(FPT) == 8) {
++            double da, db;
++            std::memcpy(&da, &op1, 8);
++            std::memcpy(&db, &op2, 8);
++            if (!std::isnan(da) && !std::isnan(db)) {
++                const double dr = da + db;
++                if (!std::isnan(dr)) {
++                    u64 r;
++                    std::memcpy(&r, &dr, 8);
++                    return r;
++                }
++            }
++        }
++    }
 +    const auto [type1, sign1, val1] = FP::FPUnpack<FPT>(op1, fpcr, fpsr);
 +    const auto [type2, sign2, val2] = FP::FPUnpack<FPT>(op2, fpcr, fpsr);
 +    (void)val1;
@@ -3768,6 +3825,33 @@ index 0000000..b5342bb
 +
 +template<typename FPT>
 +FPT FPSubOp(FPT op1, FPT op2, FP::FPCR fpcr, FP::FPSR& fpsr) {
++    if (fpcr.Value() == 0) {
++        if constexpr (sizeof(FPT) == 4) {
++            float fa, fb;
++            std::memcpy(&fa, &op1, 4);
++            std::memcpy(&fb, &op2, 4);
++            if (!std::isnan(fa) && !std::isnan(fb)) {
++                const float fr = fa - fb;
++                if (!std::isnan(fr)) {
++                    u32 r;
++                    std::memcpy(&r, &fr, 4);
++                    return r;
++                }
++            }
++        } else if constexpr (sizeof(FPT) == 8) {
++            double da, db;
++            std::memcpy(&da, &op1, 8);
++            std::memcpy(&db, &op2, 8);
++            if (!std::isnan(da) && !std::isnan(db)) {
++                const double dr = da - db;
++                if (!std::isnan(dr)) {
++                    u64 r;
++                    std::memcpy(&r, &dr, 8);
++                    return r;
++                }
++            }
++        }
++    }
 +    const auto [type1, sign1, val1] = FP::FPUnpack<FPT>(op1, fpcr, fpsr);
 +    const auto [type2, sign2, val2] = FP::FPUnpack<FPT>(op2, fpcr, fpsr);
 +    (void)sign1;
@@ -3807,6 +3891,33 @@ index 0000000..b5342bb
 +
 +template<typename FPT>
 +FPT FPMulOp(FPT op1, FPT op2, FP::FPCR fpcr, FP::FPSR& fpsr) {
++    if (fpcr.Value() == 0) {
++        if constexpr (sizeof(FPT) == 4) {
++            float fa, fb;
++            std::memcpy(&fa, &op1, 4);
++            std::memcpy(&fb, &op2, 4);
++            if (!std::isnan(fa) && !std::isnan(fb)) {
++                const float fr = fa * fb;
++                if (!std::isnan(fr)) {
++                    u32 r;
++                    std::memcpy(&r, &fr, 4);
++                    return r;
++                }
++            }
++        } else if constexpr (sizeof(FPT) == 8) {
++            double da, db;
++            std::memcpy(&da, &op1, 8);
++            std::memcpy(&db, &op2, 8);
++            if (!std::isnan(da) && !std::isnan(db)) {
++                const double dr = da * db;
++                if (!std::isnan(dr)) {
++                    u64 r;
++                    std::memcpy(&r, &dr, 8);
++                    return r;
++                }
++            }
++        }
++    }
 +    const auto [type1, sign1, val1] = FP::FPUnpack<FPT>(op1, fpcr, fpsr);
 +    const auto [type2, sign2, val2] = FP::FPUnpack<FPT>(op2, fpcr, fpsr);
 +
@@ -3872,6 +3983,33 @@ index 0000000..b5342bb
 +
 +template<typename FPT>
 +FPT FPDivOp(FPT op1, FPT op2, FP::FPCR fpcr, FP::FPSR& fpsr) {
++    if (fpcr.Value() == 0) {
++        if constexpr (sizeof(FPT) == 4) {
++            float fa, fb;
++            std::memcpy(&fa, &op1, 4);
++            std::memcpy(&fb, &op2, 4);
++            if (!std::isnan(fa) && !std::isnan(fb) && fb != 0.0f) {
++                const float fr = fa / fb;
++                if (!std::isnan(fr)) {
++                    u32 r;
++                    std::memcpy(&r, &fr, 4);
++                    return r;
++                }
++            }
++        } else if constexpr (sizeof(FPT) == 8) {
++            double da, db;
++            std::memcpy(&da, &op1, 8);
++            std::memcpy(&db, &op2, 8);
++            if (!std::isnan(da) && !std::isnan(db) && db != 0.0) {
++                const double dr = da / db;
++                if (!std::isnan(dr)) {
++                    u64 r;
++                    std::memcpy(&r, &dr, 8);
++                    return r;
++                }
++            }
++        }
++    }
 +    const auto [type1, sign1, val1] = FP::FPUnpack<FPT>(op1, fpcr, fpsr);
 +    const auto [type2, sign2, val2] = FP::FPUnpack<FPT>(op2, fpcr, fpsr);
 +
@@ -3925,6 +4063,27 @@ index 0000000..b5342bb
 +
 +template<typename FPT>
 +FPT FPSqrtOp(FPT op, FP::FPCR fpcr, FP::FPSR& fpsr) {
++    if (fpcr.Value() == 0) {
++        if constexpr (sizeof(FPT) == 4) {
++            float fa;
++            std::memcpy(&fa, &op, 4);
++            if (!std::isnan(fa) && fa >= 0.0f) {
++                const float fr = std::sqrt(fa);
++                u32 r;
++                std::memcpy(&r, &fr, 4);
++                return r;
++            }
++        } else if constexpr (sizeof(FPT) == 8) {
++            double da;
++            std::memcpy(&da, &op, 8);
++            if (!std::isnan(da) && da >= 0.0) {
++                const double dr = std::sqrt(da);
++                u64 r;
++                std::memcpy(&r, &dr, 8);
++                return r;
++            }
++        }
++    }
 +    const auto [type, sign, val] = FP::FPUnpack<FPT>(op, fpcr, fpsr);
 +
 +    if (type == FP::FPType::SNaN || type == FP::FPType::QNaN) {
@@ -4016,6 +4175,29 @@ index 0000000..b5342bb
 +
 +template<typename FPT>
 +u32 FPCompareOp(FPT op1, FPT op2, bool exc_on_qnan, FP::FPCR fpcr, FP::FPSR& fpsr) {
++    if (fpcr.Value() == 0) {
++        if constexpr (sizeof(FPT) == 4) {
++            float fa, fb;
++            std::memcpy(&fa, &op1, 4);
++            std::memcpy(&fb, &op2, 4);
++            if (!std::isnan(fa) && !std::isnan(fb)) {
++                if (fa == fb) {
++                    return 0x60000000u;
++                }
++                return fa < fb ? 0x80000000u : 0x20000000u;
++            }
++        } else if constexpr (sizeof(FPT) == 8) {
++            double da, db;
++            std::memcpy(&da, &op1, 8);
++            std::memcpy(&db, &op2, 8);
++            if (!std::isnan(da) && !std::isnan(db)) {
++                if (da == db) {
++                    return 0x60000000u;
++                }
++                return da < db ? 0x80000000u : 0x20000000u;
++            }
++        }
++    }
 +    const auto [type1, sign1, val1] = FP::FPUnpack<FPT>(op1, fpcr, fpsr);
 +    const auto [type2, sign2, val2] = FP::FPUnpack<FPT>(op2, fpcr, fpsr);
 +

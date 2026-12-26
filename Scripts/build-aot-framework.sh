@@ -10,9 +10,12 @@ Usage: build-aot-framework.sh --input <arm32-macho> --out <LC32AotCode.framework
 Options:
   --input <path>        Decrypted ARM32 or universal Mach-O executable (required)
   --out <path>          Output framework directory ending in .framework (required)
-  --max-blocks <N>      Maximum basic blocks to lift (default: 8192)
+  --max-blocks <N>      Maximum basic blocks to lift (default: 65536)
   --shards <N>          Number of generated C++ shard files (default: 8)
   --fpscr-mode <hex>    Expected FPSCR mode mask (default: 0x0)
+  --scan-prologues      Force second-pass ARM/Thumb prologue scanner on
+  --no-scan-prologues   Disable prologue scanner
+  --exact-fp            Route FP arithmetic through soft-FP runtime helper
   --dynarmic-src <dir>  Path to Dynarmic source tree (default: External/dynarmic)
   --jobs <N>            Parallel compile jobs (default: hw.ncpu)
   --verbose             Print verbose compiler progress
@@ -24,9 +27,11 @@ fail() { echo "build-aot-framework: $*" >&2; exit 1; }
 
 input=
 out_fw=
-max_blocks=8192
+max_blocks=65536
 shards=8
 fpscr_mode=0x0
+scan_prologues=
+exact_fp=0
 dynarmic_src=
 jobs=
 verbose=0
@@ -48,6 +53,12 @@ while [ $# -gt 0 ]; do
         --fpscr-mode)
             [ $# -ge 2 ] && [ -n "$2" ] || { usage >&2; exit 2; }
             fpscr_mode=$2; shift 2 ;;
+        --scan-prologues)
+            scan_prologues=on; shift ;;
+        --no-scan-prologues)
+            scan_prologues=off; shift ;;
+        --exact-fp)
+            exact_fp=1; shift ;;
         --dynarmic-src)
             [ $# -ge 2 ] && [ -n "$2" ] || { usage >&2; exit 2; }
             dynarmic_src=$2; shift 2 ;;
@@ -137,6 +148,14 @@ gen_dir="$work/gen"
 obj_dir="$work/obj"
 mkdir -p "$gen_dir" "$obj_dir"
 aot_args=(--input "$input" --out-dir "$gen_dir" --max-blocks "$max_blocks" --shards "$shards" --fpscr-mode "$fpscr_mode")
+if [ "$scan_prologues" = "on" ]; then
+    aot_args+=(--scan-prologues)
+elif [ "$scan_prologues" = "off" ]; then
+    aot_args+=(--no-scan-prologues)
+fi
+if [ "$exact_fp" -eq 1 ]; then
+    aot_args+=(--exact-fp)
+fi
 if [ "$verbose" -eq 1 ]; then
     aot_args+=(--verbose)
 fi

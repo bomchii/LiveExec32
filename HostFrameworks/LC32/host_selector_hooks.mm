@@ -1,4 +1,6 @@
 #import "host_selector_hooks.h"
+#include <atomic>
+#include <cstdio>
 #include <mutex>
 #include <unordered_map>
 
@@ -15,14 +17,31 @@ Registry &Hooks() {
     static auto *registry = new Registry;
     return *registry;
 }
+std::atomic<uint64_t> gHookGeneration{1};
 }
 
 void LC32RegisterHostSelectorHook(Class cls, SEL selector,
         LC32HostSelectorHook hook) {
     if(!cls || !selector) return;
-    auto &registry = Hooks();
-    const std::lock_guard<std::mutex> lock(registry.mutex);
-    registry.selectors[selector][cls] = hook;
+    bool overwrote = false;
+    {
+        auto &registry = Hooks();
+        const std::lock_guard<std::mutex> lock(registry.mutex);
+        auto &classMap = registry.selectors[selector];
+        overwrote = classMap.find(cls) != classMap.end();
+        classMap[cls] = hook;
+        gHookGeneration.fetch_add(1, std::memory_order_release);
+    }
+    if(overwrote) {
+        fprintf(stderr,
+            "LC32: warning: overwriting host selector hook for %s %s\n",
+            class_getName(cls) ?: "<unnamed>", sel_getName(selector));
+    }
+    LC32InvalidateHostSelectorPlanCache();
+}
+
+uint64_t LC32HostSelectorHookGeneration(void) {
+    return gHookGeneration.load(std::memory_order_acquire);
 }
 
 LC32HostSelectorHook LC32FindHostSelectorHook(Class cls, SEL selector) {

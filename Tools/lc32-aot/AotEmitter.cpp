@@ -188,6 +188,8 @@ struct SlotInfo {
 
 struct LoweredBlock {
     uint32_t pc_and_thumb = 0;
+    uint32_t start_pc = 0;
+    uint32_t end_pc = 0;
     std::string code;
     uint32_t ir_insts = 0;
     uint32_t eval_fallback_insts = 0;
@@ -195,6 +197,10 @@ struct LoweredBlock {
 
 std::string MakeChainToken(uint32_t pc_and_thumb, uint32_t pc, uint32_t upper) {
     return "/*@C:" + Hex8(pc_and_thumb) + ":" + Hex8(pc) + ":" + Hex8(upper) + "@*/";
+}
+
+std::string MakeRsbToken(uint64_t rsb_key, uint32_t pc_and_thumb, uint32_t upper) {
+    return "/*@R:" + Hex16(rsb_key) + ":" + Hex8(pc_and_thumb) + ":" + Hex8(upper) + "@*/";
 }
 
 bool ParseHex8(const char* s, uint32_t& out) {
@@ -212,51 +218,79 @@ bool ParseHex8(const char* s, uint32_t& out) {
     return true;
 }
 
+bool ParseHex16(const char* s, uint64_t& out) {
+    uint32_t hi = 0, lo = 0;
+    if (!ParseHex8(s, hi) || !ParseHex8(s + 8, lo)) {
+        return false;
+    }
+    out = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+    return true;
+}
+
 std::string PatchChainTokens(const std::string& input,
                              const std::unordered_set<uint32_t>& lifted,
                              uint32_t expected_fpscr_mode) {
     std::string out;
     out.reserve(input.size() + 256);
-    constexpr const char* kPrefix = "/*@C:";
-    constexpr size_t kTokenLen = 5 + 8 + 1 + 8 + 1 + 8 + 3;  // /*@C:XXXXXXXX:YYYYYYYY:ZZZZZZZZ@*/
+    constexpr size_t kChainTokenLen = 5 + 8 + 1 + 8 + 1 + 8 + 3;   // /*@C:XXXXXXXX:YYYYYYYY:ZZZZZZZZ@*/
+    constexpr size_t kRsbTokenLen   = 5 + 16 + 1 + 8 + 1 + 8 + 3;  // /*@R:XXXXXXXXXXXXXXXX:YYYYYYYY:ZZZZZZZZ@*/
     size_t pos = 0;
     while (pos < input.size()) {
-        const size_t found = input.find(kPrefix, pos);
-        if (found == std::string::npos || found + kTokenLen > input.size()) {
+        const size_t found = input.find("/*@", pos);
+        if (found == std::string::npos) {
             out.append(input, pos, std::string::npos);
             break;
         }
         out.append(input, pos, found - pos);
         const char* tok = input.data() + found;
-        uint32_t key = 0, pc = 0, upper = 0;
-        if (tok[13] == ':' && tok[22] == ':' && std::memcmp(tok + 31, "@*/", 3) == 0 &&
-            ParseHex8(tok + 5, key) && ParseHex8(tok + 14, pc) && ParseHex8(tok + 23, upper)) {
-            std::ostringstream rep;
-            rep << "if (LC32AotCheckHalt(ctx)) { *ctx->upper_loc = 0x" << Hex8(upper)
-                << "u; ctx->regs[15] = 0x" << Hex8(pc)
-                << "u; ctx->exit_reason = LC32AotExitHaltRequested; return nullptr; }\n";
-            rep << "if (ctx->ticks_remaining <= 0) { *ctx->upper_loc = 0x" << Hex8(upper)
-                << "u; ctx->regs[15] = 0x" << Hex8(pc)
-                << "u; ctx->exit_reason = LC32AotExitTicksExhausted; return nullptr; }\n";
-            if ((upper & kNonDefaultModeMask) == 0u &&
-                (upper & kFpscrModeMask) == expected_fpscr_mode &&
-                lifted.count(key) != 0) {
-                rep << "return (void*)" << BlockFnName(key) << ";";
-            } else {
-                rep << "*ctx->upper_loc = 0x" << Hex8(upper) << "u; ctx->regs[15] = 0x" << Hex8(pc) << "u; ";
+        if (found + kChainTokenLen <= input.size() && std::memcmp(tok, "/*@C:", 5) == 0) {
+            uint32_t key = 0, pc = 0, upper = 0;
+            if (tok[13] == ':' && tok[22] == ':' && std::memcmp(tok + 31, "@*/", 3) == 0 &&
+                ParseHex8(tok + 5, key) && ParseHex8(tok + 14, pc) && ParseHex8(tok + 23, upper)) {
+                std::ostringstream rep;
+                rep << "if (LC32AotCheckHalt(ctx)) { *ctx->upper_loc = 0x" << Hex8(upper)
+                    << "u; ctx->regs[15] = 0x" << Hex8(pc)
+                    << "u; ctx->exit_reason = LC32AotExitHaltRequested; return nullptr; }\n";
+                rep << "if (ctx->ticks_remaining <= 0) { *ctx->upper_loc = 0x" << Hex8(upper)
+                    << "u; ctx->regs[15] = 0x" << Hex8(pc)
+                    << "u; ctx->exit_reason = LC32AotExitTicksExhausted; return nullptr; }\n";
                 if ((upper & kNonDefaultModeMask) == 0u &&
-                    (upper & kFpscrModeMask) == expected_fpscr_mode) {
-                    rep << "{ LC32AotBlockFn _next = ctx->ops->lookup_block(ctx->host, 0x" << Hex8(key)
-                        << "u); if (_next) return (void*)_next; } ";
+                    (upper & kFpscrModeMask) == expected_fpscr_mode &&
+                    lifted.count(key) != 0) {
+                    rep << "return (void*)" << BlockFnName(key) << ";";
+                } else {
+                    rep << "*ctx->upper_loc = 0x" << Hex8(upper) << "u; ctx->regs[15] = 0x" << Hex8(pc) << "u; ";
+                    if ((upper & kNonDefaultModeMask) == 0u &&
+                        (upper & kFpscrModeMask) == expected_fpscr_mode) {
+                        rep << "{ LC32AotBlockFn _next = ctx->ops->lookup_block(ctx->host, 0x" << Hex8(key)
+                            << "u); if (_next) return (void*)_next; } ";
+                    }
+                    rep << "ctx->exit_reason = LC32AotExitFallbackToInterpreter; return nullptr;";
                 }
-                rep << "ctx->exit_reason = LC32AotExitFallbackToInterpreter; return nullptr;";
+                out.append(rep.str());
+                pos = found + kChainTokenLen;
+                continue;
             }
-            out.append(rep.str());
-            pos = found + kTokenLen;
-        } else {
-            out.append(input, found, 5);
-            pos = found + 5;
+        } else if (found + kRsbTokenLen <= input.size() && std::memcmp(tok, "/*@R:", 5) == 0) {
+            uint64_t rsb_key = 0;
+            uint32_t target_key = 0, upper = 0;
+            if (tok[21] == ':' && tok[30] == ':' && std::memcmp(tok + 39, "@*/", 3) == 0 &&
+                ParseHex16(tok + 5, rsb_key) && ParseHex8(tok + 22, target_key) && ParseHex8(tok + 31, upper)) {
+                std::ostringstream rep;
+                if ((upper & kNonDefaultModeMask) == 0u &&
+                    (upper & kFpscrModeMask) == expected_fpscr_mode &&
+                    lifted.count(target_key) != 0) {
+                    rep << "LC32AotPushRSB(ctx, 0x" << Hex16(rsb_key) << "ULL, &" << BlockFnName(target_key) << ");";
+                } else {
+                    rep << "LC32AotPushRSB(ctx, 0x" << Hex16(rsb_key) << "ULL, nullptr);";
+                }
+                out.append(rep.str());
+                pos = found + kRsbTokenLen;
+                continue;
+            }
         }
+        out.append(input, found, 3);
+        pos = found + 3;
     }
     return out;
 }
@@ -374,7 +408,24 @@ std::string EmitTerminal(const IR::Terminal& term,
             return EmitDynamicDispatch();
         }
         std::string operator()(const IR::Term::PopRSBHint&) const {
-            return EmitDynamicDispatch();
+            std::ostringstream os;
+            os << pad_fn(indent) << "if (LC32AotCheckHalt(ctx)) { ctx->exit_reason = LC32AotExitHaltRequested; return nullptr; }\n"
+               << pad_fn(indent) << "if (ctx->ticks_remaining <= 0) { ctx->exit_reason = LC32AotExitTicksExhausted; return nullptr; }\n"
+               << pad_fn(indent) << "{\n"
+               << pad_fn(indent + 1) << "const uint32_t _upper = *ctx->upper_loc;\n"
+               << pad_fn(indent + 1) << "const uint32_t _pc = ctx->regs[15];\n"
+               << pad_fn(indent + 1) << "const uint64_t _rsb_key = ((uint64_t)_upper << 32) | (uint64_t)_pc;\n"
+               << pad_fn(indent + 1) << "LC32AotBlockFn _rsb = LC32AotPopRSB(ctx, _rsb_key);\n"
+               << pad_fn(indent + 1) << "if (_rsb) return (void*)_rsb;\n"
+               << pad_fn(indent + 1) << "if ((_upper & 0x0000FF02u) == 0u && (_upper & 0x07F70000u) == 0x" << Hex8(fpscr_mode) << "u) {\n"
+               << pad_fn(indent + 2) << "const uint32_t _target = _pc | (_upper & 1u);\n"
+               << pad_fn(indent + 2) << "LC32AotBlockFn _next = ctx->ops->lookup_block(ctx->host, _target);\n"
+               << pad_fn(indent + 2) << "if (_next) return (void*)_next;\n"
+               << pad_fn(indent + 1) << "}\n"
+               << pad_fn(indent + 1) << "ctx->exit_reason = LC32AotExitFallbackToInterpreter;\n"
+               << pad_fn(indent + 1) << "return nullptr;\n"
+               << pad_fn(indent) << "}\n";
+            return os.str();
         }
         std::string operator()(const IR::Term::FastDispatchHint&) const {
             return EmitDynamicDispatch();
@@ -431,10 +482,14 @@ std::string EmitTerminal(const IR::Terminal& term,
 LoweredBlock LowerIRBlock(uint32_t pc_and_thumb,
                           IR::Block& ir_block,
                           uint32_t expected_fpscr_mode,
+                          bool exact_fp,
                           const MachOImage& image,
                           std::vector<uint32_t>& out_targets) {
     LoweredBlock result{};
     result.pc_and_thumb = pc_and_thumb;
+    result.start_pc = A32::LocationDescriptor{ir_block.Location()}.PC();
+    result.end_pc = A32::LocationDescriptor{ir_block.EndLocation()}.PC();
+    const bool use_native_fp = (expected_fpscr_mode == 0u) && !exact_fp;
 
     if (ir_block.HasConditionFailedLocation()) {
         if (IsCompatibleTarget(ir_block.ConditionFailedLocation(), expected_fpscr_mode, image)) {
@@ -596,11 +651,23 @@ LoweredBlock LowerIRBlock(uint32_t pc_and_thumb,
     os << "    ctx->ticks_remaining -= " << static_cast<int64_t>(cycles) << ";\n"
        << "    ctx->ticks_executed += " << cycles << "ULL;\n";
 
-    auto emit_mem_halt_check = [&]() {
-        os << "    if (ctx->check_halt_on_mem && LC32AotCheckHalt(ctx)) {\n"
+    auto emit_mem_halt_check = [&](const IR::Inst& inst) {
+        const IR::Value loc_arg = inst.GetArg(0);
+        const uint64_t loc_raw = loc_arg.IsImmediate() ? PackValueImmediate(loc_arg) : ir_block.Location().Value();
+        const IR::LocationDescriptor loc_desc{loc_raw};
+        const uint32_t loc_upper = UpperFromDesc(loc_desc);
+        const uint32_t loc_pc = A32::LocationDescriptor{loc_desc}.PC();
+        os << "    if (ctx->check_halt_on_mem && LC32AotCheckMemoryAbort(ctx)) {\n"
+           << "        *ctx->upper_loc = 0x" << Hex8(loc_upper) << "u;\n"
+           << "        ctx->regs[15] = 0x" << Hex8(loc_pc) << "u;\n"
            << "        ctx->exit_reason = LC32AotExitHaltRequested;\n"
            << "        return nullptr;\n"
            << "    }\n";
+    };
+
+    auto imm_u8_eq = [](const IR::Inst& inst, size_t idx, uint8_t expected) -> bool {
+        const IR::Value arg = inst.GetArg(idx);
+        return !arg.IsEmpty() && arg.IsImmediate() && static_cast<uint8_t>(PackValueImmediate(arg)) == expected;
     };
 
     for (const auto& inst : ir_block) {
@@ -628,6 +695,34 @@ LoweredBlock LowerIRBlock(uint32_t pc_and_thumb,
         auto v_ptr = [&]() { return (dst && dst->need_v) ? ("&" + vname + "_v") : "nullptr"; };
         auto ge_ptr = [&]() { return (dst && dst->need_ge) ? ("&" + vname + "_ge") : "nullptr"; };
         auto nzcv_ptr = [&]() { return (dst && dst->need_nzcv) ? ("&" + vname + "_nzcv") : "nullptr"; };
+
+        auto emit_eval_fallback = [&]() {
+            ++result.eval_fallback_insts;
+            const size_t nargs = std::min<size_t>(inst.NumArgs(), 4u);
+            os << "    { const uint64_t _a_lo[4] = {";
+            for (size_t i = 0; i < 4; ++i) {
+                if (i > 0) os << ", ";
+                os << (i < nargs ? arg_u64(inst, i) : "0ULL");
+            }
+            os << "}; const uint64_t _a_hi[4] = {";
+            for (size_t i = 0; i < 4; ++i) {
+                if (i > 0) os << ", ";
+                os << (i < nargs ? arg_hi_u64(inst, i) : "0ULL");
+            }
+            os << "}; uint64_t _o_lo = 0ULL, _o_hi = 0ULL; uint32_t _o_nzcv = 0u;"
+               << " ctx->ops->eval_ir_op(ctx->host, " << static_cast<unsigned>(op)
+               << "u, _a_lo, _a_hi, &_o_lo, &_o_hi, &_o_nzcv);";
+            if (dst) {
+                if (dst->kind == SlotKind::U32) {
+                    os << " " << vname << " = (uint32_t)_o_lo;";
+                } else {
+                    os << " " << vname << " = _o_lo;";
+                }
+                if (dst->need_hi)   os << " " << vname << "_hi = _o_hi;";
+                if (dst->need_nzcv) os << " " << vname << "_nzcv = _o_nzcv;";
+            }
+            os << " }\n";
+        };
 
         if (IsCoprocOpcode(op)) {
             const uint64_t raw_info = PackValueImmediate(inst.GetArg(0));
@@ -657,8 +752,23 @@ LoweredBlock LowerIRBlock(uint32_t pc_and_thumb,
 
         switch (op) {
         case IR::Opcode::Void:
-        case IR::Opcode::PushRSB:
             break;
+
+        case IR::Opcode::PushRSB: {
+            const IR::Value arg = inst.GetArg(0);
+            if (!arg.IsEmpty() && arg.IsImmediate()) {
+                const IR::LocationDescriptor rsb_loc{PackValueImmediate(arg)};
+                const A32::LocationDescriptor a32_rsb{rsb_loc};
+                const uint32_t rsb_upper = UpperFromDesc(rsb_loc);
+                const uint32_t rsb_target = PcAndThumbFromDesc(rsb_loc);
+                const uint64_t rsb_key = (static_cast<uint64_t>(rsb_upper) << 32) | static_cast<uint64_t>(a32_rsb.PC());
+                if (IsCompatibleTarget(rsb_loc, expected_fpscr_mode, image)) {
+                    out_targets.push_back(rsb_target);
+                }
+                os << "    " << MakeRsbToken(rsb_key, rsb_target, rsb_upper) << "\n";
+            }
+            break;
+        }
 
         case IR::Opcode::Identity:
             if (dst) {
@@ -861,73 +971,73 @@ LoweredBlock LowerIRBlock(uint32_t pc_and_thumb,
         case IR::Opcode::A32ReadMemory8:
             if (dst) os << "    " << vname << " = LC32AotRead8(ctx, " << arg_u32(inst, 1) << ");\n";
             else os << "    (void)LC32AotRead8(ctx, " << arg_u32(inst, 1) << ");\n";
-            emit_mem_halt_check();
+            emit_mem_halt_check(inst);
             break;
         case IR::Opcode::A32ReadMemory16:
             if (dst) os << "    " << vname << " = LC32AotRead16(ctx, " << arg_u32(inst, 1) << ");\n";
             else os << "    (void)LC32AotRead16(ctx, " << arg_u32(inst, 1) << ");\n";
-            emit_mem_halt_check();
+            emit_mem_halt_check(inst);
             break;
         case IR::Opcode::A32ReadMemory32:
             if (dst) os << "    " << vname << " = LC32AotRead32(ctx, " << arg_u32(inst, 1) << ");\n";
             else os << "    (void)LC32AotRead32(ctx, " << arg_u32(inst, 1) << ");\n";
-            emit_mem_halt_check();
+            emit_mem_halt_check(inst);
             break;
         case IR::Opcode::A32ReadMemory64:
             if (dst) os << "    " << vname << " = LC32AotRead64(ctx, " << arg_u32(inst, 1) << ");\n";
             else os << "    (void)LC32AotRead64(ctx, " << arg_u32(inst, 1) << ");\n";
-            emit_mem_halt_check();
+            emit_mem_halt_check(inst);
             break;
 
         case IR::Opcode::A32WriteMemory8:
             os << "    LC32AotWrite8(ctx, " << arg_u32(inst, 1) << ", " << arg_u8(inst, 2) << ");\n";
-            emit_mem_halt_check();
+            emit_mem_halt_check(inst);
             break;
         case IR::Opcode::A32WriteMemory16:
             os << "    LC32AotWrite16(ctx, " << arg_u32(inst, 1) << ", " << arg_u16(inst, 2) << ");\n";
-            emit_mem_halt_check();
+            emit_mem_halt_check(inst);
             break;
         case IR::Opcode::A32WriteMemory32:
             os << "    LC32AotWrite32(ctx, " << arg_u32(inst, 1) << ", " << arg_u32(inst, 2) << ");\n";
-            emit_mem_halt_check();
+            emit_mem_halt_check(inst);
             break;
         case IR::Opcode::A32WriteMemory64:
             os << "    LC32AotWrite64(ctx, " << arg_u32(inst, 1) << ", " << arg_u64(inst, 2) << ");\n";
-            emit_mem_halt_check();
+            emit_mem_halt_check(inst);
             break;
 
         case IR::Opcode::A32ExclusiveReadMemory8:
             if (dst) os << "    " << vname << " = ctx->ops->excl_read8(ctx->host, " << arg_u32(inst, 1) << ");\n";
-            emit_mem_halt_check();
+            emit_mem_halt_check(inst);
             break;
         case IR::Opcode::A32ExclusiveReadMemory16:
             if (dst) os << "    " << vname << " = ctx->ops->excl_read16(ctx->host, " << arg_u32(inst, 1) << ");\n";
-            emit_mem_halt_check();
+            emit_mem_halt_check(inst);
             break;
         case IR::Opcode::A32ExclusiveReadMemory32:
             if (dst) os << "    " << vname << " = ctx->ops->excl_read32(ctx->host, " << arg_u32(inst, 1) << ");\n";
-            emit_mem_halt_check();
+            emit_mem_halt_check(inst);
             break;
         case IR::Opcode::A32ExclusiveReadMemory64:
             if (dst) os << "    " << vname << " = ctx->ops->excl_read64(ctx->host, " << arg_u32(inst, 1) << ");\n";
-            emit_mem_halt_check();
+            emit_mem_halt_check(inst);
             break;
 
         case IR::Opcode::A32ExclusiveWriteMemory8:
             if (dst) os << "    " << vname << " = ctx->ops->excl_write8(ctx->host, " << arg_u32(inst, 1) << ", " << arg_u8(inst, 2) << ");\n";
-            emit_mem_halt_check();
+            emit_mem_halt_check(inst);
             break;
         case IR::Opcode::A32ExclusiveWriteMemory16:
             if (dst) os << "    " << vname << " = ctx->ops->excl_write16(ctx->host, " << arg_u32(inst, 1) << ", " << arg_u16(inst, 2) << ");\n";
-            emit_mem_halt_check();
+            emit_mem_halt_check(inst);
             break;
         case IR::Opcode::A32ExclusiveWriteMemory32:
             if (dst) os << "    " << vname << " = ctx->ops->excl_write32(ctx->host, " << arg_u32(inst, 1) << ", " << arg_u32(inst, 2) << ");\n";
-            emit_mem_halt_check();
+            emit_mem_halt_check(inst);
             break;
         case IR::Opcode::A32ExclusiveWriteMemory64:
             if (dst) os << "    " << vname << " = ctx->ops->excl_write64(ctx->host, " << arg_u32(inst, 1) << ", " << arg_u64(inst, 2) << ");\n";
-            emit_mem_halt_check();
+            emit_mem_halt_check(inst);
             break;
 
         // --- Pseudo-operations ---
@@ -1447,35 +1557,535 @@ LoweredBlock LowerIRBlock(uint32_t pc_and_thumb,
             if (dst) os << "    " << vname << " = LC32AotPackedSelect(" << arg_u32(inst, 0) << ", " << arg_u32(inst, 1) << ", " << arg_u32(inst, 2) << ");\n";
             break;
 
-        // --- FP / Vector / Crypto / remaining ops delegated to runtime eval_ir_op ---
-        default: {
-            ++result.eval_fallback_insts;
-            const size_t nargs = std::min<size_t>(inst.NumArgs(), 4u);
-            os << "    { const uint64_t _a_lo[4] = {";
-            for (size_t i = 0; i < 4; ++i) {
-                if (i > 0) os << ", ";
-                os << (i < nargs ? arg_u64(inst, i) : "0ULL");
-            }
-            os << "}; const uint64_t _a_hi[4] = {";
-            for (size_t i = 0; i < 4; ++i) {
-                if (i > 0) os << ", ";
-                os << (i < nargs ? arg_hi_u64(inst, i) : "0ULL");
-            }
-            os << "}; uint64_t _o_lo = 0ULL, _o_hi = 0ULL; uint32_t _o_nzcv = 0u;"
-               << " ctx->ops->eval_ir_op(ctx->host, " << static_cast<unsigned>(op)
-               << "u, _a_lo, _a_hi, &_o_lo, &_o_hi, &_o_nzcv);";
-            if (dst) {
-                if (dst->kind == SlotKind::U32) {
-                    os << " " << vname << " = (uint32_t)_o_lo;";
-                } else {
-                    os << " " << vname << " = _o_lo;";
-                }
-                if (dst->need_hi)   os << " " << vname << "_hi = _o_hi;";
-                if (dst->need_nzcv) os << " " << vname << "_nzcv = _o_nzcv;";
-            }
-            os << " }\n";
+        // --- Exact bitwise FP scalar & vector ops (always inlined) ---
+        case IR::Opcode::FPAbs16:
+            if (dst) os << "    " << vname << " = LC32AotFPAbs16(" << arg_u16(inst, 0) << ");\n";
             break;
-        }
+        case IR::Opcode::FPAbs32:
+            if (dst) os << "    " << vname << " = LC32AotFPAbs32(" << arg_u32(inst, 0) << ");\n";
+            break;
+        case IR::Opcode::FPAbs64:
+            if (dst) os << "    " << vname << " = LC32AotFPAbs64(" << arg_u64(inst, 0) << ");\n";
+            break;
+        case IR::Opcode::FPNeg16:
+            if (dst) os << "    " << vname << " = LC32AotFPNeg16(" << arg_u16(inst, 0) << ");\n";
+            break;
+        case IR::Opcode::FPNeg32:
+            if (dst) os << "    " << vname << " = LC32AotFPNeg32(" << arg_u32(inst, 0) << ");\n";
+            break;
+        case IR::Opcode::FPNeg64:
+            if (dst) os << "    " << vname << " = LC32AotFPNeg64(" << arg_u64(inst, 0) << ");\n";
+            break;
+        case IR::Opcode::FPVectorAbs16:
+            if (dst) os << "    LC32AotVecFPAbs16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::FPVectorAbs32:
+            if (dst) os << "    LC32AotVecFPAbs32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::FPVectorAbs64:
+            if (dst) os << "    LC32AotVecFPAbs64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::FPVectorNeg16:
+            if (dst) os << "    LC32AotVecFPNeg16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::FPVectorNeg32:
+            if (dst) os << "    LC32AotVecFPNeg32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::FPVectorNeg64:
+            if (dst) os << "    LC32AotVecFPNeg64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+
+        // --- Exact integer & structural NEON ops (always inlined) ---
+        case IR::Opcode::ZeroVector:
+            if (dst) { os << "    " << vname << " = 0ULL;"; if (dst->need_hi) os << " " << vname << "_hi = 0ULL;"; os << "\n"; }
+            break;
+        case IR::Opcode::VectorZeroUpper:
+            if (dst) { os << "    " << vname << " = " << arg_u64(inst, 0) << ";"; if (dst->need_hi) os << " " << vname << "_hi = 0ULL;"; os << "\n"; }
+            break;
+        case IR::Opcode::VectorAnd:
+            if (dst) os << "    LC32AotVecAnd(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorAndNot:
+            if (dst) os << "    LC32AotVecAndNot(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorOr:
+            if (dst) os << "    LC32AotVecOr(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorEor:
+            if (dst) os << "    LC32AotVecEor(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorNot:
+            if (dst) os << "    LC32AotVecNot(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorGetElement8:
+            if (dst) os << "    " << vname << " = LC32AotVecGetElem8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ");\n";
+            break;
+        case IR::Opcode::VectorGetElement16:
+            if (dst) os << "    " << vname << " = LC32AotVecGetElem16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ");\n";
+            break;
+        case IR::Opcode::VectorGetElement32:
+            if (dst) os << "    " << vname << " = LC32AotVecGetElem32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ");\n";
+            break;
+        case IR::Opcode::VectorGetElement64:
+            if (dst) os << "    " << vname << " = LC32AotVecGetElem64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ");\n";
+            break;
+        case IR::Opcode::VectorSetElement8:
+            if (dst) os << "    LC32AotVecSetElem8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ", " << arg_u8(inst, 2) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorSetElement16:
+            if (dst) os << "    LC32AotVecSetElem16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ", " << arg_u16(inst, 2) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorSetElement32:
+            if (dst) os << "    LC32AotVecSetElem32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ", " << arg_u32(inst, 2) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorSetElement64:
+            if (dst) os << "    LC32AotVecSetElem64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ", " << arg_u64(inst, 2) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorBroadcastLower8:
+            if (dst) os << "    LC32AotVecBroadcastLower8(" << arg_u8(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorBroadcastLower16:
+            if (dst) os << "    LC32AotVecBroadcastLower16(" << arg_u16(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorBroadcastLower32:
+            if (dst) os << "    LC32AotVecBroadcastLower32(" << arg_u32(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorBroadcast8:
+            if (dst) os << "    LC32AotVecBroadcast8(" << arg_u8(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorBroadcast16:
+            if (dst) os << "    LC32AotVecBroadcast16(" << arg_u16(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorBroadcast32:
+            if (dst) os << "    LC32AotVecBroadcast32(" << arg_u32(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorBroadcast64:
+            if (dst) os << "    LC32AotVecBroadcast64(" << arg_u64(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorBroadcastElementLower8:
+            if (dst) os << "    LC32AotVecBroadcastLower8(LC32AotVecGetElem8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << "), &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorBroadcastElementLower16:
+            if (dst) os << "    LC32AotVecBroadcastLower16(LC32AotVecGetElem16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << "), &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorBroadcastElementLower32:
+            if (dst) os << "    LC32AotVecBroadcastLower32(LC32AotVecGetElem32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << "), &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorBroadcastElement8:
+            if (dst) os << "    LC32AotVecBroadcast8(LC32AotVecGetElem8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << "), &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorBroadcastElement16:
+            if (dst) os << "    LC32AotVecBroadcast16(LC32AotVecGetElem16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << "), &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorBroadcastElement32:
+            if (dst) os << "    LC32AotVecBroadcast32(LC32AotVecGetElem32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << "), &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorBroadcastElement64:
+            if (dst) os << "    LC32AotVecBroadcast64(LC32AotVecGetElem64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << "), &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorExtract:
+            if (dst) os << "    LC32AotVecExtract(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", " << arg_u8(inst, 2) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorExtractLower:
+            if (dst) os << "    LC32AotVecExtractLower(" << arg_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_u8(inst, 2) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorAdd8:
+            if (dst) os << "    LC32AotVecAdd8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorAdd16:
+            if (dst) os << "    LC32AotVecAdd16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorAdd32:
+            if (dst) os << "    LC32AotVecAdd32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorAdd64:
+            if (dst) os << "    LC32AotVecAdd64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorSub8:
+            if (dst) os << "    LC32AotVecSub8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorSub16:
+            if (dst) os << "    LC32AotVecSub16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorSub32:
+            if (dst) os << "    LC32AotVecSub32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorSub64:
+            if (dst) os << "    LC32AotVecSub64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMultiply8:
+            if (dst) os << "    LC32AotVecMul8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMultiply16:
+            if (dst) os << "    LC32AotVecMul16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMultiply32:
+            if (dst) os << "    LC32AotVecMul32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMultiply64:
+            if (dst) os << "    LC32AotVecMul64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorEqual8:
+            if (dst) os << "    LC32AotVecEq8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorEqual16:
+            if (dst) os << "    LC32AotVecEq16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorEqual32:
+            if (dst) os << "    LC32AotVecEq32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorEqual64:
+            if (dst) os << "    LC32AotVecEq64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMinS8:
+            if (dst) os << "    LC32AotVecMinS8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMinS16:
+            if (dst) os << "    LC32AotVecMinS16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMinS32:
+            if (dst) os << "    LC32AotVecMinS32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMinS64:
+            if (dst) os << "    LC32AotVecMinS64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMinU8:
+            if (dst) os << "    LC32AotVecMinU8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMinU16:
+            if (dst) os << "    LC32AotVecMinU16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMinU32:
+            if (dst) os << "    LC32AotVecMinU32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMinU64:
+            if (dst) os << "    LC32AotVecMinU64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMaxS8:
+            if (dst) os << "    LC32AotVecMaxS8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMaxS16:
+            if (dst) os << "    LC32AotVecMaxS16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMaxS32:
+            if (dst) os << "    LC32AotVecMaxS32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMaxS64:
+            if (dst) os << "    LC32AotVecMaxS64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMaxU8:
+            if (dst) os << "    LC32AotVecMaxU8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMaxU16:
+            if (dst) os << "    LC32AotVecMaxU16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMaxU32:
+            if (dst) os << "    LC32AotVecMaxU32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorMaxU64:
+            if (dst) os << "    LC32AotVecMaxU64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorLogicalShiftLeft8:
+            if (dst) os << "    LC32AotVecShl8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorLogicalShiftLeft16:
+            if (dst) os << "    LC32AotVecShl16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorLogicalShiftLeft32:
+            if (dst) os << "    LC32AotVecShl32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorLogicalShiftLeft64:
+            if (dst) os << "    LC32AotVecShl64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorLogicalShiftRight8:
+            if (dst) os << "    LC32AotVecLshr8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorLogicalShiftRight16:
+            if (dst) os << "    LC32AotVecLshr16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorLogicalShiftRight32:
+            if (dst) os << "    LC32AotVecLshr32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorLogicalShiftRight64:
+            if (dst) os << "    LC32AotVecLshr64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorArithmeticShiftRight8:
+            if (dst) os << "    LC32AotVecAshr8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorArithmeticShiftRight16:
+            if (dst) os << "    LC32AotVecAshr16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorArithmeticShiftRight32:
+            if (dst) os << "    LC32AotVecAshr32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorArithmeticShiftRight64:
+            if (dst) os << "    LC32AotVecAshr64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u8(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorInterleaveLower8:
+            if (dst) os << "    LC32AotVecInterleaveLower8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorInterleaveLower16:
+            if (dst) os << "    LC32AotVecInterleaveLower16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorInterleaveLower32:
+            if (dst) os << "    LC32AotVecInterleaveLower32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorInterleaveLower64:
+            if (dst) os << "    LC32AotVecInterleaveLower64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorInterleaveUpper8:
+            if (dst) os << "    LC32AotVecInterleaveUpper8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorInterleaveUpper16:
+            if (dst) os << "    LC32AotVecInterleaveUpper16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorInterleaveUpper32:
+            if (dst) os << "    LC32AotVecInterleaveUpper32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorInterleaveUpper64:
+            if (dst) os << "    LC32AotVecInterleaveUpper64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorDeinterleaveEven8:
+            if (dst) os << "    LC32AotVecDeinterleaveEven8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorDeinterleaveEven16:
+            if (dst) os << "    LC32AotVecDeinterleaveEven16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorDeinterleaveEven32:
+            if (dst) os << "    LC32AotVecDeinterleaveEven32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorDeinterleaveEven64:
+            if (dst) os << "    LC32AotVecDeinterleaveEven64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorDeinterleaveOdd8:
+            if (dst) os << "    LC32AotVecDeinterleaveOdd8(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorDeinterleaveOdd16:
+            if (dst) os << "    LC32AotVecDeinterleaveOdd16(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorDeinterleaveOdd32:
+            if (dst) os << "    LC32AotVecDeinterleaveOdd32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorDeinterleaveOdd64:
+            if (dst) os << "    LC32AotVecDeinterleaveOdd64(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorDeinterleaveEvenLower8:
+            if (dst) os << "    LC32AotVecDeinterleaveEvenLower8(" << arg_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorDeinterleaveEvenLower16:
+            if (dst) os << "    LC32AotVecDeinterleaveEvenLower16(" << arg_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorDeinterleaveEvenLower32:
+            if (dst) os << "    LC32AotVecDeinterleaveEvenLower32(" << arg_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorDeinterleaveOddLower8:
+            if (dst) os << "    LC32AotVecDeinterleaveOddLower8(" << arg_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorDeinterleaveOddLower16:
+            if (dst) os << "    LC32AotVecDeinterleaveOddLower16(" << arg_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+        case IR::Opcode::VectorDeinterleaveOddLower32:
+            if (dst) os << "    LC32AotVecDeinterleaveOddLower32(" << arg_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            break;
+
+        // --- Native ARM64 VFP scalar & FP32 NEON ops (when expected_fpscr_mode == 0 && !exact_fp) ---
+        case IR::Opcode::FPAdd32:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPAdd32(" << arg_u32(inst, 0) << ", " << arg_u32(inst, 1) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPAdd64:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPAdd64(" << arg_u64(inst, 0) << ", " << arg_u64(inst, 1) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPSub32:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPSub32(" << arg_u32(inst, 0) << ", " << arg_u32(inst, 1) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPSub64:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPSub64(" << arg_u64(inst, 0) << ", " << arg_u64(inst, 1) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPMul32:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPMul32(" << arg_u32(inst, 0) << ", " << arg_u32(inst, 1) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPMul64:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPMul64(" << arg_u64(inst, 0) << ", " << arg_u64(inst, 1) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPDiv32:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPDiv32(" << arg_u32(inst, 0) << ", " << arg_u32(inst, 1) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPDiv64:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPDiv64(" << arg_u64(inst, 0) << ", " << arg_u64(inst, 1) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPSqrt32:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPSqrt32(" << arg_u32(inst, 0) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPSqrt64:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPSqrt64(" << arg_u64(inst, 0) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPMulAdd32:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPMulAdd32(" << arg_u32(inst, 0) << ", " << arg_u32(inst, 1) << ", " << arg_u32(inst, 2) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPMulAdd64:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPMulAdd64(" << arg_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_u64(inst, 2) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPMulSub32:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPMulSub32(" << arg_u32(inst, 0) << ", " << arg_u32(inst, 1) << ", " << arg_u32(inst, 2) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPMulSub64:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPMulSub64(" << arg_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_u64(inst, 2) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPMinNumeric32:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPMinNumeric32(" << arg_u32(inst, 0) << ", " << arg_u32(inst, 1) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPMinNumeric64:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPMinNumeric64(" << arg_u64(inst, 0) << ", " << arg_u64(inst, 1) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPMaxNumeric32:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPMaxNumeric32(" << arg_u32(inst, 0) << ", " << arg_u32(inst, 1) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPMaxNumeric64:
+            if (use_native_fp && dst) os << "    " << vname << " = LC32AotFPMaxNumeric64(" << arg_u64(inst, 0) << ", " << arg_u64(inst, 1) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPCompare32:
+            if (use_native_fp && dst) {
+                os << "    " << vname << " = LC32AotFPCompare32(" << arg_u32(inst, 0) << ", " << arg_u32(inst, 1) << ");\n";
+                if (dst->need_nzcv) os << "    " << vname << "_nzcv = " << vname << ";\n";
+            } else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPCompare64:
+            if (use_native_fp && dst) {
+                os << "    " << vname << " = LC32AotFPCompare64(" << arg_u64(inst, 0) << ", " << arg_u64(inst, 1) << ");\n";
+                if (dst->need_nzcv) os << "    " << vname << "_nzcv = " << vname << ";\n";
+            } else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPSingleToDouble:
+            if (use_native_fp && dst && imm_u8_eq(inst, 1, 0u)) os << "    " << vname << " = LC32AotFPSingleToDouble(" << arg_u32(inst, 0) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPDoubleToSingle:
+            if (use_native_fp && dst && imm_u8_eq(inst, 1, 0u)) os << "    " << vname << " = LC32AotFPDoubleToSingle(" << arg_u64(inst, 0) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPFixedS32ToSingle:
+            if (use_native_fp && dst && imm_u8_eq(inst, 1, 0u) && imm_u8_eq(inst, 2, 0u)) os << "    " << vname << " = LC32AotFPFixedS32ToSingle(" << arg_u32(inst, 0) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPFixedU32ToSingle:
+            if (use_native_fp && dst && imm_u8_eq(inst, 1, 0u) && imm_u8_eq(inst, 2, 0u)) os << "    " << vname << " = LC32AotFPFixedU32ToSingle(" << arg_u32(inst, 0) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPFixedS32ToDouble:
+            if (use_native_fp && dst && imm_u8_eq(inst, 1, 0u) && imm_u8_eq(inst, 2, 0u)) os << "    " << vname << " = LC32AotFPFixedS32ToDouble(" << arg_u32(inst, 0) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPFixedU32ToDouble:
+            if (use_native_fp && dst && imm_u8_eq(inst, 1, 0u) && imm_u8_eq(inst, 2, 0u)) os << "    " << vname << " = LC32AotFPFixedU32ToDouble(" << arg_u32(inst, 0) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPSingleToFixedS32:
+            if (use_native_fp && dst && imm_u8_eq(inst, 1, 0u) && imm_u8_eq(inst, 2, 3u)) os << "    " << vname << " = LC32AotFPSingleToFixedS32(" << arg_u32(inst, 0) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPSingleToFixedU32:
+            if (use_native_fp && dst && imm_u8_eq(inst, 1, 0u) && imm_u8_eq(inst, 2, 3u)) os << "    " << vname << " = LC32AotFPSingleToFixedU32(" << arg_u32(inst, 0) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPDoubleToFixedS32:
+            if (use_native_fp && dst && imm_u8_eq(inst, 1, 0u) && imm_u8_eq(inst, 2, 3u)) os << "    " << vname << " = LC32AotFPDoubleToFixedS32(" << arg_u64(inst, 0) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPDoubleToFixedU32:
+            if (use_native_fp && dst && imm_u8_eq(inst, 1, 0u) && imm_u8_eq(inst, 2, 3u)) os << "    " << vname << " = LC32AotFPDoubleToFixedU32(" << arg_u64(inst, 0) << ");\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPVectorAdd32:
+            if (use_native_fp && dst) os << "    LC32AotVecFPAdd32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPVectorSub32:
+            if (use_native_fp && dst) os << "    LC32AotVecFPSub32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPVectorMul32:
+            if (use_native_fp && dst) os << "    LC32AotVecFPMul32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPVectorDiv32:
+            if (use_native_fp && dst) os << "    LC32AotVecFPDiv32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPVectorSqrt32:
+            if (use_native_fp && dst) os << "    LC32AotVecFPSqrt32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPVectorMulAdd32:
+            if (use_native_fp && dst) os << "    LC32AotVecFPMulAdd32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", " << arg_u64(inst, 2) << ", " << arg_hi_u64(inst, 2) << ", &" << vname << ", &" << vname << "_hi);\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPVectorMin32:
+            if (use_native_fp && dst) os << "    LC32AotVecFPMin32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPVectorMax32:
+            if (use_native_fp && dst) os << "    LC32AotVecFPMax32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPVectorMinNumeric32:
+            if (use_native_fp && dst) os << "    LC32AotVecFPMinNum32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPVectorMaxNumeric32:
+            if (use_native_fp && dst) os << "    LC32AotVecFPMaxNum32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPVectorEqual32:
+            if (use_native_fp && dst) os << "    LC32AotVecFPEq32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPVectorGreater32:
+            if (use_native_fp && dst) os << "    LC32AotVecFPGt32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPVectorGreaterEqual32:
+            if (use_native_fp && dst) os << "    LC32AotVecFPGe32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", " << arg_u64(inst, 1) << ", " << arg_hi_u64(inst, 1) << ", &" << vname << ", &" << vname << "_hi);\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPVectorFromSignedFixed32:
+            if (use_native_fp && dst && imm_u8_eq(inst, 1, 0u) && imm_u8_eq(inst, 2, 0u)) os << "    LC32AotVecFPFromS32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPVectorFromUnsignedFixed32:
+            if (use_native_fp && dst && imm_u8_eq(inst, 1, 0u) && imm_u8_eq(inst, 2, 0u)) os << "    LC32AotVecFPFromU32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPVectorToSignedFixed32:
+            if (use_native_fp && dst && imm_u8_eq(inst, 1, 0u) && imm_u8_eq(inst, 2, 3u)) os << "    LC32AotVecFPToS32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            else emit_eval_fallback();
+            break;
+        case IR::Opcode::FPVectorToUnsignedFixed32:
+            if (use_native_fp && dst && imm_u8_eq(inst, 1, 0u) && imm_u8_eq(inst, 2, 3u)) os << "    LC32AotVecFPToU32(" << arg_u64(inst, 0) << ", " << arg_hi_u64(inst, 0) << ", &" << vname << ", &" << vname << "_hi);\n";
+            else emit_eval_fallback();
+            break;
+
+        // --- Remaining FP / Vector / Crypto ops delegated to runtime eval_ir_op ---
+        default:
+            emit_eval_fallback();
+            break;
         }
     }
 
@@ -1557,69 +2167,183 @@ bool EmitAotModule(const MachOImage& image,
     std::unordered_set<uint32_t> lifted_keys;
     std::vector<uint32_t> discovered;
 
-    while (!queue.empty() && blocks.size() < options.max_blocks) {
-        const uint32_t key = queue.front();
-        queue.pop_front();
-        if (lifted_keys.count(key) != 0) {
-            continue;
-        }
+    auto drain_queue = [&]() {
+        while (!queue.empty() && blocks.size() < options.max_blocks) {
+            const uint32_t key = queue.front();
+            queue.pop_front();
+            if (lifted_keys.count(key) != 0) {
+                continue;
+            }
 
-        const bool thumb = (key & 1u) != 0u;
-        const uint32_t pc = key & ~1u;
-        if (!image.IsExecutableCode(pc, thumb)) {
-            continue;
-        }
+            const bool thumb = (key & 1u) != 0u;
+            const uint32_t pc = key & ~1u;
+            if (!image.IsExecutableCode(pc, thumb)) {
+                continue;
+            }
 
-        A32::PSR psr{};
-        psr.T(thumb);
-        psr.E(false);
-        A32::FPSCR fpscr{fpscr_mode};
-        A32::LocationDescriptor loc{pc, psr, fpscr};
+            A32::PSR psr{};
+            psr.T(thumb);
+            psr.E(false);
+            A32::FPSCR fpscr{fpscr_mode};
+            A32::LocationDescriptor loc{pc, psr, fpscr};
 
-        IR::Block ir_block = A32::Translate(loc, &callbacks, trans_opts);
+            IR::Block ir_block = A32::Translate(loc, &callbacks, trans_opts);
 
-        Optimization::PolyfillOptions polyfill_opts{};
-        polyfill_opts.sha256 = true;
-        polyfill_opts.vector_multiply_widen = false;
-        Optimization::PolyfillPass(ir_block, polyfill_opts);
+            Optimization::PolyfillOptions polyfill_opts{};
+            polyfill_opts.sha256 = true;
+            polyfill_opts.vector_multiply_widen = false;
+            Optimization::PolyfillPass(ir_block, polyfill_opts);
 
-        Optimization::A32GetSetElimination(ir_block, {.convert_nzc_to_nz = true, .forward_ext_reg_views = false});
-        Optimization::DeadCodeElimination(ir_block);
-        Optimization::ConstantPropagation(ir_block);
-        Optimization::DeadCodeElimination(ir_block);
-        Optimization::IdentityRemovalPass(ir_block);
+            Optimization::A32GetSetElimination(ir_block, Optimization::A32GetSetEliminationOptions{true, false, false});
+            Optimization::DeadCodeElimination(ir_block);
+            Optimization::ConstantPropagation(ir_block);
+            Optimization::DeadCodeElimination(ir_block);
+            Optimization::IdentityRemovalPass(ir_block);
 
-        bool skip_block = false;
-        for (const auto& inst : ir_block) {
-            if (IsUnsupportedAotOpcode(inst.GetOpcode())) {
-                skip_block = true;
-                break;
+            bool skip_block = false;
+            for (const auto& inst : ir_block) {
+                if (IsUnsupportedAotOpcode(inst.GetOpcode())) {
+                    skip_block = true;
+                    break;
+                }
+            }
+            if (skip_block) {
+                if (options.verbose) {
+                    std::cout << "lc32-aot: skipping block 0x" << Hex8(key)
+                              << " (unsupported VectorTable opcode; interpreter fallback)\n";
+                }
+                continue;
+            }
+
+            discovered.clear();
+            LoweredBlock lb = LowerIRBlock(key, ir_block, fpscr_mode, options.exact_fp, image, discovered);
+            stats.ir_insts_emitted += lb.ir_insts;
+            stats.eval_fallback_insts += lb.eval_fallback_insts;
+
+            lifted_keys.insert(key);
+            blocks.push_back(std::move(lb));
+
+            for (uint32_t target : discovered) {
+                enqueue(target);
+            }
+
+            if (options.verbose && (blocks.size() % 1024u) == 0u) {
+                std::cout << "lc32-aot: lifted " << blocks.size()
+                          << " blocks (queue=" << queue.size() << ")\n";
             }
         }
-        if (skip_block) {
-            if (options.verbose) {
-                std::cout << "lc32-aot: skipping block 0x" << Hex8(key)
-                          << " (unsupported VectorTable opcode; interpreter fallback)\n";
+    };
+
+    // Pass 1: BFS from known roots (entry, LC_FUNCTION_STARTS, symtab, ObjC IMPs, mod_init_func, vtables).
+    drain_queue();
+
+    // Pass 2: ARM/Thumb prologue scanner (auto-enabled when LC_FUNCTION_STARTS is absent).
+    const bool do_scan_prologues = options.scan_prologues_set
+        ? options.scan_prologues
+        : !image.has_function_starts;
+    if (do_scan_prologues && blocks.size() < options.max_blocks) {
+        std::vector<std::pair<uint32_t, uint32_t>> spans;
+        spans.reserve(blocks.size());
+        for (const auto& blk : blocks) {
+            if (blk.end_pc > blk.start_pc) {
+                spans.emplace_back(blk.start_pc, blk.end_pc);
             }
-            continue;
         }
-
-        discovered.clear();
-        LoweredBlock lb = LowerIRBlock(key, ir_block, fpscr_mode, image, discovered);
-        stats.ir_insts_emitted += lb.ir_insts;
-        stats.eval_fallback_insts += lb.eval_fallback_insts;
-
-        lifted_keys.insert(key);
-        blocks.push_back(std::move(lb));
-
-        for (uint32_t target : discovered) {
-            enqueue(target);
+        std::sort(spans.begin(), spans.end());
+        std::vector<std::pair<uint32_t, uint32_t>> merged;
+        for (const auto& sp : spans) {
+            if (!merged.empty() && sp.first <= merged.back().second) {
+                if (sp.second > merged.back().second) {
+                    merged.back().second = sp.second;
+                }
+            } else {
+                merged.push_back(sp);
+            }
         }
+        auto is_covered = [&](uint32_t addr) -> bool {
+            auto it = std::upper_bound(
+                merged.begin(), merged.end(), addr,
+                [](uint32_t a, const std::pair<uint32_t, uint32_t>& sp) { return a < sp.first; });
+            if (it == merged.begin()) {
+                return false;
+            }
+            --it;
+            return addr >= it->first && addr < it->second;
+        };
+        auto is_arm_prev_boundary = [](uint32_t w) -> bool {
+            return w == 0xE12FFF1Eu                     // BX LR
+                || (w & 0xFFFF8000u) == 0xE8BD8000u     // LDMIA SP!, {..., PC}
+                || (w & 0xFFFFF000u) == 0xE49DF000u     // LDR PC, [SP], #imm
+                || (w & 0xFF000000u) == 0xEA000000u     // B <imm>
+                || (w & 0xFFF000F0u) == 0xE12FFF10u     // BX Rn
+                || w == 0xE1A0F00Eu                     // MOV PC, LR
+                || w == 0xE1A00000u                     // MOV R0, R0 (NOP)
+                || w == 0xE320F000u                     // NOP
+                || w == 0x00000000u;                    // padding
+        };
+        auto is_thumb_prev_boundary = [](uint16_t h) -> bool {
+            return h == 0x4770u                         // BX LR
+                || (h & 0xFF00u) == 0xBD00u             // POP {..., PC}
+                || h == 0xBF00u                         // NOP
+                || h == 0x46C0u                         // MOV R8, R8 (NOP)
+                || h == 0x0000u;                        // padding
+        };
 
-        if (options.verbose && (blocks.size() % 1024u) == 0u) {
-            std::cout << "lc32-aot: lifted " << blocks.size()
-                      << " blocks (queue=" << queue.size() << ")\n";
+        std::vector<uint32_t> prologue_seeds;
+        for (const auto& sect : image.sections) {
+            if (sect.segname != "__TEXT" || sect.sectname != "__text" || sect.size < 4u) {
+                continue;
+            }
+            const uint32_t end = sect.addr + sect.size;
+            for (uint32_t pc = sect.addr; pc + 2u <= end; pc += 2u) {
+                if (is_covered(pc)) {
+                    continue;
+                }
+                if ((pc & 3u) == 0u && pc + 4u <= end) {
+                    const auto w_opt = image.ReadU32(pc);
+                    if (w_opt && (((*w_opt & 0xFFFFF000u) == 0xE92D4000u) || *w_opt == 0xE52DE004u)) {
+                        bool ok = (pc == sect.addr);
+                        if (!ok) {
+                            const auto prev = image.ReadU32(pc - 4u);
+                            ok = prev && is_arm_prev_boundary(*prev);
+                        }
+                        if (ok) {
+                            prologue_seeds.push_back(pc);
+                            continue;
+                        }
+                    }
+                }
+                const auto h0_opt = image.ReadU16(pc);
+                if (!h0_opt) {
+                    continue;
+                }
+                const uint16_t h0 = *h0_opt;
+                if ((h0 & 0xFF00u) == 0xB500u) {
+                    bool ok = (pc == sect.addr);
+                    if (!ok) {
+                        const auto prev = image.ReadU16(pc - 2u);
+                        ok = prev && is_thumb_prev_boundary(*prev);
+                    }
+                    if (ok) {
+                        prologue_seeds.push_back(pc | 1u);
+                    }
+                } else if (h0 == 0xE92Du && pc + 4u <= end) {
+                    const auto h1_opt = image.ReadU16(pc + 2u);
+                    if (h1_opt && (*h1_opt & 0x4000u) != 0u) {
+                        prologue_seeds.push_back(pc | 1u);
+                    }
+                }
+            }
         }
+        stats.prologue_seeds_found = static_cast<uint32_t>(prologue_seeds.size());
+        if (options.verbose) {
+            std::cout << "lc32-aot: prologue scan found " << prologue_seeds.size()
+                      << " candidate roots (lifted so far=" << blocks.size() << ")\n";
+        }
+        for (uint32_t key : prologue_seeds) {
+            enqueue(key);
+        }
+        drain_queue();
     }
 
     std::sort(blocks.begin(), blocks.end(),

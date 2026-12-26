@@ -6,6 +6,7 @@
 #include "LC32CoreGraphicsHost.h"
 #include "../../GuestFrameworks/CoreGraphics/LC32CoreGraphicsBridge.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
@@ -386,6 +387,93 @@ void FunctionReleaseInfoBridge(void *info) {
     (void)Dynarmic_submit_guest_function_callback(&descriptor);
 }
 
+struct PatternBacking {
+    u32 guestInfo = 0;
+    u32 guestDrawPattern = 0;
+    u32 guestReleaseInfo = 0;
+    std::atomic<bool> releaseCalled{false};
+};
+
+void PatternDrawBridge(void *info, CGContextRef context) {
+    auto *owner = static_cast<std::shared_ptr<PatternBacking> *>(info);
+    if(!owner || !*owner || !context) return;
+    const auto backing = *owner;
+    if(!backing->guestDrawPattern || !Dynarmic_guest_thread_is_registered()) {
+        return;
+    }
+    CGContextRetain(context);
+    const u32 guestContext =
+        LC32GuestObjectForBorrowedHostResult(reinterpret_cast<id>(context));
+    if(guestContext) {
+        u32 args[] = {backing->guestInfo, guestContext};
+        (void)LC32InvokeGuestC(backing->guestDrawPattern, false, 2, args);
+    }
+    CGContextRelease(context);
+}
+
+void PatternReleaseInfoBridge(void *info) {
+    std::unique_ptr<std::shared_ptr<PatternBacking>> owner(
+        static_cast<std::shared_ptr<PatternBacking> *>(info));
+    if(!owner || !*owner) return;
+    const auto backing = *owner;
+    backing->releaseCalled.store(true, std::memory_order_release);
+    if(!backing->guestReleaseInfo) return;
+    u32 args[] = {backing->guestInfo};
+    if(Dynarmic_guest_thread_is_registered()) {
+        (void)LC32InvokeGuestC(backing->guestReleaseInfo, false, 1, args);
+        return;
+    }
+    LC32GuestBlockCallbackDescriptor descriptor = {};
+    descriptor.kind = LC32GuestBlockCallbackKindFunction;
+    descriptor.guestInvoke = backing->guestReleaseInfo;
+    descriptor.argumentCount = 1;
+    descriptor.resultKind = LC32GuestBlockValueVoid;
+    descriptor.arguments[0].kind = LC32GuestBlockValueUnsigned32;
+    descriptor.arguments[0].value = backing->guestInfo;
+    (void)Dynarmic_submit_guest_function_callback(&descriptor);
+}
+
+bool ReadPatternComponents(CGColorSpaceRef space, u32 guestComponents,
+                           std::vector<CGFloat> &outComponents,
+                           const CGFloat *&outPointer);
+
+CFDictionaryRef TranslatePDFPageInfoRects(CFDictionaryRef pageInfo) {
+    if(!pageInfo) return nullptr;
+    static CFStringRef const boxKeys[] = {
+        kCGPDFContextMediaBox,
+        kCGPDFContextCropBox,
+        kCGPDFContextBleedBox,
+        kCGPDFContextTrimBox,
+        kCGPDFContextArtBox,
+    };
+    struct GuestCGRect32 {
+        float x, y, width, height;
+    };
+    CFMutableDictionaryRef mutableCopy = nullptr;
+    for(CFStringRef key : boxKeys) {
+        const void *value = CFDictionaryGetValue(pageInfo, key);
+        if(!value || CFGetTypeID(value) != CFDataGetTypeID()) continue;
+        CFDataRef data = static_cast<CFDataRef>(value);
+        if(CFDataGetLength(data) != static_cast<CFIndex>(sizeof(GuestCGRect32)))
+            continue;
+        GuestCGRect32 g = {};
+        CFDataGetBytes(data, CFRangeMake(0, sizeof(g)),
+            reinterpret_cast<UInt8 *>(&g));
+        CGRect hostRect = CGRectMake(g.x, g.y, g.width, g.height);
+        CFDataRef hostData = CFDataCreate(kCFAllocatorDefault,
+            reinterpret_cast<const UInt8 *>(&hostRect),
+            static_cast<CFIndex>(sizeof(hostRect)));
+        if(!hostData) continue;
+        if(!mutableCopy) {
+            mutableCopy = CFDictionaryCreateMutableCopy(
+                kCFAllocatorDefault, 0, pageInfo);
+        }
+        if(mutableCopy) CFDictionarySetValue(mutableCopy, key, hostData);
+        CFRelease(hostData);
+    }
+    return mutableCopy;
+}
+
 struct PathApplierContext {
     u32 guestInfo = 0;
     u32 guestFunction = 0;
@@ -696,6 +784,19 @@ bool ReadGuestCGFloatArray(u32 guestAddress, size_t count,
         hostValues[index] = static_cast<CGFloat>(guestValues[index]);
     hostPointer = hostValues.data();
     return true;
+}
+
+bool ReadPatternComponents(CGColorSpaceRef space, u32 guestComponents,
+                           std::vector<CGFloat> &outComponents,
+                           const CGFloat *&outPointer) {
+    outPointer = nullptr;
+    if(!space || !guestComponents) return false;
+    if(CGColorSpaceGetModel(space) != kCGColorSpaceModelPattern) return false;
+    const size_t baseCount = CGColorSpaceGetNumberOfComponents(space);
+    if(baseCount >= kMaximumColorComponents) return false;
+    const size_t totalCount = baseCount + 1;
+    return ReadGuestCGFloatArray(guestComponents, totalCount, true,
+        outComponents, outPointer);
 }
 
 bool ReadGuestGradientLocations(u32 guestAddress, size_t count,
@@ -3991,6 +4092,218 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
                     CGFunctionRetain(function));
             CGFunctionRelease(function);
             return 0;
+        }
+        case LC32CoreGraphicsOpPatternCreate: {
+            if(!RequireCoreGraphicsSlots(call, 16)) return 0;
+            const u32 guestInfo = SlotU32(call, 0);
+            const CGRect bounds = SlotRect(call, 1);
+            const CGAffineTransform matrix = CGAffineTransformMake(
+                SlotCGFloat(call, 5), SlotCGFloat(call, 6),
+                SlotCGFloat(call, 7), SlotCGFloat(call, 8),
+                SlotCGFloat(call, 9), SlotCGFloat(call, 10));
+            const CGFloat xStep = SlotCGFloat(call, 11);
+            const CGFloat yStep = SlotCGFloat(call, 12);
+            const uint64_t packed = call.slots[13];
+            const CGPatternTiling tiling =
+                static_cast<CGPatternTiling>(static_cast<uint32_t>(packed));
+            const bool isColored = ((packed >> 32) & 1u) != 0;
+            const u32 guestDraw = SlotU32(call, 14);
+            const u32 guestRelease = SlotU32(call, 15);
+            auto backing = std::make_shared<PatternBacking>();
+            backing->guestInfo = guestInfo;
+            backing->guestDrawPattern = guestDraw;
+            backing->guestReleaseInfo = guestRelease;
+            auto *owner = new std::shared_ptr<PatternBacking>(backing);
+            CGPatternCallbacks callbacks = {
+                0,
+                guestDraw ? PatternDrawBridge : nullptr,
+                PatternReleaseInfoBridge,
+            };
+            CGPatternRef pattern = CGPatternCreate(
+                owner, bounds, matrix, xStep, yStep, tiling, isColored,
+                &callbacks);
+            if(!pattern &&
+               !backing->releaseCalled.load(std::memory_order_acquire)) {
+                delete owner;
+            }
+            return pattern ? LC32GuestObjectForOwnedHostObject(pattern) : 0;
+        }
+        case LC32CoreGraphicsOpPatternRetain:
+        case LC32CoreGraphicsOpPatternRelease: {
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CGPatternRef pattern = SlotHostObject<CGPatternRef>(call, 0);
+            if(!pattern || CFGetTypeID(pattern) != CGPatternGetTypeID())
+                return 0;
+            if(opcode == LC32CoreGraphicsOpPatternRetain)
+                return LC32GuestObjectForOwnedHostObject(
+                    CGPatternRetain(pattern));
+            CGPatternRelease(pattern);
+            return 0;
+        }
+        case LC32CoreGraphicsOpPatternGetTypeID: {
+            if(!RequireCoreGraphicsSlots(call, 0)) return 0;
+            return static_cast<u32>(CGPatternGetTypeID());
+        }
+        case LC32CoreGraphicsOpColorCreateWithPattern: {
+            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
+            CGColorSpaceRef space = SlotHostObject<CGColorSpaceRef>(call, 0);
+            CGPatternRef pattern = SlotHostObject<CGPatternRef>(call, 1);
+            if(!space || !pattern ||
+               CFGetTypeID(space) != CGColorSpaceGetTypeID() ||
+               CFGetTypeID(pattern) != CGPatternGetTypeID()) {
+                return 0;
+            }
+            std::vector<CGFloat> components;
+            const CGFloat *componentPointer = nullptr;
+            if(!ReadPatternComponents(space, SlotU32(call, 2),
+                    components, componentPointer)) {
+                return 0;
+            }
+            CGColorRef color = CGColorCreateWithPattern(
+                space, pattern, componentPointer);
+            return color ? LC32GuestObjectForOwnedHostObject(color) : 0;
+        }
+        case LC32CoreGraphicsOpContextSetFillPattern: {
+            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            CGPatternRef pattern = SlotHostObject<CGPatternRef>(call, 1);
+            if(!context || !pattern ||
+               CFGetTypeID(pattern) != CGPatternGetTypeID()) {
+                return 0;
+            }
+            const auto getFillColorSpace = GetContextFillColorSpaceFunction();
+            CGColorSpaceRef space =
+                getFillColorSpace ? getFillColorSpace(context) : nullptr;
+            std::vector<CGFloat> components;
+            const CGFloat *componentPointer = nullptr;
+            if(space && CGColorSpaceGetModel(space) == kCGColorSpaceModelPattern) {
+                if(!ReadPatternComponents(space, SlotU32(call, 2),
+                        components, componentPointer)) {
+                    return 0;
+                }
+            } else if(!ReadGuestCGFloatArray(SlotU32(call, 2), 1, true,
+                    components, componentPointer)) {
+                return 0;
+            }
+            CGContextSetFillPattern(context, pattern, componentPointer);
+            return 1;
+        }
+        case LC32CoreGraphicsOpContextSetStrokePattern: {
+            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            CGPatternRef pattern = SlotHostObject<CGPatternRef>(call, 1);
+            if(!context || !pattern ||
+               CFGetTypeID(pattern) != CGPatternGetTypeID()) {
+                return 0;
+            }
+            const auto getStrokeColorSpace =
+                GetContextStrokeColorSpaceFunction();
+            CGColorSpaceRef space =
+                getStrokeColorSpace ? getStrokeColorSpace(context) : nullptr;
+            std::vector<CGFloat> components;
+            const CGFloat *componentPointer = nullptr;
+            if(space && CGColorSpaceGetModel(space) == kCGColorSpaceModelPattern) {
+                if(!ReadPatternComponents(space, SlotU32(call, 2),
+                        components, componentPointer)) {
+                    return 0;
+                }
+            } else if(!ReadGuestCGFloatArray(SlotU32(call, 2), 1, true,
+                    components, componentPointer)) {
+                return 0;
+            }
+            CGContextSetStrokePattern(context, pattern, componentPointer);
+            return 1;
+        }
+        case LC32CoreGraphicsOpContextSetPatternPhase: {
+            if(!RequireCoreGraphicsSlots(call, 3)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            if(!context) return 0;
+            CGContextSetPatternPhase(context,
+                CGSizeMake(SlotCGFloat(call, 1), SlotCGFloat(call, 2)));
+            return 1;
+        }
+        case LC32CoreGraphicsOpPDFContextCreate: {
+            if(!RequireCoreGraphicsSlots(call, 7)) return 0;
+            CGDataConsumerRef consumer =
+                SlotHostObject<CGDataConsumerRef>(call, 0);
+            if(!consumer ||
+               CFGetTypeID(consumer) != CGDataConsumerGetTypeID()) {
+                return 0;
+            }
+            CGRect mediaBox = CGRectZero;
+            const CGRect *mediaBoxPtr = nullptr;
+            if(SlotU32(call, 1) != 0) {
+                mediaBox = SlotRect(call, 2);
+                mediaBoxPtr = &mediaBox;
+            }
+            CFDictionaryRef auxiliaryInfo =
+                SlotHostObject<CFDictionaryRef>(call, 6);
+            if(auxiliaryInfo &&
+               CFGetTypeID(auxiliaryInfo) != CFDictionaryGetTypeID()) {
+                return 0;
+            }
+            CGContextRef context = CGPDFContextCreate(
+                consumer, mediaBoxPtr, auxiliaryInfo);
+            return context ? LC32GuestObjectForOwnedHostObject(context) : 0;
+        }
+        case LC32CoreGraphicsOpPDFContextCreateWithURL: {
+            if(!RequireCoreGraphicsSlots(call, 7)) return 0;
+            CFURLRef url = SlotHostObject<CFURLRef>(call, 0);
+            if(!url || CFGetTypeID(url) != CFURLGetTypeID()) return 0;
+            CGRect mediaBox = CGRectZero;
+            const CGRect *mediaBoxPtr = nullptr;
+            if(SlotU32(call, 1) != 0) {
+                mediaBox = SlotRect(call, 2);
+                mediaBoxPtr = &mediaBox;
+            }
+            CFDictionaryRef auxiliaryInfo =
+                SlotHostObject<CFDictionaryRef>(call, 6);
+            if(auxiliaryInfo &&
+               CFGetTypeID(auxiliaryInfo) != CFDictionaryGetTypeID()) {
+                return 0;
+            }
+            CGContextRef context = CGPDFContextCreateWithURL(
+                url, mediaBoxPtr, auxiliaryInfo);
+            return context ? LC32GuestObjectForOwnedHostObject(context) : 0;
+        }
+        case LC32CoreGraphicsOpPDFContextBeginPDFPage: {
+            if(!RequireCoreGraphicsSlots(call, 2)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            CFDictionaryRef pageInfo =
+                SlotHostObject<CFDictionaryRef>(call, 1);
+            if(!context) return 0;
+            if(pageInfo &&
+               CFGetTypeID(pageInfo) != CFDictionaryGetTypeID()) {
+                return 0;
+            }
+            CFDictionaryRef translated = TranslatePDFPageInfoRects(pageInfo);
+            CGPDFContextBeginPDFPage(context,
+                translated ? translated : pageInfo);
+            if(translated) CFRelease(translated);
+            return 1;
+        }
+        case LC32CoreGraphicsOpPDFContextEndPDFPage: {
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            if(!context) return 0;
+            CGPDFContextEndPDFPage(context);
+            return 1;
+        }
+        case LC32CoreGraphicsOpPDFContextClose: {
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            if(!context) return 0;
+            CGPDFContextClose(context);
+            return 1;
+        }
+        case LC32CoreGraphicsOpPDFContextSetURLForRect: {
+            if(!RequireCoreGraphicsSlots(call, 6)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            CFURLRef url = SlotHostObject<CFURLRef>(call, 1);
+            if(!context || !url || CFGetTypeID(url) != CFURLGetTypeID())
+                return 0;
+            CGPDFContextSetURLForRect(context, url, SlotRect(call, 2));
+            return 1;
         }
     }
     return 0;

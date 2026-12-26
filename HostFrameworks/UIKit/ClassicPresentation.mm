@@ -244,6 +244,9 @@ void Restore(UIWindow *window, bool refreshLayout = false) {
                 LC32NativeSetViewTransform(window, transform);
                 LC32NativeSetViewCenter(window, center);
                 layer.contentsScale = state.contentScale;
+                // No-op bounds assignment clears UIKit's private _isSceneSized
+                // flag after placing a transformed guest window.
+                window.bounds = window.bounds;
                 // The turn that exposed Classic loss may already have sized
                 // the native rotation client from the physical screen. Once
                 // activation finishes, reflow that client using the saved

@@ -4,6 +4,8 @@
 #import <Foundation/Foundation.h>
 
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
 typedef enum {
     LC32LegacyIPadCanvasNone,
@@ -308,5 +310,259 @@ static inline BOOL LC32BundleMayRetainLegacyLandscapePhoneCanvas(
         LC32BundleUsesLandscapeOnlyPhonePolicy(bundle) &&
         LC32BundleDeclaresStableLandscapeSide(bundle);
 }
+
+/* LC32_ASPECT picks how pre-iOS-8 phone games are shaped on a phone host.
+ *   auto      today's per-case rules (default)
+ *   original  the screen iOS itself gave the game on a later iPhone: 320x480
+ *             (3:2) without 568-point launch art, else 320x568 (16:9)
+ *   3:2       320x480 even with 568-point launch art
+ *   wide      320x568 even without tall launch art (screen-relative engines)
+ *   4:3       360x480, the iPad's shape, for screen-relative engines; on an
+ *             iPad, games with an iPad layout get the 768x1024 iPad screen
+ *   fill      no letterboxed phone canvas: the game sees the whole screen
+ * iPad canvases (iPad-only bundles) are unaffected. SDK 8+ bundles follow
+ * LC32BundleModernCanvasForHost below. */
+typedef enum {
+    LC32AspectModeAuto,
+    LC32AspectModeOriginal,
+    LC32AspectModeThreeTwo,
+    LC32AspectModeWide,
+    LC32AspectModeFill,
+    LC32AspectModeFourThree,
+} LC32AspectMode;
+
+static inline LC32AspectMode LC32AspectModeFromString(const char *value) {
+    if(!value) return LC32AspectModeAuto;
+    if(strcmp(value, "original") == 0 || strcmp(value, "1") == 0)
+        return LC32AspectModeOriginal;
+    if(strcmp(value, "3:2") == 0)
+        return LC32AspectModeThreeTwo;
+    if(strcmp(value, "wide") == 0 || strcmp(value, "16:9") == 0)
+        return LC32AspectModeWide;
+    if(strcmp(value, "fill") == 0 || strcmp(value, "native") == 0)
+        return LC32AspectModeFill;
+    if(strcmp(value, "4:3") == 0 || strcmp(value, "ipad") == 0)
+        return LC32AspectModeFourThree;
+    return LC32AspectModeAuto;
+}
+
+static inline BOOL LC32OrientationNameIsLandscape(id value) {
+    return [value isKindOfClass:NSString.class] &&
+        [(NSString *)value hasPrefix:@"UIInterfaceOrientationLandscape"];
+}
+
+/* Whether a game shows its first screen in landscape: a landscape-only
+ * policy, else a declared initial orientation, else the first listed side. */
+static inline BOOL LC32BundleLaunchesLandscape(NSBundle *bundle) {
+    if(LC32BundleUsesLandscapeOnlyPhonePolicy(bundle)) return YES;
+    NSDictionary *info = [bundle infoDictionary];
+    for(NSString *key in @[@"UIInterfaceOrientation~iphone",
+                           @"UIInterfaceOrientation"]) {
+        id initial = [info objectForKey:key];
+        if([initial isKindOfClass:NSString.class] &&
+                [(NSString *)initial hasPrefix:@"UIInterfaceOrientation"]) {
+            return LC32OrientationNameIsLandscape(initial);
+        }
+    }
+    NSArray *orientations = [info objectForKey:
+        @"UISupportedInterfaceOrientations~iphone"];
+    if(![orientations isKindOfClass:NSArray.class] || ![orientations count]) {
+        orientations = [info objectForKey:
+            @"UISupportedInterfaceOrientations"];
+    }
+    return [orientations isKindOfClass:NSArray.class] &&
+        [orientations count] != 0 &&
+        LC32OrientationNameIsLandscape([orientations objectAtIndex:0]);
+}
+
+typedef struct {
+    BOOL applies;
+    BOOL letterboxed;
+    BOOL landscape;
+    double longEdge;
+    double shortEdge;
+} LC32AspectCanvas;
+
+static inline LC32AspectCanvas LC32BundleAspectCanvasForHost(
+        NSBundle *bundle, uint32_t sdkVersion, BOOL phoneHost,
+        LC32AspectMode mode) {
+    LC32AspectCanvas result = {NO, NO, NO, 480, 320};
+    if(mode == LC32AspectModeAuto || !phoneHost ||
+            sdkVersion >= 0x00080000 ||
+            LC32BundleLegacyIPadCanvasKind(bundle, sdkVersion) !=
+                LC32LegacyIPadCanvasNone ||
+            !LC32BundleSupportedDeviceFamilies(bundle).supportsPhone) {
+        return result;
+    }
+    result.applies = YES;
+    if(mode == LC32AspectModeFill) return result;
+    result.letterboxed = YES;
+    result.landscape = LC32BundleLaunchesLandscape(bundle);
+    if(mode == LC32AspectModeThreeTwo) {
+        result.longEdge = 480;
+        result.shortEdge = 320;
+        return result;
+    }
+    if(mode == LC32AspectModeFourThree) {
+        result.longEdge = 480;
+        result.shortEdge = 360;
+        return result;
+    }
+    result.longEdge = mode == LC32AspectModeWide ||
+        LC32BundleContainsTallPhoneLaunchArt(bundle, [bundle infoDictionary])
+        ? 568 : 480;
+    return result;
+}
+
+static inline BOOL LC32LaunchImageArrayContainsLongEdge(
+        id value, const double *edges, unsigned count) {
+    if(![value isKindOfClass:NSArray.class]) return NO;
+    for(id entry in (NSArray *)value) {
+        if(![entry isKindOfClass:NSDictionary.class]) continue;
+        NSString *size = [(NSDictionary *)entry objectForKey:
+            @"UILaunchImageSize"];
+        double width = 0, height = 0;
+        if(![size isKindOfClass:NSString.class] ||
+                sscanf([size UTF8String], " { %lf , %lf", &width,
+                       &height) != 2) {
+            continue;
+        }
+        const double longEdge = width > height ? width : height;
+        for(unsigned i = 0; i < count; i++) {
+            if(longEdge > edges[i] - 0.5 && longEdge < edges[i] + 0.5)
+                return YES;
+        }
+    }
+    return NO;
+}
+
+static inline BOOL LC32BundleContainsLaunchArtForLongEdge(
+        NSDictionary *info, const double *edges, unsigned count) {
+    id images = [info objectForKey:@"UILaunchImages~iphone"];
+    if(![images isKindOfClass:NSArray.class] || ![(NSArray *)images count])
+        images = [info objectForKey:@"UILaunchImages"];
+    return LC32LaunchImageArrayContainsLongEdge(images, edges, count);
+}
+
+static inline BOOL LC32BundleHasLaunchStoryboard(NSDictionary *info) {
+    for(NSString *key in @[@"UILaunchStoryboardName~iphone",
+                           @"UILaunchStoryboardName"]) {
+        id name = [info objectForKey:key];
+        if([name isKindOfClass:NSString.class] && [(NSString *)name length])
+            return YES;
+    }
+    for(NSString *key in @[@"UILaunchStoryboards~iphone",
+                           @"UILaunchStoryboards"]) {
+        id storyboards = [info objectForKey:key];
+        if(![storyboards isKindOfClass:NSDictionary.class]) continue;
+        id name = [(NSDictionary *)storyboards
+            objectForKey:@"UIDefaultLaunchStoryboard"];
+        if([name isKindOfClass:NSString.class] && [(NSString *)name length])
+            return YES;
+    }
+    return NO;
+}
+
+static inline BOOL LC32BundleModernTallLaunchArt(
+        NSBundle *bundle, NSDictionary *info) {
+    for(NSString *key in @[@"UILaunchImages~iphone", @"UILaunchImages"]) {
+        id images = [info objectForKey:key];
+        if([images isKindOfClass:NSArray.class] && [(NSArray *)images count])
+            return LC32LaunchImageArrayContainsTallPhoneArt(images);
+    }
+    return LC32BundleContainsTallPhoneLaunchArt(bundle, info);
+}
+
+/* The screen iOS gave an SDK 8+ phone game on an iPhone X-class phone:
+ * original picks that screen; 3:2 forces 320x480; wide forces 16:9
+ * (375x667 / 414x736 for modern launch art or storyboard, else 320x568)
+ * even for SDK 11+ and iPhone X-art bundles (GTA III 1.3.13, 4cdc065);
+ * 4:3 forces 360x480; fill keeps the whole scene. */
+typedef struct {
+    BOOL applies;
+    BOOL letterboxed;
+    double shortEdge;
+    double longEdge;
+} LC32ModernCanvas;
+
+static inline LC32ModernCanvas LC32BundleModernCanvasForHost(
+        NSBundle *bundle, uint32_t sdkVersion, BOOL phoneHost,
+        double hostShortEdge, LC32AspectMode mode) {
+    LC32ModernCanvas result = {NO, NO, 0, 0};
+    if(mode == LC32AspectModeAuto || !phoneHost ||
+            sdkVersion < 0x00080000 ||
+            !LC32BundleSupportedDeviceFamilies(bundle).supportsPhone) {
+        return result;
+    }
+    result.applies = YES;
+    if(mode == LC32AspectModeFill) return result;
+    NSDictionary *info = [bundle infoDictionary];
+    if(mode == LC32AspectModeThreeTwo) {
+        result.letterboxed = YES;
+        result.shortEdge = 320;
+        result.longEdge = 480;
+        return result;
+    }
+    if(mode == LC32AspectModeFourThree) {
+        result.letterboxed = YES;
+        result.shortEdge = 360;
+        result.longEdge = 480;
+        return result;
+    }
+    const BOOL storyboard = LC32BundleHasLaunchStoryboard(info);
+    static const double xEdges[] = {812, 896};
+    const BOOL xArt =
+        LC32BundleContainsLaunchArtForLongEdge(info, xEdges, 2);
+    if(mode == LC32AspectModeOriginal &&
+            ((sdkVersion >= 0x000B0000 && storyboard) || xArt)) {
+        return result;
+    }
+    static const double sixEdges[] = {667};
+    static const double plusEdges[] = {736};
+    const BOOL plusArt =
+        LC32BundleContainsLaunchArtForLongEdge(info, plusEdges, 1);
+    result.letterboxed = YES;
+    if(storyboard || xArt || plusArt ||
+            LC32BundleContainsLaunchArtForLongEdge(info, sixEdges, 1)) {
+        const BOOL plus = hostShortEdge >= 413.5 &&
+            (storyboard || xArt || plusArt);
+        result.shortEdge = plus ? 414 : 375;
+        result.longEdge = plus ? 736 : 667;
+    } else {
+        result.shortEdge = 320;
+        result.longEdge = mode == LC32AspectModeWide ||
+            LC32BundleModernTallLaunchArt(bundle, info) ? 568 : 480;
+    }
+    return result;
+}
+
+static inline BOOL LC32BundleUsesShortPhoneCanvasOnPad(NSBundle *bundle) {
+    return [[bundle bundleIdentifier]
+        isEqualToString:@"com.chillingo.cuttherope"];
+}
+
+static inline LC32ModernCanvas LC32ModernCanvasOnPad(
+        NSBundle *bundle, LC32ModernCanvas canvas, LC32AspectMode mode) {
+    if(canvas.applies && canvas.letterboxed &&
+            (mode == LC32AspectModeOriginal ||
+             mode == LC32AspectModeFourThree) &&
+            LC32BundleUsesShortPhoneCanvasOnPad(bundle)) {
+        canvas.shortEdge = 320;
+        canvas.longEdge = 480;
+    }
+    return canvas;
+}
+
+#ifdef __OBJC__
+#import <UIKit/UIKit.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+BOOL LC32ShouldUseLegacyPortraitFrameForFixedLandscapeView(UIView *view);
+CGRect LC32ConvertFixedLandscapeViewFrame(UIView *view, CGRect hostFrame);
+#ifdef __cplusplus
+}
+#endif
+#endif
 
 #endif

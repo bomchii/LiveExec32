@@ -628,15 +628,29 @@ int guest_poll(int syscall_number, u32 guest_descriptors,
     if (workqueue_may_block) {
         NativeGuestWorkqueueHostBlockEnter();
     }
-    const int result = debugger_aware_host_wait(
-        [&] {
-            return syscallRetCarry(
-                NativeGuestThreadsEnabled()
-                    ? SYS_poll : syscall_number,
-                descriptors.data(), descriptor_count, timeout,
-                0, 0, 0, 0);
-        },
-        return_with_carry_direct(EINTR, true));
+    int result;
+    if (timeout != 0) {
+        GuestVmEpochParkGuard parkGuard;
+        result = debugger_aware_host_wait(
+            [&] {
+                return syscallRetCarry(
+                    NativeGuestThreadsEnabled()
+                        ? SYS_poll : syscall_number,
+                    descriptors.data(), descriptor_count, timeout,
+                    0, 0, 0, 0);
+            },
+            return_with_carry_direct(EINTR, true));
+    } else {
+        result = debugger_aware_host_wait(
+            [&] {
+                return syscallRetCarry(
+                    NativeGuestThreadsEnabled()
+                        ? SYS_poll : syscall_number,
+                    descriptors.data(), descriptor_count, timeout,
+                    0, 0, 0, 0);
+            },
+            return_with_carry_direct(EINTR, true));
+    }
     if (workqueue_may_block) {
         NativeGuestWorkqueueHostBlockExit();
     }

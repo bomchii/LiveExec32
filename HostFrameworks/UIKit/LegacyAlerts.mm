@@ -35,6 +35,9 @@ NativeMethod alertAnimator, builtinDelegate, builtinDuration, builtinAnimator;
 NativeMethod textEffectsSceneBounds;
 NativeMethod alertViewDismiss;
 const void *kLC32EarlyDismissPendingKey = &kLC32EarlyDismissPendingKey;
+const void *kLC32AlertDidPresentKey = &kLC32AlertDidPresentKey;
+const void *kLC32AlertDelegateProxyKey = &kLC32AlertDelegateProxyKey;
+const void *kLC32AlertProgrammaticDismissKey = &kLC32AlertProgrammaticDismissKey;
 
 void *CodeAddress(void *address) {
 #if __has_feature(ptrauth_calls)
@@ -183,6 +186,67 @@ void ScheduleOrphanedAlertWindowCleanup(void) {
         });
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@interface LC32AlertViewDelegateProxy : NSObject <UIAlertViewDelegate>
+@property(nonatomic, weak) id<UIAlertViewDelegate> target;
+@property(nonatomic, weak) UIAlertView *alertView;
+@end
+
+@implementation LC32AlertViewDelegateProxy
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if(aSelector == @selector(didPresentAlertView:) ||
+       aSelector == @selector(alertView:clickedButtonAtIndex:) ||
+       aSelector == @selector(alertView:willDismissWithButtonIndex:) ||
+       aSelector == @selector(alertView:didDismissWithButtonIndex:)) {
+        return [super respondsToSelector:aSelector] || [self.target respondsToSelector:aSelector];
+    }
+    return [self.target respondsToSelector:aSelector] || [super respondsToSelector:aSelector];
+}
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    return self.target;
+}
+- (void)didPresentAlertView:(UIAlertView *)alertView {
+    objc_setAssociatedObject(alertView, kLC32AlertDidPresentKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if([self.target respondsToSelector:@selector(didPresentAlertView:)]) {
+        [self.target didPresentAlertView:alertView];
+    }
+}
+- (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)buttonIndex {
+    // Programmatic dismissWithClickedButtonIndex:animated: must never fire clickedButtonAtIndex:.
+    if([objc_getAssociatedObject(alertView, kLC32AlertProgrammaticDismissKey) boolValue]) {
+        return;
+    }
+    if([self.target respondsToSelector:@selector(alertView:clickedButtonAtIndex:)]) {
+        [self.target alertView:alertView clickedButtonAtIndex:buttonIndex];
+    }
+}
+- (void)alertView:(UIAlertView *)alertView willDismissWithButtonIndex:(NSInteger)buttonIndex {
+    if(![objc_getAssociatedObject(alertView, kLC32AlertDidPresentKey) boolValue]) {
+        objc_setAssociatedObject(alertView, kLC32AlertDidPresentKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if([self.target respondsToSelector:@selector(didPresentAlertView:)]) {
+            [self.target didPresentAlertView:alertView];
+        }
+    }
+    if([self.target respondsToSelector:@selector(alertView:willDismissWithButtonIndex:)]) {
+        [self.target alertView:alertView willDismissWithButtonIndex:buttonIndex];
+    }
+}
+- (void)alertView:(UIAlertView *)alertView didDismissWithButtonIndex:(NSInteger)buttonIndex {
+    if(![objc_getAssociatedObject(alertView, kLC32AlertDidPresentKey) boolValue]) {
+        objc_setAssociatedObject(alertView, kLC32AlertDidPresentKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if([self.target respondsToSelector:@selector(didPresentAlertView:)]) {
+            [self.target didPresentAlertView:alertView];
+        }
+    }
+    objc_setAssociatedObject(alertView, kLC32AlertProgrammaticDismissKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if([self.target respondsToSelector:@selector(alertView:didDismissWithButtonIndex:)]) {
+        [self.target alertView:alertView didDismissWithButtonIndex:buttonIndex];
+    }
+}
+@end
+#pragma clang diagnostic pop
+
 void DismissAlertViewSafely(id self, SEL selector, NSInteger buttonIndex, BOOL animated) {
     __weak id weakSelf = self;
     void (^doDismiss)(void) = ^{
@@ -190,8 +254,27 @@ void DismissAlertViewSafely(id self, SEL selector, NSInteger buttonIndex, BOOL a
         if(!strongSelf) return;
         objc_setAssociatedObject(strongSelf, kLC32EarlyDismissPendingKey,
             @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(strongSelf, kLC32AlertProgrammaticDismissKey,
+            @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        if([strongSelf isKindOfClass:UIAlertView.class]) {
+            UIAlertView *alertView = (UIAlertView *)strongSelf;
+            id currentDelegate = alertView.delegate;
+            if(currentDelegate && ![currentDelegate isKindOfClass:LC32AlertViewDelegateProxy.class]) {
+                LC32AlertViewDelegateProxy *proxy = [LC32AlertViewDelegateProxy new];
+                proxy.target = currentDelegate;
+                proxy.alertView = alertView;
+                objc_setAssociatedObject(alertView, kLC32AlertDelegateProxyKey,
+                    proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                alertView.delegate = proxy;
+            }
+        }
+#pragma clang diagnostic pop
         ((void (*)(id, SEL, NSInteger, BOOL))alertViewDismiss.original)(
             strongSelf, selector, buttonIndex, animated);
+        // Keep kLC32AlertProgrammaticDismissKey set if dismissal is animated;
+        // alertView:didDismissWithButtonIndex: clears it once callbacks finish.
         ScheduleOrphanedAlertWindowCleanup();
     };
     if(NSThread.isMainThread) {
@@ -254,6 +337,36 @@ void Present(id self, SEL selector, UIViewController *presented, BOOL animated,
         ((void (*)(id, SEL, UIViewController *, BOOL, void (^)(void)))publicPresent.original)(
             self, selector, presented, animated, completion);
         return;
+    }
+    if(UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        UIAlertController *alertController = (UIAlertController *)presented;
+        if(alertController.preferredStyle == UIAlertControllerStyleActionSheet) {
+            UIPopoverPresentationController *popover =
+                alertController.popoverPresentationController;
+            if(popover && !popover.sourceView && !popover.barButtonItem) {
+                UIView *anchorView = [self isKindOfClass:UIViewController.class]
+                    ? ((UIViewController *)self).view : nil;
+                if(!anchorView.window) {
+                    for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                        if(![scene isKindOfClass:UIWindowScene.class]) continue;
+                        for(UIWindow *window in ((UIWindowScene *)scene).windows) {
+                            if(!window.hidden && !IsSystemKeyboardWindow(window)) {
+                                anchorView = window;
+                                break;
+                            }
+                        }
+                        if(anchorView.window) break;
+                    }
+                }
+                if(anchorView) {
+                    popover.sourceView = anchorView;
+                    popover.sourceRect = CGRectMake(
+                        CGRectGetMidX(anchorView.bounds),
+                        CGRectGetMidY(anchorView.bounds), 1.0, 1.0);
+                    popover.permittedArrowDirections = 0;
+                }
+            }
+        }
     }
     void (^modernCompletion)(BOOL) = nil;
     if(completion) modernCompletion = ^(BOOL) { completion(); };

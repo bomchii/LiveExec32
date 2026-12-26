@@ -4814,6 +4814,39 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             }
             return GuestForCreatedObject(data);
         }
+        case static_cast<LC32CoreFoundationOpcode>(1701): {
+            /* LC32CoreFoundationOpCollectionHasGuestWords:
+             * A NULL-callback collection holds whatever was stored in it: a
+             * zero-extended ARM32 word from a guest CF call, or a native
+             * object from an Objective-C one (-addObject:). Native objects
+             * (including ARM64 tagged pointers) never live in the low 4 GB,
+             * so pointer width distinguishes them without dereferencing. */
+            if(!RequireSlots(call, 1)) return 0;
+            CFTypeRef collection = SlotHostObject<CFTypeRef>(call, 0);
+            if(!collection) return 0;
+            std::vector<const void *> words;
+            if(CFGetTypeID(collection) == CFArrayGetTypeID()) {
+                CFArrayRef array = static_cast<CFArrayRef>(collection);
+                const CFIndex count = CFArrayGetCount(array);
+                if(count <= 0) return 0;
+                words.resize(static_cast<size_t>(count));
+                CFArrayGetValues(array, CFRangeMake(0, count), words.data());
+            } else if(CFGetTypeID(collection) == CFDictionaryGetTypeID()) {
+                CFDictionaryRef dictionary =
+                    static_cast<CFDictionaryRef>(collection);
+                const CFIndex count = CFDictionaryGetCount(dictionary);
+                if(count <= 0) return 0;
+                words.resize(static_cast<size_t>(count) * 2u);
+                CFDictionaryGetKeysAndValues(dictionary, words.data(),
+                    words.data() + count);
+            } else {
+                return 0;
+            }
+            for(const void *word : words) {
+                if(reinterpret_cast<uintptr_t>(word) <= UINT32_MAX) return 1;
+            }
+            return 0;
+        }
         case LC32CoreFoundationOpPropertyListIsValid: {
             if(!RequireSlots(call, 2)) return 0;
             CFPropertyListRef propertyList =

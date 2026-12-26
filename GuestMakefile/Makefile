@@ -147,10 +147,16 @@ Accelerate_LDFLAGS = \
   -compatibility_version 1.0.0 \
   -current_version 4.0.0
 
+AVFoundation_FRAMEWORKS = LC32 QuartzCore
 AVFoundation_FILES = $(filter-out \
   $(GENERATED_FRAMEWORKS_ROOT)/AVFoundation/AVCaptureDevice.m \
   $(GENERATED_FRAMEWORKS_ROOT)/AVFoundation/AVCaptureSession.m \
-  $(GENERATED_FRAMEWORKS_ROOT)/AVFoundation/AVCaptureDeviceInput.m, \
+  $(GENERATED_FRAMEWORKS_ROOT)/AVFoundation/AVCaptureDeviceInput.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/AVFoundation/AVCaptureOutput.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/AVFoundation/AVCaptureVideoDataOutput.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/AVFoundation/AVCaptureStillImageOutput.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/AVFoundation/AVCaptureMetadataOutput.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/AVFoundation/AVCaptureVideoPreviewLayer.m, \
   $(call framework_sources,AVFoundation))
 AVFoundation_LDFLAGS = \
   -compatibility_version 1.0.0 \
@@ -397,6 +403,10 @@ Accounts_FILES = $(filter-out \
   $(GENERATED_FRAMEWORKS_ROOT)/Accounts/ACAccountStore.m, \
   $(call framework_sources,Accounts))
 
+ReplayKit_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/ReplayKit/RPScreenRecorder.m, \
+  $(call framework_sources,ReplayKit))
+
 # These SDK headers require ARC for weak Objective-C properties.
 MapKit_CFLAGS = -fobjc-arc
 StoreKit_FRAMEWORKS = LC32 UIKit Foundation
@@ -551,8 +561,9 @@ $(filter-out LC32.all.framework.variables,$(GUEST_FRAMEWORK_BUILD_TARGETS)): | \
 Foundation: | CoreFoundation CFNetwork
 Foundation.all.framework.variables: | \
   CoreFoundation.all.framework.variables CFNetwork.all.framework.variables
-AVFoundation: | AVFAudio
-AVFoundation.all.framework.variables: | AVFAudio.all.framework.variables
+AVFoundation: | AVFAudio QuartzCore
+AVFoundation.all.framework.variables: | \
+  AVFAudio.all.framework.variables QuartzCore.all.framework.variables
 AudioUnit: | AudioToolbox
 AudioUnit.all.framework.variables: | AudioToolbox.all.framework.variables
 VideoToolbox: | CoreFoundation

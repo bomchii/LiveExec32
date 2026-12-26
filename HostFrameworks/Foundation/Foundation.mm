@@ -1031,6 +1031,7 @@ didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge {
 + (instancetype)lc32_dataWithContentsOfFile:(NSString *)path;
 - (BOOL)lc32_writeToFile:(NSString *)path options:(NSDataWritingOptions)writeOptionsMask error:(NSError **)errorPtr;
 - (BOOL)lc32_writeToURL:(NSURL *)url options:(NSDataWritingOptions)writeOptionsMask error:(NSError **)errorPtr;
+- (NSString *)lc32_legacyDescription;
 @end
 
 @implementation NSData (LC32LegacyFileHandling)
@@ -1042,6 +1043,50 @@ didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge {
         {@selector(lc32_writeToFile:options:error:), nullptr});
     LC32RegisterHostSelectorHook(self, @selector(writeToURL:options:error:),
         {@selector(lc32_writeToURL:options:error:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(description),
+        {@selector(lc32_legacyDescription), nullptr});
+}
+
+- (NSString *)lc32_legacyDescription {
+    const char *env = getenv("LC32_LEGACY_DATA_DESCRIPTION");
+    if(env && strcmp(env, "0") == 0) {
+        const SEL selector = @selector(description);
+        return ((NSString *(*)(id, SEL))LC32NativeHostMethod(
+            self, selector))(self, selector);
+    }
+    const NSUInteger length = self.length;
+    if(length == 0) {
+        return @"<>";
+    }
+    static const char kHexDigits[] = "0123456789abcdef";
+    const uint8_t *bytes = static_cast<const uint8_t *>(self.bytes);
+    if(!bytes) {
+        return @"<>";
+    }
+    const NSUInteger numSpaces = (length - 1) / 4;
+    const NSUInteger charCount = 2 + length * 2 + numSpaces;
+    NSMutableString *result = [NSMutableString stringWithCapacity:charCount];
+    [result appendString:@"<"];
+    char chunk[10];
+    NSUInteger offset = 0;
+    while(offset < length) {
+        NSUInteger pos = 0;
+        if(offset != 0) {
+            chunk[pos++] = ' ';
+        }
+        const NSUInteger groupEnd =
+            (offset + 4 < length) ? (offset + 4) : length;
+        while(offset < groupEnd) {
+            const uint8_t byte = bytes[offset++];
+            chunk[pos++] = kHexDigits[(byte >> 4) & 0x0f];
+            chunk[pos++] = kHexDigits[byte & 0x0f];
+        }
+        chunk[pos] = '\0';
+        CFStringAppendCString(
+            (__bridge CFMutableStringRef)result, chunk, kCFStringEncodingASCII);
+    }
+    [result appendString:@">"];
+    return result;
 }
 
 + (instancetype)lc32_dataWithContentsOfFile:(NSString *)path {
@@ -1496,6 +1541,235 @@ extern "C" int64_t LC32FakeDateOffsetSeconds(void);
         return [native dateByAddingTimeInterval:static_cast<NSTimeInterval>(offset)];
     }
     return native;
+}
+
+@end
+
+@interface LC32LocalUbiquitousKeyValueStore : NSObject {
+    std::mutex _mutex;
+    NSMutableDictionary<NSString *, id> *_store;
+    NSString *_filePath;
+    BOOL _dirty;
+}
++ (instancetype)sharedStore;
+@end
+
+@implementation LC32LocalUbiquitousKeyValueStore
+
++ (instancetype)sharedStore {
+    static LC32LocalUbiquitousKeyValueStore *sInstance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sInstance = [[LC32LocalUbiquitousKeyValueStore alloc] init];
+    });
+    return sInstance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if(self) {
+        NSString *prefsDir = [LC32GuestHomeDirectory()
+            stringByAppendingPathComponent:@"Library/Preferences"];
+        _filePath = [[prefsDir
+            stringByAppendingPathComponent:@".lc32_ubiquitous_kvstore.plist"] retain];
+        _store = [[NSMutableDictionary alloc] init];
+        NSData *data = [NSData dataWithContentsOfFile:_filePath];
+        if(data.length > 0) {
+            id parsed = [NSPropertyListSerialization
+                propertyListWithData:data
+                             options:NSPropertyListMutableContainersAndLeaves
+                              format:NULL
+                               error:NULL];
+            if([parsed isKindOfClass:[NSMutableDictionary class]]) {
+                [_store addEntriesFromDictionary:(NSDictionary *)parsed];
+            }
+        }
+        _dirty = NO;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [_store release];
+    [_filePath release];
+    [super dealloc];
+}
+
+- (BOOL)isKindOfClass:(Class)aClass {
+    if([super isKindOfClass:aClass]) return YES;
+    Class kvClass = [NSUbiquitousKeyValueStore class];
+    return kvClass && aClass == kvClass;
+}
+
+- (id)objectForKey:(NSString *)aKey {
+    if(!aKey) return nil;
+    std::lock_guard<std::mutex> lock(_mutex);
+    id value = _store[aKey];
+    return [[value retain] autorelease];
+}
+
+- (void)setObject:(id)anObject forKey:(NSString *)aKey {
+    if(!aKey) return;
+    std::lock_guard<std::mutex> lock(_mutex);
+    if(anObject) {
+        id copied = [anObject conformsToProtocol:@protocol(NSCopying)]
+            ? [[anObject copy] autorelease]
+            : anObject;
+        _store[aKey] = copied;
+    } else {
+        [_store removeObjectForKey:aKey];
+    }
+    _dirty = YES;
+}
+
+- (void)removeObjectForKey:(NSString *)aKey {
+    if(!aKey) return;
+    std::lock_guard<std::mutex> lock(_mutex);
+    if(_store[aKey] != nil) {
+        [_store removeObjectForKey:aKey];
+        _dirty = YES;
+    }
+}
+
+- (NSString *)stringForKey:(NSString *)aKey {
+    id value = [self objectForKey:aKey];
+    return [value isKindOfClass:[NSString class]] ? value : nil;
+}
+
+- (NSArray *)arrayForKey:(NSString *)aKey {
+    id value = [self objectForKey:aKey];
+    return [value isKindOfClass:[NSArray class]] ? value : nil;
+}
+
+- (NSDictionary<NSString *, id> *)dictionaryForKey:(NSString *)aKey {
+    id value = [self objectForKey:aKey];
+    return [value isKindOfClass:[NSDictionary class]] ? value : nil;
+}
+
+- (NSData *)dataForKey:(NSString *)aKey {
+    id value = [self objectForKey:aKey];
+    return [value isKindOfClass:[NSData class]] ? value : nil;
+}
+
+- (long long)longLongForKey:(NSString *)aKey {
+    id value = [self objectForKey:aKey];
+    if([value isKindOfClass:[NSNumber class]] ||
+       [value isKindOfClass:[NSString class]]) {
+        return [value longLongValue];
+    }
+    return 0;
+}
+
+- (double)doubleForKey:(NSString *)aKey {
+    id value = [self objectForKey:aKey];
+    if([value isKindOfClass:[NSNumber class]] ||
+       [value isKindOfClass:[NSString class]]) {
+        return [value doubleValue];
+    }
+    return 0.0;
+}
+
+- (BOOL)boolForKey:(NSString *)aKey {
+    id value = [self objectForKey:aKey];
+    if([value isKindOfClass:[NSNumber class]] ||
+       [value isKindOfClass:[NSString class]]) {
+        return [value boolValue];
+    }
+    return NO;
+}
+
+- (void)setString:(NSString *)aString forKey:(NSString *)aKey {
+    [self setObject:aString forKey:aKey];
+}
+
+- (void)setArray:(NSArray *)anArray forKey:(NSString *)aKey {
+    [self setObject:anArray forKey:aKey];
+}
+
+- (void)setDictionary:(NSDictionary<NSString *, id> *)aDictionary forKey:(NSString *)aKey {
+    [self setObject:aDictionary forKey:aKey];
+}
+
+- (void)setData:(NSData *)aData forKey:(NSString *)aKey {
+    [self setObject:aData forKey:aKey];
+}
+
+- (void)setLongLong:(long long)value forKey:(NSString *)aKey {
+    [self setObject:@(value) forKey:aKey];
+}
+
+- (void)setDouble:(double)value forKey:(NSString *)aKey {
+    [self setObject:@(value) forKey:aKey];
+}
+
+- (void)setBool:(BOOL)value forKey:(NSString *)aKey {
+    [self setObject:@(value) forKey:aKey];
+}
+
+- (NSDictionary<NSString *, id> *)dictionaryRepresentation {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return [[_store copy] autorelease];
+}
+
+- (BOOL)synchronize {
+    NSDictionary<NSString *, id> *snapshot = nil;
+    NSString *path = nil;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if(!_dirty) return YES;
+        snapshot = [_store copy];
+        path = [_filePath retain];
+        _dirty = NO;
+    }
+    BOOL ok = NO;
+    @autoreleasepool {
+        NSString *dir = [path stringByDeletingLastPathComponent];
+        [[NSFileManager defaultManager]
+            createDirectoryAtPath:dir
+            withIntermediateDirectories:YES
+            attributes:nil
+            error:nil];
+        NSError *error = nil;
+        NSData *data = [NSPropertyListSerialization
+            dataWithPropertyList:snapshot
+                          format:NSPropertyListBinaryFormat_v1_0
+                         options:0
+                           error:&error];
+        if(data && !error) {
+            ok = [data writeToFile:path options:NSDataWritingAtomic error:nil];
+        }
+    }
+    [snapshot release];
+    [path release];
+    if(!ok) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _dirty = YES;
+    }
+    return ok;
+}
+
+@end
+
+@interface NSUbiquitousKeyValueStore (LC32OfflineKVStore)
++ (NSUbiquitousKeyValueStore *)lc32_defaultStore;
+@end
+
+@implementation NSUbiquitousKeyValueStore (LC32OfflineKVStore)
+
++ (void)load {
+    LC32RegisterHostSelectorHook(
+        object_getClass(self), @selector(defaultStore),
+        {@selector(lc32_defaultStore), nullptr});
+}
+
++ (NSUbiquitousKeyValueStore *)lc32_defaultStore {
+    const char *env = getenv("LC32_USE_HOST_ICLOUD_KV");
+    if(env && strcmp(env, "1") == 0) {
+        const SEL selector = @selector(defaultStore);
+        return ((NSUbiquitousKeyValueStore *(*)(id, SEL))LC32NativeHostMethod(
+            self, selector))(self, selector);
+    }
+    return (NSUbiquitousKeyValueStore *)[LC32LocalUbiquitousKeyValueStore sharedStore];
 }
 
 @end

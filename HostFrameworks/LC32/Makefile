@@ -83,7 +83,7 @@ LiveExec32Shared_FILES = \
 	../CloudKit/CloudKit.mm \
 	../AudioToolbox/AudioToolbox.mm \
 	../Accelerate/Accelerate.mm \
-	../OpenAL/OpenAL.mm ../OpenGLES/OpenGLES.mm ../Metal/Metal.mm ../UIKit/UIKit.mm \
+	../OpenAL/OpenAL.mm ../OpenGLES/OpenGLES.mm ../Metal/Metal.mm ../JavaScriptCore/JavaScriptCore.mm ../UIKit/UIKit.mm \
 	../UIKit/LegacyAutoLayout.mm ../UIKit/LegacyFonts.mm ../UIKit/LegacyAlerts.mm \
 	../UIKit/LegacyRotation.mm ../UIKit/LegacyNibLoading.mm ../UIKit/LegacyNibClasses.mm ../UIKit/GuestSelectorHooks.mm \
 	../UIKit/GuestScreenMetrics.mm ../UIKit/GuestStatusBar.mm ../UIKit/ClassicPresentation.mm \
@@ -118,8 +118,8 @@ LiveExec32Shared_OBJ_FILES = $(DYNARMIC_STATIC_LIBS)
 LiveExec32Shared_LDFLAGS = -L../../External/mini-gdbstub/build -Wl,-weak-lMobileGestalt
 LiveExec32Shared_LIBRARIES = gdbstub
 LiveExec32Shared_FRAMEWORKS = \
-	Accelerate AudioToolbox CFNetwork CoreFoundation CoreMedia CoreText CoreVideo Foundation GameKit IOKit \
-	ImageIO Metal OpenAL OpenGLES QuartzCore Security UIKit
+	Accelerate AudioToolbox CFNetwork CoreFoundation CoreGraphics CoreMedia CoreText CoreVideo Foundation GameKit IOKit \
+	ImageIO JavaScriptCore Metal OpenAL OpenGLES QuartzCore Security UIKit
 LiveExec32Shared_PUBLIC_HEADERS = LiveExec32Shared.h
 LiveExec32Shared_RESOURCE_DIRS = Resources
 LiveExec32Shared_INSTALL_PATH = @rpath

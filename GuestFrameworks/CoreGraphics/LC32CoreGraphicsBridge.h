@@ -282,6 +282,20 @@ typedef enum : uint32_t {
     LC32CoreGraphicsOpFunctionCreate = 264,
     LC32CoreGraphicsOpFunctionRetain = 265,
     LC32CoreGraphicsOpFunctionRelease = 266,
+    LC32CoreGraphicsOpPatternCreate = 267,
+    LC32CoreGraphicsOpPatternRetain = 268,
+    LC32CoreGraphicsOpPatternRelease = 269,
+    LC32CoreGraphicsOpPatternGetTypeID = 270,
+    LC32CoreGraphicsOpColorCreateWithPattern = 271,
+    LC32CoreGraphicsOpContextSetFillPattern = 272,
+    LC32CoreGraphicsOpContextSetStrokePattern = 273,
+    LC32CoreGraphicsOpContextSetPatternPhase = 274,
+    LC32CoreGraphicsOpPDFContextCreate = 275,
+    LC32CoreGraphicsOpPDFContextCreateWithURL = 276,
+    LC32CoreGraphicsOpPDFContextBeginPDFPage = 277,
+    LC32CoreGraphicsOpPDFContextEndPDFPage = 278,
+    LC32CoreGraphicsOpPDFContextClose = 279,
+    LC32CoreGraphicsOpPDFContextSetURLForRect = 280,
 } LC32CoreGraphicsOpcode;
 
 #endif

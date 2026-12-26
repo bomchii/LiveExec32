@@ -6,13 +6,18 @@
 #import "../LC32/LiveExec32Shared.h"
 #import "../LC32/host_selector_hooks.h"
 #import "LegacyNibLoading.h"
+#include "LC32LegacyCanvas.h"
 #if LC32_UIKIT_COMPATIBILITY
 #import "LC32ClassicPresentation.h"
 #endif
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+extern "C" __attribute__((visibility("default")))
+void LC32NoteSystemPromptExpected(void);
 
 @interface NSBundle (LC32GuestNibLoading)
 - (NSArray *)lc32_guestLoadNibNamed:(NSString *)name owner:(id)owner
@@ -538,6 +543,7 @@ static void LC32GuestLAContextEvaluatePolicy(
         }
         return;
     }
+    LC32NoteSystemPromptExpected();
     const SEL original = sel_registerName("evaluatePolicy:localizedReason:reply:");
     using Fn = void (*)(id, SEL, NSInteger, NSString *,
         void (^)(BOOL, NSError *));
@@ -881,6 +887,47 @@ static BOOL LC32ShouldBlockGuestURL(NSURL *url) {
 
 #pragma mark - Legacy keyboard userInfo synthesis (MRC)
 
+static std::atomic<double> sSystemPromptDeadline{0.0};
+static std::atomic<bool> sAppEnteredBackground{false};
+static std::atomic<bool> sSuppressedResignActive{false};
+
+extern "C" __attribute__((visibility("default")))
+void LC32NoteSystemPromptExpected(void) {
+    sSystemPromptDeadline.store(
+        CFAbsoluteTimeGetCurrent() + 20.0, std::memory_order_release);
+}
+
+static BOOL LC32ShouldFilterSystemPromptNotification(NSNotificationName name) {
+    if(!name) return NO;
+    if([name isEqualToString:UIApplicationDidEnterBackgroundNotification]) {
+        sAppEnteredBackground.store(true, std::memory_order_release);
+        sSuppressedResignActive.store(false, std::memory_order_release);
+        return NO;
+    }
+    if([name isEqualToString:UIApplicationWillEnterForegroundNotification]) {
+        sAppEnteredBackground.store(false, std::memory_order_release);
+        return NO;
+    }
+    if([name isEqualToString:UIApplicationWillResignActiveNotification]) {
+        const double deadline =
+            sSystemPromptDeadline.load(std::memory_order_acquire);
+        if(!sAppEnteredBackground.load(std::memory_order_acquire) &&
+           CFAbsoluteTimeGetCurrent() < deadline) {
+            sSuppressedResignActive.store(true, std::memory_order_release);
+            return YES;
+        }
+        return NO;
+    }
+    if([name isEqualToString:UIApplicationDidBecomeActiveNotification]) {
+        if(!sAppEnteredBackground.load(std::memory_order_acquire) &&
+           sSuppressedResignActive.exchange(false, std::memory_order_acq_rel)) {
+            return YES;
+        }
+        return NO;
+    }
+    return NO;
+}
+
 static BOOL LC32IsKeyboardNotificationName(NSNotificationName name) {
     if(!name) return NO;
     return [name isEqualToString:UIKeyboardWillShowNotification] ||
@@ -900,18 +947,28 @@ static NSDictionary *LC32AugmentKeyboardUserInfo(NSDictionary *userInfo) {
     BOOL hasBounds = userInfo[UIKeyboardBoundsUserInfoKey] != nil;
     BOOL hasCenterBegin = userInfo[UIKeyboardCenterBeginUserInfoKey] != nil;
     BOOL hasCenterEnd = userInfo[UIKeyboardCenterEndUserInfoKey] != nil;
-    if(hasBounds && hasCenterBegin && hasCenterEnd) return userInfo;
 
     NSValue *beginValue = userInfo[UIKeyboardFrameBeginUserInfoKey];
     NSValue *endValue = userInfo[UIKeyboardFrameEndUserInfoKey];
+    NSValue *boundsValue = userInfo[UIKeyboardBoundsUserInfoKey];
+    NSValue *centerBeginValue = userInfo[UIKeyboardCenterBeginUserInfoKey];
+    NSValue *centerEndValue = userInfo[UIKeyboardCenterEndUserInfoKey];
+
     BOOL validBegin = [beginValue isKindOfClass:NSValue.class] &&
         strcmp(beginValue.objCType, @encode(CGRect)) == 0;
     BOOL validEnd = [endValue isKindOfClass:NSValue.class] &&
         strcmp(endValue.objCType, @encode(CGRect)) == 0;
-    if(!validBegin && !validEnd) return userInfo;
+    BOOL validBounds = [boundsValue isKindOfClass:NSValue.class] &&
+        strcmp(boundsValue.objCType, @encode(CGRect)) == 0;
+    BOOL validCenterBegin = [centerBeginValue isKindOfClass:NSValue.class] &&
+        strcmp(centerBeginValue.objCType, @encode(CGPoint)) == 0;
+    BOOL validCenterEnd = [centerEndValue isKindOfClass:NSValue.class] &&
+        strcmp(centerEndValue.objCType, @encode(CGPoint)) == 0;
 
     CGFloat scaleX = 1.0;
     CGFloat scaleY = 1.0;
+    CGFloat originX = 0.0;
+    CGFloat originY = 0.0;
     BOOL shouldScaleRects = NO;
 #if LC32_UIKIT_COMPATIBILITY
     UIApplication *app = UIApplication.sharedApplication;
@@ -936,51 +993,101 @@ static NSDictionary *LC32AugmentKeyboardUserInfo(NSDictionary *userInfo) {
                guestBounds.size.width > 0 && guestBounds.size.height > 0) {
                 scaleX = guestBounds.size.width / sceneBounds.size.width;
                 scaleY = guestBounds.size.height / sceneBounds.size.height;
-                shouldScaleRects = (scaleX != 1.0 || scaleY != 1.0);
+                if(guestWindow.windowScene &&
+                   guestWindow.windowScene.coordinateSpace) {
+                    CGRect canvasInScene = [guestWindow
+                        convertRect:guestBounds
+                  toCoordinateSpace:guestWindow.windowScene.coordinateSpace];
+                    if(std::isfinite(canvasInScene.origin.x) &&
+                       std::isfinite(canvasInScene.origin.y) &&
+                       canvasInScene.size.width > 0 &&
+                       canvasInScene.size.height > 0) {
+                        originX = canvasInScene.origin.x - sceneBounds.origin.x;
+                        originY = canvasInScene.origin.y - sceneBounds.origin.y;
+                        scaleX = guestBounds.size.width / canvasInScene.size.width;
+                        scaleY = guestBounds.size.height / canvasInScene.size.height;
+                    }
+                }
+                shouldScaleRects =
+                    (scaleX != 1.0 || scaleY != 1.0 ||
+                     originX != 0.0 || originY != 0.0);
             }
         }
     }
 #endif
+
+    if(!shouldScaleRects && hasBounds && hasCenterBegin && hasCenterEnd) {
+        return userInfo;
+    }
+    if(!shouldScaleRects && !validBegin && !validEnd) {
+        return userInfo;
+    }
 
     NSMutableDictionary *augmented = [userInfo mutableCopy];
     if(validBegin) {
         CGRect beginRect = beginValue.CGRectValue;
         if(shouldScaleRects) {
             beginRect = CGRectMake(
-                beginRect.origin.x * scaleX,
-                beginRect.origin.y * scaleY,
+                (beginRect.origin.x - originX) * scaleX,
+                (beginRect.origin.y - originY) * scaleY,
                 beginRect.size.width * scaleX,
                 beginRect.size.height * scaleY);
             augmented[UIKeyboardFrameBeginUserInfoKey] =
                 [NSValue valueWithCGRect:beginRect];
         }
-        if(!hasCenterBegin) {
+        if(shouldScaleRects || !hasCenterBegin) {
             CGPoint center = CGPointMake(
                 CGRectGetMidX(beginRect), CGRectGetMidY(beginRect));
             augmented[UIKeyboardCenterBeginUserInfoKey] =
                 [NSValue valueWithCGPoint:center];
         }
+    } else if(shouldScaleRects && validCenterBegin) {
+        CGPoint center = centerBeginValue.CGPointValue;
+        center = CGPointMake(
+            (center.x - originX) * scaleX,
+            (center.y - originY) * scaleY);
+        augmented[UIKeyboardCenterBeginUserInfoKey] =
+            [NSValue valueWithCGPoint:center];
     }
+
     if(validEnd) {
         CGRect endRect = endValue.CGRectValue;
         if(shouldScaleRects) {
             endRect = CGRectMake(
-                endRect.origin.x * scaleX,
-                endRect.origin.y * scaleY,
+                (endRect.origin.x - originX) * scaleX,
+                (endRect.origin.y - originY) * scaleY,
                 endRect.size.width * scaleX,
                 endRect.size.height * scaleY);
             augmented[UIKeyboardFrameEndUserInfoKey] =
                 [NSValue valueWithCGRect:endRect];
         }
-        if(!hasCenterEnd) {
+        if(shouldScaleRects || !hasCenterEnd) {
             CGPoint center = CGPointMake(
                 CGRectGetMidX(endRect), CGRectGetMidY(endRect));
             augmented[UIKeyboardCenterEndUserInfoKey] =
                 [NSValue valueWithCGPoint:center];
         }
-        if(!hasBounds) {
+        if(shouldScaleRects || !hasBounds) {
             CGRect bounds = CGRectMake(
                 0.0, 0.0, endRect.size.width, endRect.size.height);
+            augmented[UIKeyboardBoundsUserInfoKey] =
+                [NSValue valueWithCGRect:bounds];
+        }
+    } else {
+        if(shouldScaleRects && validCenterEnd) {
+            CGPoint center = centerEndValue.CGPointValue;
+            center = CGPointMake(
+                (center.x - originX) * scaleX,
+                (center.y - originY) * scaleY);
+            augmented[UIKeyboardCenterEndUserInfoKey] =
+                [NSValue valueWithCGPoint:center];
+        }
+        if(shouldScaleRects && validBounds) {
+            CGRect bounds = boundsValue.CGRectValue;
+            bounds = CGRectMake(
+                0.0, 0.0,
+                bounds.size.width * scaleX,
+                bounds.size.height * scaleY);
             augmented[UIKeyboardBoundsUserInfoKey] =
                 [NSValue valueWithCGRect:bounds];
         }
@@ -992,10 +1099,46 @@ static NSDictionary *LC32AugmentKeyboardUserInfo(NSDictionary *userInfo) {
 static void (*LC32OrigPostNotificationNameObjectUserInfo)(
     id, SEL, NSNotificationName, id, NSDictionary *);
 static void (*LC32OrigPostNotification)(id, SEL, NSNotification *);
+static void (*LC32OrigAddObserverSelectorNameObject)(
+    id, SEL, id, SEL, NSNotificationName, id);
+
+static BOOL LC32ShouldDropUnsafeUIKitObserver(
+        id observer, NSNotificationName name) {
+    if(!observer || !name) return NO;
+    const char *className = class_getName(object_getClass(observer));
+    if(!className) return NO;
+    if(strcmp(className, "_UITextInteractionEditMenuAssistant") == 0) {
+        if([name isEqualToString:@"UITextSelectionWillScroll"] ||
+           [name isEqualToString:@"UITextSelectionDidScroll"]) {
+            return YES;
+        }
+    } else if(strcmp(className, "UITextSelectionDisplayInteraction") == 0) {
+        if([name isEqualToString:UIApplicationDidEnterBackgroundNotification] ||
+           [name isEqualToString:UIApplicationWillEnterForegroundNotification]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void LC32HookAddObserverSelectorNameObject(
+        id self, SEL _cmd, id observer, SEL selector,
+        NSNotificationName name, id object) {
+    if(LC32ShouldDropUnsafeUIKitObserver(observer, name)) {
+        return;
+    }
+    if(LC32OrigAddObserverSelectorNameObject) {
+        LC32OrigAddObserverSelectorNameObject(
+            self, _cmd, observer, selector, name, object);
+    }
+}
 
 static void LC32HookPostNotificationNameObjectUserInfo(
         id self, SEL _cmd, NSNotificationName name, id object,
         NSDictionary *userInfo) {
+    if(LC32ShouldFilterSystemPromptNotification(name)) {
+        return;
+    }
     if(userInfo && LC32IsKeyboardNotificationName(name)) {
         userInfo = LC32AugmentKeyboardUserInfo(userInfo);
     }
@@ -1007,6 +1150,10 @@ static void LC32HookPostNotificationNameObjectUserInfo(
 
 static void LC32HookPostNotification(
         id self, SEL _cmd, NSNotification *notification) {
+    if(notification &&
+       LC32ShouldFilterSystemPromptNotification(notification.name)) {
+        return;
+    }
     if(notification && notification.userInfo &&
             LC32IsKeyboardNotificationName(notification.name)) {
         NSDictionary *augmented =
@@ -1027,24 +1174,36 @@ static void LC32HookPostNotification(
 
 @implementation LC32KeyboardNotificationHooks
 + (void)load {
-    Class centerClass = NSNotificationCenter.class;
-    Method post3 = class_getInstanceMethod(
-        centerClass, @selector(postNotificationName:object:userInfo:));
-    if(post3) {
-        LC32OrigPostNotificationNameObjectUserInfo =
-            (void (*)(id, SEL, NSNotificationName, id, NSDictionary *))
-                method_getImplementation(post3);
-        method_setImplementation(
-            post3, (IMP)LC32HookPostNotificationNameObjectUserInfo);
-    }
-    Method post1 = class_getInstanceMethod(
-        centerClass, @selector(postNotification:));
-    if(post1) {
-        LC32OrigPostNotification =
-            (void (*)(id, SEL, NSNotification *))
-                method_getImplementation(post1);
-        method_setImplementation(post1, (IMP)LC32HookPostNotification);
-    }
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class centerClass = NSNotificationCenter.class;
+        Method post3 = class_getInstanceMethod(
+            centerClass, @selector(postNotificationName:object:userInfo:));
+        if(post3) {
+            LC32OrigPostNotificationNameObjectUserInfo =
+                (void (*)(id, SEL, NSNotificationName, id, NSDictionary *))
+                    method_getImplementation(post3);
+            method_setImplementation(
+                post3, (IMP)LC32HookPostNotificationNameObjectUserInfo);
+        }
+        Method post1 = class_getInstanceMethod(
+            centerClass, @selector(postNotification:));
+        if(post1) {
+            LC32OrigPostNotification =
+                (void (*)(id, SEL, NSNotification *))
+                    method_getImplementation(post1);
+            method_setImplementation(post1, (IMP)LC32HookPostNotification);
+        }
+        Method addObs = class_getInstanceMethod(
+            centerClass, @selector(addObserver:selector:name:object:));
+        if(addObs) {
+            LC32OrigAddObserverSelectorNameObject =
+                (void (*)(id, SEL, id, SEL, NSNotificationName, id))
+                    method_getImplementation(addObs);
+            method_setImplementation(
+                addObs, (IMP)LC32HookAddObserverSelectorNameObject);
+        }
+    });
 }
 @end
 
@@ -1087,6 +1246,34 @@ static void LC32HookPostNotification(
         if(forceFullScreen) {
             viewControllerToPresent.modalPresentationStyle =
                 UIModalPresentationFullScreen;
+        }
+    }
+    if(viewControllerToPresent &&
+       UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        BOOL needsPopoverAnchor =
+            [viewControllerToPresent isKindOfClass:UIActivityViewController.class] ||
+            ([viewControllerToPresent isKindOfClass:UIAlertController.class] &&
+             ((UIAlertController *)viewControllerToPresent).preferredStyle ==
+                 UIAlertControllerStyleActionSheet);
+        if(needsPopoverAnchor) {
+            UIPopoverPresentationController *popover =
+                viewControllerToPresent.popoverPresentationController;
+            if(popover && !popover.sourceView && !popover.barButtonItem) {
+                UIView *anchorView =
+                    (self.isViewLoaded ? self.view : nil) ?: LC32FallbackPresentationView();
+                if(anchorView && !anchorView.window) {
+                    UIView *fallback = LC32FallbackPresentationView();
+                    if(fallback) anchorView = fallback;
+                }
+                if(anchorView) {
+                    popover.sourceView = anchorView;
+                    popover.sourceRect = CGRectMake(
+                        CGRectGetMidX(anchorView.bounds),
+                        CGRectGetMidY(anchorView.bounds),
+                        1.0, 1.0);
+                    popover.permittedArrowDirections = (UIPopoverArrowDirection)0;
+                }
+            }
         }
     }
     const SEL original = @selector(presentViewController:animated:completion:);
@@ -1424,5 +1611,641 @@ static void LC32ApplyOpaqueBarAppearance(id bar) {
     const SEL original = @selector(attemptRotationToDeviceOrientation);
     using Attempt = void (*)(id, SEL);
     ((Attempt)LC32NativeHostMethod(self, original))(self, original);
+}
+@end
+
+#pragma mark - Guest screen size helper (MRC)
+
+static CGRect LC32EffectiveGuestApplicationFrame(void) {
+#if LC32_UIKIT_COMPATIBILITY
+    LC32ClassicScreenGeometry saved;
+    if(LC32GetClassicScreenGeometry(UIScreen.mainScreen, &saved) &&
+       saved.applicationFrame.size.width > 0 &&
+       saved.applicationFrame.size.height > 0) {
+        return saved.applicationFrame;
+    }
+#endif
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CGRect frame = UIScreen.mainScreen.applicationFrame;
+#pragma clang diagnostic pop
+    if(frame.size.width > 0 && frame.size.height > 0) {
+        return frame;
+    }
+    return UIScreen.mainScreen.bounds;
+}
+
+static CGFloat LC32EffectiveGuestScreenWidth(void) {
+#if LC32_UIKIT_COMPATIBILITY
+    LC32ClassicScreenGeometry saved;
+    if(LC32GetClassicScreenGeometry(UIScreen.mainScreen, &saved) &&
+       saved.bounds.size.width > 0) {
+        return saved.bounds.size.width;
+    }
+#endif
+    return UIScreen.mainScreen.bounds.size.width;
+}
+
+#pragma mark - UITableViewController & UITableView era defaults (MRC)
+
+static BOOL LC32ShouldApplyTableViewEraDefaults(id tableView) {
+    if(!tableView) return NO;
+    const char *clsName = class_getName(object_getClass(tableView));
+    if(!clsName) return NO;
+    if(clsName[0] == '_') return NO;
+    if(strncmp(clsName, "UI", 2) == 0 && strcmp(clsName, "UITableView") != 0) {
+        return NO;
+    }
+    return YES;
+}
+
+@interface UITableViewController (LC32LegacyLoadView)
+- (void)lc32_guestLoadView;
+@end
+
+@implementation UITableViewController (LC32LegacyLoadView)
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(loadView),
+        {@selector(lc32_guestLoadView), nullptr});
+}
+- (void)lc32_guestLoadView {
+    const SEL original = @selector(loadView);
+    using LoadViewFn = void (*)(id, SEL);
+    ((LoadViewFn)LC32NativeHostMethod(self, original))(self, original);
+    if(!self.isViewLoaded) return;
+    UIView *loaded = self.view;
+    if(![loaded isKindOfClass:UITableView.class]) return;
+    if((loaded.frame.size.width == 0.0 || loaded.frame.size.height == 0.0) &&
+       !loaded.superview &&
+       !self.parentViewController &&
+       !self.navigationController &&
+       !self.tabBarController) {
+        CGRect appFrame = LC32EffectiveGuestApplicationFrame();
+        if(appFrame.size.width > 0.0 && appFrame.size.height > 0.0) {
+            loaded.frame = CGRectMake(
+                0.0, 0.0, appFrame.size.width, appFrame.size.height);
+        }
+    }
+}
+@end
+
+@interface UITableView (LC32LegacyEraDefaults)
+- (instancetype)lc32_tableInitWithFrame:(CGRect)frame style:(UITableViewStyle)style;
+- (instancetype)lc32_tableInitWithCoder:(NSCoder *)coder;
+@end
+
+@implementation UITableView (LC32LegacyEraDefaults)
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(initWithFrame:style:),
+        {@selector(lc32_tableInitWithFrame:style:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(initWithCoder:),
+        {@selector(lc32_tableInitWithCoder:), nullptr});
+}
+- (instancetype)lc32_tableInitWithFrame:(CGRect)frame style:(UITableViewStyle)style {
+    const SEL original = @selector(initWithFrame:style:);
+    using InitFn = id (*)(id, SEL, CGRect, UITableViewStyle);
+    UITableView *result = ((InitFn)LC32NativeHostMethod(self, original))(
+        self, original, frame, style);
+    if(result && LC32ShouldApplyTableViewEraDefaults(result)) {
+        result.estimatedRowHeight = 0.0;
+        result.estimatedSectionHeaderHeight = 0.0;
+        result.estimatedSectionFooterHeight = 0.0;
+    }
+    return result;
+}
+- (instancetype)lc32_tableInitWithCoder:(NSCoder *)coder {
+    const SEL original = @selector(initWithCoder:);
+    using InitFn = id (*)(id, SEL, NSCoder *);
+    UITableView *result = ((InitFn)LC32NativeHostMethod(self, original))(
+        self, original, coder);
+    if(result && LC32ShouldApplyTableViewEraDefaults(result)) {
+        if(result.estimatedRowHeight < 0.0) {
+            result.estimatedRowHeight = 0.0;
+        }
+        if(result.estimatedSectionHeaderHeight < 0.0) {
+            result.estimatedSectionHeaderHeight = 0.0;
+        }
+        if(result.estimatedSectionFooterHeight < 0.0) {
+            result.estimatedSectionFooterHeight = 0.0;
+        }
+    }
+    return result;
+}
+@end
+
+#pragma mark - iOS 16-26 UITextView / UITextField fixes (MRC)
+
+static void LC32DisableModernTextFeatures(id control) {
+    if(!control) return;
+    SEL setInlineSel = @selector(setInlinePredictionType:);
+    if([control respondsToSelector:setInlineSel]) {
+#if defined(__IPHONE_17_0)
+        NSInteger disabled = 1; // UITextInlinePredictionTypeNo
+        if(@available(iOS 17.0, *)) {
+            disabled = static_cast<NSInteger>(UITextInlinePredictionTypeNo);
+        }
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(
+            control, setInlineSel, disabled);
+#else
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(
+            control, setInlineSel, (NSInteger)1);
+#endif
+    }
+    SEL setWritingToolsSel = @selector(setWritingToolsBehavior:);
+    if([control respondsToSelector:setWritingToolsSel]) {
+#if defined(__IPHONE_18_0)
+        NSInteger disabled = -1; // UIWritingToolsBehaviorNone
+        if(@available(iOS 18.0, *)) {
+            disabled = static_cast<NSInteger>(UIWritingToolsBehaviorNone);
+        }
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(
+            control, setWritingToolsSel, disabled);
+#else
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(
+            control, setWritingToolsSel, (NSInteger)-1);
+#endif
+    }
+}
+
+static void LC32ConfigureLegacyTextView(UITextView *tv) {
+    if(!tv) return;
+    const uint32_t sdk = LC32GetGuestExecutableSDKVersion();
+    if(sdk < 0x00100000) {
+        // Engage TextKit 1 layout manager for pre-iOS 16 guests.
+        (void)[tv layoutManager];
+    }
+    LC32DisableModernTextFeatures(tv);
+}
+
+@interface UITextView (LC32ModernTextCompat)
+- (instancetype)lc32_textViewInitWithFrame:(CGRect)frame;
+- (instancetype)lc32_textViewInitWithCoder:(NSCoder *)coder;
+- (UIFont *)lc32_textViewFont;
+@end
+
+@implementation UITextView (LC32ModernTextCompat)
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(initWithFrame:),
+        {@selector(lc32_textViewInitWithFrame:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(initWithCoder:),
+        {@selector(lc32_textViewInitWithCoder:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(font),
+        {@selector(lc32_textViewFont), nullptr});
+}
+- (instancetype)lc32_textViewInitWithFrame:(CGRect)frame {
+    const SEL original = @selector(initWithFrame:);
+    using InitFn = id (*)(id, SEL, CGRect);
+    UITextView *result = ((InitFn)LC32NativeHostMethod(self, original))(
+        self, original, frame);
+    LC32ConfigureLegacyTextView(result);
+    return result;
+}
+- (instancetype)lc32_textViewInitWithCoder:(NSCoder *)coder {
+    const SEL original = @selector(initWithCoder:);
+    using InitFn = id (*)(id, SEL, NSCoder *);
+    UITextView *result = ((InitFn)LC32NativeHostMethod(self, original))(
+        self, original, coder);
+    LC32ConfigureLegacyTextView(result);
+    return result;
+}
+- (UIFont *)lc32_textViewFont {
+    const SEL original = @selector(font);
+    using FontFn = UIFont *(*)(id, SEL);
+    UIFont *font = ((FontFn)LC32NativeHostMethod(self, original))(
+        self, original);
+    if(!font && self.text.length > 0) {
+        return [UIFont fontWithName:@"Helvetica" size:12.0];
+    }
+    return font;
+}
+@end
+
+@interface UITextField (LC32ModernTextCompat)
+- (instancetype)lc32_textFieldInitWithFrame:(CGRect)frame;
+- (instancetype)lc32_textFieldInitWithCoder:(NSCoder *)coder;
+@end
+
+@implementation UITextField (LC32ModernTextCompat)
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(initWithFrame:),
+        {@selector(lc32_textFieldInitWithFrame:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(initWithCoder:),
+        {@selector(lc32_textFieldInitWithCoder:), nullptr});
+}
+- (instancetype)lc32_textFieldInitWithFrame:(CGRect)frame {
+    const SEL original = @selector(initWithFrame:);
+    using InitFn = id (*)(id, SEL, CGRect);
+    UITextField *result = ((InitFn)LC32NativeHostMethod(self, original))(
+        self, original, frame);
+    LC32DisableModernTextFeatures(result);
+    return result;
+}
+- (instancetype)lc32_textFieldInitWithCoder:(NSCoder *)coder {
+    const SEL original = @selector(initWithCoder:);
+    using InitFn = id (*)(id, SEL, NSCoder *);
+    UITextField *result = ((InitFn)LC32NativeHostMethod(self, original))(
+        self, original, coder);
+    LC32DisableModernTextFeatures(result);
+    return result;
+}
+@end
+
+#pragma mark - Windowless UISearchBar / UITabBar -sizeThatFits: (MRC)
+
+@interface UISearchBar (LC32LegacySizeThatFits)
+- (CGSize)lc32_searchBarSizeThatFits:(CGSize)size;
+@end
+
+@implementation UISearchBar (LC32LegacySizeThatFits)
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(sizeThatFits:),
+        {@selector(lc32_searchBarSizeThatFits:), nullptr});
+}
+- (CGSize)lc32_searchBarSizeThatFits:(CGSize)size {
+    const SEL original = @selector(sizeThatFits:);
+    using SizeFn = CGSize (*)(id, SEL, CGSize);
+    if(self.superview != nil) {
+        return ((SizeFn)LC32NativeHostMethod(self, original))(
+            self, original, size);
+    }
+    const CGFloat guestWidth = LC32EffectiveGuestScreenWidth();
+    const CGFloat hostWidth = UIScreen.mainScreen.bounds.size.width;
+    CGSize query = size;
+    if(query.width <= 0.0 && guestWidth > 0.0) {
+        query.width = guestWidth;
+    }
+    CGSize result = ((SizeFn)LC32NativeHostMethod(self, original))(
+        self, original, query);
+    if(guestWidth > 0.0 &&
+       (std::fabs(result.width - hostWidth) < 1.0 || result.width > guestWidth)) {
+        result.width = guestWidth;
+    }
+    return result;
+}
+@end
+
+@interface UITabBar (LC32LegacySizeThatFits)
+- (CGSize)lc32_tabBarSizeThatFits:(CGSize)size;
+@end
+
+@implementation UITabBar (LC32LegacySizeThatFits)
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(sizeThatFits:),
+        {@selector(lc32_tabBarSizeThatFits:), nullptr});
+}
+- (CGSize)lc32_tabBarSizeThatFits:(CGSize)size {
+    const SEL original = @selector(sizeThatFits:);
+    using SizeFn = CGSize (*)(id, SEL, CGSize);
+    if(self.superview != nil) {
+        return ((SizeFn)LC32NativeHostMethod(self, original))(
+            self, original, size);
+    }
+    const CGFloat guestWidth = LC32EffectiveGuestScreenWidth();
+    const CGFloat hostWidth = UIScreen.mainScreen.bounds.size.width;
+    CGSize query = size;
+    if(query.width <= 0.0 && guestWidth > 0.0) {
+        query.width = guestWidth;
+    }
+    CGSize result = ((SizeFn)LC32NativeHostMethod(self, original))(
+        self, original, query);
+    if(guestWidth > 0.0 &&
+       (std::fabs(result.width - hostWidth) < 1.0 || result.width > guestWidth)) {
+        result.width = guestWidth;
+    }
+    const CGFloat bottomInset = self.safeAreaInsets.bottom;
+    if(bottomInset > 0.0 && result.height > 49.0) {
+        CGFloat stripped = result.height - bottomInset;
+        result.height = stripped < 49.0 ? 49.0 : stripped;
+    } else if(result.height > 49.0 && self.window == nil) {
+        result.height = 49.0;
+    }
+    return result;
+}
+@end
+
+#pragma mark - iOS 26+ UITabBar icon clipping & iOS 27.1+ preferredVerticalBarBehavior (MRC)
+
+static NSInteger (*LC32OrigPreferredVerticalBarBehavior)(id, SEL);
+static NSInteger LC32HookPreferredVerticalBarBehavior(id self, SEL _cmd) {
+    const uint32_t sdk = LC32GetGuestExecutableSDKVersion();
+    if((sdk != 0 && sdk < 0x001b0000) ||
+       [(id)object_getClass(self) isGuestClass]) {
+        return 0; // UIVerticalBarBehaviorDisabled
+    }
+    if(LC32OrigPreferredVerticalBarBehavior) {
+        return LC32OrigPreferredVerticalBarBehavior(self, _cmd);
+    }
+    return 0;
+}
+
+static void (*LC32OrigTabBarLayoutSubviews)(id, SEL);
+
+static void LC32AdjustTabBarButtonSubviews(
+        UIView *container, NSUInteger depth, UITabBarItem *item) {
+    if(!container || depth > 4) return;
+    UIImageView *imgView = nil;
+    UILabel *label = nil;
+    for(UIView *sub in container.subviews) {
+        if(!imgView && [sub isKindOfClass:UIImageView.class]) {
+            imgView = (UIImageView *)sub;
+        } else if(!label && [sub isKindOfClass:UILabel.class]) {
+            label = (UILabel *)sub;
+        }
+    }
+    if(imgView && label) {
+        CGRect imgFrame = imgView.frame;
+        CGRect lblFrame = label.frame;
+        const CGFloat maxIconDim = 30.0;
+        if(imgFrame.size.width > maxIconDim || imgFrame.size.height > maxIconDim) {
+            const CGFloat targetDim = 28.0;
+            const CGFloat centerX = CGRectGetMidX(imgFrame);
+            const CGFloat bottomY = CGRectGetMaxY(imgFrame);
+            const CGFloat newMaxY =
+                (lblFrame.size.height > 0.0 && bottomY > CGRectGetMinY(lblFrame) - 1.0)
+                    ? (CGRectGetMinY(lblFrame) - 2.0)
+                    : bottomY;
+            imgView.contentMode = UIViewContentModeScaleAspectFit;
+            imgView.frame = CGRectMake(
+                centerX - targetDim * 0.5,
+                newMaxY - targetDim,
+                targetDim,
+                targetDim);
+            if(item &&
+               UIOffsetEqualToOffset(item.titlePositionAdjustment, UIOffsetZero) &&
+               CGRectGetMaxY(imgView.frame) > CGRectGetMinY(lblFrame)) {
+                item.titlePositionAdjustment = UIOffsetMake(0.0, 2.0);
+            }
+        }
+        return;
+    }
+    for(UIView *sub in container.subviews) {
+        LC32AdjustTabBarButtonSubviews(sub, depth + 1, item);
+    }
+}
+
+static void LC32HookTabBarLayoutSubviews(id self, SEL _cmd) {
+    if(LC32OrigTabBarLayoutSubviews) {
+        LC32OrigTabBarLayoutSubviews(self, _cmd);
+    }
+    if(@available(iOS 26.0, *)) {
+        const uint32_t sdk = LC32GetGuestExecutableSDKVersion();
+        if(sdk >= 0x001a0000) return;
+        UITabBar *tabBar = (UITabBar *)self;
+        NSArray<UITabBarItem *> *items = tabBar.items;
+        NSUInteger buttonIndex = 0;
+        for(UIView *sub in tabBar.subviews) {
+            const char *clsName = class_getName(object_getClass(sub));
+            if(!clsName) continue;
+            if(strstr(clsName, "TabBarButton") == nullptr &&
+               strstr(clsName, "TabButton") == nullptr) {
+                continue;
+            }
+            UITabBarItem *item =
+                buttonIndex < items.count ? items[buttonIndex] : nil;
+            LC32AdjustTabBarButtonSubviews(sub, 0, item);
+            ++buttonIndex;
+        }
+    }
+}
+
+@interface LC32ModernBarCompatHooks : NSObject
+@end
+
+@implementation LC32ModernBarCompatHooks
++ (void)load {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        SEL pvbbSel = sel_registerName("preferredVerticalBarBehavior");
+        Method pvbbMethod = class_getInstanceMethod(
+            UIViewController.class, pvbbSel);
+        if(pvbbMethod) {
+            LC32OrigPreferredVerticalBarBehavior =
+                (NSInteger (*)(id, SEL))method_getImplementation(pvbbMethod);
+            method_setImplementation(
+                pvbbMethod, (IMP)LC32HookPreferredVerticalBarBehavior);
+        }
+        Method layoutMethod = class_getInstanceMethod(
+            UITabBar.class, @selector(layoutSubviews));
+        if(layoutMethod) {
+            LC32OrigTabBarLayoutSubviews =
+                (void (*)(id, SEL))method_getImplementation(layoutMethod);
+            method_setImplementation(
+                layoutMethod, (IMP)LC32HookTabBarLayoutSubviews);
+        }
+    });
+}
+@end
+
+#pragma mark - System prompt suppression triggers (Bluetooth / Local Network) (MRC)
+
+static id LC32PromptHookInitDelegateQueue(
+        id self, SEL _cmd, id delegate, dispatch_queue_t queue) {
+    LC32NoteSystemPromptExpected();
+    using Fn = id (*)(id, SEL, id, dispatch_queue_t);
+    return ((Fn)LC32NativeHostMethod(self, _cmd))(self, _cmd, delegate, queue);
+}
+
+static id LC32PromptHookInitDelegateQueueOptions(
+        id self, SEL _cmd, id delegate, dispatch_queue_t queue,
+        NSDictionary *options) {
+    LC32NoteSystemPromptExpected();
+    using Fn = id (*)(id, SEL, id, dispatch_queue_t, NSDictionary *);
+    return ((Fn)LC32NativeHostMethod(self, _cmd))(
+        self, _cmd, delegate, queue, options);
+}
+
+static void LC32PromptHookScanForPeripherals(
+        id self, SEL _cmd, NSArray *services, NSDictionary *options) {
+    LC32NoteSystemPromptExpected();
+    using Fn = void (*)(id, SEL, NSArray *, NSDictionary *);
+    ((Fn)LC32NativeHostMethod(self, _cmd))(self, _cmd, services, options);
+}
+
+static void LC32PromptHookStartAdvertising(
+        id self, SEL _cmd, NSDictionary *data) {
+    LC32NoteSystemPromptExpected();
+    using Fn = void (*)(id, SEL, NSDictionary *);
+    ((Fn)LC32NativeHostMethod(self, _cmd))(self, _cmd, data);
+}
+
+static void LC32PromptHookVoidNoArg(id self, SEL _cmd) {
+    LC32NoteSystemPromptExpected();
+    using Fn = void (*)(id, SEL);
+    ((Fn)LC32NativeHostMethod(self, _cmd))(self, _cmd);
+}
+
+static void LC32PromptHookNSUIntegerArg(id self, SEL _cmd, NSUInteger arg) {
+    LC32NoteSystemPromptExpected();
+    using Fn = void (*)(id, SEL, NSUInteger);
+    ((Fn)LC32NativeHostMethod(self, _cmd))(self, _cmd, arg);
+}
+
+static void LC32PromptHookDoubleArg(id self, SEL _cmd, double arg) {
+    LC32NoteSystemPromptExpected();
+    using Fn = void (*)(id, SEL, double);
+    ((Fn)LC32NativeHostMethod(self, _cmd))(self, _cmd, arg);
+}
+
+static void LC32PromptHookSearchForServices(
+        id self, SEL _cmd, NSString *type, NSString *domain) {
+    LC32NoteSystemPromptExpected();
+    using Fn = void (*)(id, SEL, NSString *, NSString *);
+    ((Fn)LC32NativeHostMethod(self, _cmd))(self, _cmd, type, domain);
+}
+
+static void LC32InstallPromptTriggerHook(
+        Class cls, const char *origName, const char *replName, IMP imp) {
+    if(!cls || !origName || !replName || !imp) return;
+    SEL original = sel_registerName(origName);
+    Method m = class_getInstanceMethod(cls, original);
+    if(!m) return;
+    SEL replacement = sel_registerName(replName);
+    class_addMethod(cls, replacement, imp, method_getTypeEncoding(m));
+    LC32RegisterHostSelectorHook(cls, original, {replacement, nullptr});
+}
+
+@interface LC32SystemPromptTriggerHooks : NSObject
+@end
+
+@implementation LC32SystemPromptTriggerHooks
++ (void)load {
+    if(Class central = NSClassFromString(@"CBCentralManager")) {
+        LC32InstallPromptTriggerHook(
+            central, "initWithDelegate:queue:",
+            "lc32_promptInitWithDelegate:queue:",
+            (IMP)LC32PromptHookInitDelegateQueue);
+        LC32InstallPromptTriggerHook(
+            central, "initWithDelegate:queue:options:",
+            "lc32_promptInitWithDelegate:queue:options:",
+            (IMP)LC32PromptHookInitDelegateQueueOptions);
+        LC32InstallPromptTriggerHook(
+            central, "scanForPeripheralsWithServices:options:",
+            "lc32_promptScanForPeripheralsWithServices:options:",
+            (IMP)LC32PromptHookScanForPeripherals);
+    }
+    if(Class peripheral = NSClassFromString(@"CBPeripheralManager")) {
+        LC32InstallPromptTriggerHook(
+            peripheral, "initWithDelegate:queue:",
+            "lc32_promptPeripInitWithDelegate:queue:",
+            (IMP)LC32PromptHookInitDelegateQueue);
+        LC32InstallPromptTriggerHook(
+            peripheral, "initWithDelegate:queue:options:",
+            "lc32_promptPeripInitWithDelegate:queue:options:",
+            (IMP)LC32PromptHookInitDelegateQueueOptions);
+        LC32InstallPromptTriggerHook(
+            peripheral, "startAdvertising:",
+            "lc32_promptStartAdvertising:",
+            (IMP)LC32PromptHookStartAdvertising);
+    }
+    if(Class netService = NSClassFromString(@"NSNetService")) {
+        LC32InstallPromptTriggerHook(
+            netService, "publish",
+            "lc32_promptPublish",
+            (IMP)LC32PromptHookVoidNoArg);
+        LC32InstallPromptTriggerHook(
+            netService, "publishWithOptions:",
+            "lc32_promptPublishWithOptions:",
+            (IMP)LC32PromptHookNSUIntegerArg);
+        LC32InstallPromptTriggerHook(
+            netService, "resolveWithTimeout:",
+            "lc32_promptResolveWithTimeout:",
+            (IMP)LC32PromptHookDoubleArg);
+    }
+    if(Class netBrowser = NSClassFromString(@"NSNetServiceBrowser")) {
+        LC32InstallPromptTriggerHook(
+            netBrowser, "searchForServicesOfType:inDomain:",
+            "lc32_promptSearchForServicesOfType:inDomain:",
+            (IMP)LC32PromptHookSearchForServices);
+    }
+}
+@end
+
+#pragma mark - UIImagePickerController cameraOverlayView & UIDevice proximityMonitoringEnabled (MRC)
+
+static const void *const kLC32HasCameraOverlayKey = &kLC32HasCameraOverlayKey;
+static const void *const kLC32CameraOverlayViewKey = &kLC32CameraOverlayViewKey;
+
+@interface UIImagePickerController (LC32CameraOverlayNilSemantics)
+- (UIView *)lc32_guestCameraOverlayView;
+- (void)lc32_guestSetCameraOverlayView:(UIView *)cameraOverlayView;
+@end
+
+@implementation UIImagePickerController (LC32CameraOverlayNilSemantics)
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(cameraOverlayView),
+        {@selector(lc32_guestCameraOverlayView), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(setCameraOverlayView:),
+        {@selector(lc32_guestSetCameraOverlayView:), nullptr});
+}
+- (UIView *)lc32_guestCameraOverlayView {
+    if(!objc_getAssociatedObject(self, kLC32HasCameraOverlayKey)) {
+        return nil;
+    }
+    return objc_getAssociatedObject(self, kLC32CameraOverlayViewKey);
+}
+- (void)lc32_guestSetCameraOverlayView:(UIView *)cameraOverlayView {
+    objc_setAssociatedObject(self, kLC32HasCameraOverlayKey,
+                             @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(self, kLC32CameraOverlayViewKey,
+                             cameraOverlayView, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    const SEL original = @selector(setCameraOverlayView:);
+    using Setter = void (*)(id, SEL, UIView *);
+    ((Setter)LC32NativeHostMethod(self, original))(
+        self, original, cameraOverlayView);
+}
+@end
+
+static const void *const kLC32ProximityEnabledKey = &kLC32ProximityEnabledKey;
+
+@interface UIDevice (LC32ProximityMonitoringShadow)
+- (BOOL)lc32_guestIsProximityMonitoringEnabled;
+- (void)lc32_guestSetProximityMonitoringEnabled:(BOOL)enabled;
+@end
+
+@implementation UIDevice (LC32ProximityMonitoringShadow)
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(isProximityMonitoringEnabled),
+        {@selector(lc32_guestIsProximityMonitoringEnabled), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(setProximityMonitoringEnabled:),
+        {@selector(lc32_guestSetProximityMonitoringEnabled:), nullptr});
+}
+- (BOOL)lc32_guestIsProximityMonitoringEnabled {
+    NSNumber *shadow = objc_getAssociatedObject(self, kLC32ProximityEnabledKey);
+    if(shadow != nil) {
+        return shadow.boolValue;
+    }
+    const SEL original = @selector(isProximityMonitoringEnabled);
+    using Getter = BOOL (*)(id, SEL);
+    return ((Getter)LC32NativeHostMethod(self, original))(self, original);
+}
+- (void)lc32_guestSetProximityMonitoringEnabled:(BOOL)enabled {
+    objc_setAssociatedObject(self, kLC32ProximityEnabledKey,
+                             @(enabled), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    const SEL original = @selector(setProximityMonitoringEnabled:);
+    using Setter = void (*)(id, SEL, BOOL);
+    ((Setter)LC32NativeHostMethod(self, original))(self, original, enabled);
+}
+@end
+
+#pragma mark - Fixed-landscape UIView -frame hook (kingfisher 79b51db, MRC)
+
+@interface UIView (LC32FixedLandscapeFrameHook)
+- (CGRect)lc32_guestFrame;
+@end
+
+@implementation UIView (LC32FixedLandscapeFrameHook)
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(frame),
+        {@selector(lc32_guestFrame), nullptr});
+}
+- (CGRect)lc32_guestFrame {
+    const SEL original = @selector(frame);
+    using FrameFn = CGRect (*)(id, SEL);
+    CGRect frame = ((FrameFn)LC32NativeHostMethod(self, original))(
+        self, original);
+    if(!LC32ShouldUseLegacyPortraitFrameForFixedLandscapeView(self)) {
+        return frame;
+    }
+    return LC32ConvertFixedLandscapeViewFrame(self, frame);
 }
 @end

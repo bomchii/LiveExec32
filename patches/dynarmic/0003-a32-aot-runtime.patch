@@ -14,7 +14,7 @@ diff --git a/src/dynarmic/backend/arm64/a32_ir_interpreter.cpp b/src/dynarmic/ba
 index 2f40178..ba25bb1 100644
 --- a/src/dynarmic/backend/arm64/a32_ir_interpreter.cpp
 +++ b/src/dynarmic/backend/arm64/a32_ir_interpreter.cpp
-@@ -375,11 +375,38 @@ inline bool CheckMemoryAbort(const A32::UserConfig& conf, volatile u32* halt_rea
+@@ -383,11 +383,38 @@
      return true;
  }
  
@@ -54,13 +54,14 @@ index 2f40178..ba25bb1 100644
      slots.resize(256);
      aux.resize(256);
  }
-@@ -395,11 +422,18 @@ void A32IRInterpreter::EnsureSlots(u32 num_slots) {
+@@ -403,12 +430,19 @@
  
  void A32IRInterpreter::ClearCache() {
      ++cache_epoch;
 +    ++aot_epoch;
 +    aot_fully_invalidated = true;
 +    aot_invalidated_ranges.clear();
+     rsb.fill({});
      block_cache.clear();
      block_ranges.ClearCache();
  }
@@ -73,10 +74,12 @@ index 2f40178..ba25bb1 100644
      const auto locs = block_ranges.InvalidateRanges(ranges);
      if (locs.empty()) {
          return;
-@@ -410,6 +444,511 @@ void A32IRInterpreter::InvalidateCacheRanges(const boost::icl::interval_set<u32>
+@@ -418,6 +452,609 @@
+     for (const auto& loc : locs) {
+         block_cache.erase(loc.Value());
      }
- }
- 
++}
++
 +void A32IRInterpreter::FlushAotTicks() {
 +    if (active_aot_ctx && conf.enable_cycle_counting && active_aot_ctx->ticks_executed != 0) {
 +        conf.callbacks->AddTicks(active_aot_ctx->ticks_executed);
@@ -582,111 +585,157 @@ index 2f40178..ba25bb1 100644
 +    return static_cast<A32IRInterpreter*>(host)->LookupAotBlock(pc_and_thumb);
 +}
 +
- HaltReason A32IRInterpreter::TakeHaltReason() {
- #ifdef _MSC_VER
-     const u32 hr = static_cast<u32>(_InterlockedExchange(reinterpret_cast<volatile long*>(halt_reason), 0));
-@@ -833,6 +1372,96 @@ HaltReason A32IRInterpreter::ExecuteLoop(A32JitState& state, bool single_step) {
-         return HaltReason::None;
-     }
- 
-+    ScopedValue<A32JitState*> state_guard{active_state, &state};
++A32IRInterpreter::AotRunResult A32IRInterpreter::RunAotChain(
++        A32JitState& state, bool cycle_counting, s64& ticks_remaining, u64& cycles_to_run, HaltReason& out_halt) {
++    if (!aot_enabled || aot_fully_invalidated
++        || (state.upper_location_descriptor & 0xFFFEu) != 0
++        || (state.upper_location_descriptor & A32::LocationDescriptor::FPSCR_MODE_MASK) != conf.aot_module->expected_fpscr_mode
++        || LoadHaltRelaxed(halt_reason) != 0
++        || (cycle_counting && ticks_remaining <= 0)) {
++        return AotRunResult::Miss;
++    }
 +
-+    if (!single_step && aot_enabled && !aot_fully_invalidated
-+        && (state.upper_location_descriptor & 0xFFFEu) == 0
-+        && (state.upper_location_descriptor & A32::LocationDescriptor::FPSCR_MODE_MASK) == conf.aot_module->expected_fpscr_mode
-+        && Atomic::Load(halt_reason) == 0) {
-+        const u32 entry_key = state.regs[15] | (state.upper_location_descriptor & 1u);
-+        LC32AotBlockFn fn = LookupAotBlock(entry_key);
-+        if (fn != nullptr) {
-+            static const LC32AotRuntimeOps kAotRuntimeOps{
-+                &A32IRInterpreter::AotRead8,
-+                &A32IRInterpreter::AotRead16,
-+                &A32IRInterpreter::AotRead32,
-+                &A32IRInterpreter::AotRead64,
-+                &A32IRInterpreter::AotWrite8,
-+                &A32IRInterpreter::AotWrite16,
-+                &A32IRInterpreter::AotWrite32,
-+                &A32IRInterpreter::AotWrite64,
-+                &A32IRInterpreter::AotExclRead8,
-+                &A32IRInterpreter::AotExclRead16,
-+                &A32IRInterpreter::AotExclRead32,
-+                &A32IRInterpreter::AotExclRead64,
-+                &A32IRInterpreter::AotExclWrite8,
-+                &A32IRInterpreter::AotExclWrite16,
-+                &A32IRInterpreter::AotExclWrite32,
-+                &A32IRInterpreter::AotExclWrite64,
-+                &A32IRInterpreter::AotClearExclusive,
-+                &A32IRInterpreter::AotCallSVC,
-+                &A32IRInterpreter::AotExceptionRaised,
-+                &A32IRInterpreter::AotISB,
-+                &A32IRInterpreter::AotCpsrGet,
-+                &A32IRInterpreter::AotCpsrSet,
-+                &A32IRInterpreter::AotFpscrGet,
-+                &A32IRInterpreter::AotFpscrSet,
-+                &A32IRInterpreter::AotEvalIrOp,
-+                &A32IRInterpreter::AotCoprocOp,
-+                &A32IRInterpreter::AotLookupBlock,
-+            };
++    const u32 entry_key = state.regs[15] | (state.upper_location_descriptor & 1u);
++    LC32AotBlockFn fn = LookupAotBlock(entry_key);
++    if (fn == nullptr) {
++        return AotRunResult::Miss;
++    }
 +
-+            LC32AotContext ctx{};
-+            ctx.regs = state.regs.data();
-+            ctx.ext_regs = state.ext_regs.data();
-+            ctx.cpsr_nzcv = &state.cpsr_nzcv;
-+            ctx.cpsr_q = &state.cpsr_q;
-+            ctx.cpsr_ge = &state.cpsr_ge;
-+            ctx.upper_loc = &state.upper_location_descriptor;
-+            ctx.fpsr = &state.fpsr;
-+            ctx.fpsr_nzcv = &state.fpsr_nzcv;
-+            ctx.cp15_uro_ptr = state.cp15_uro_ptr;
-+            ctx.cp15_uprw_ptr = state.cp15_uprw_ptr;
-+            ctx.page_table = conf.page_table ? conf.page_table->data() : nullptr;
-+            ctx.write_page_table = conf.write_page_table ? conf.write_page_table->data() : nullptr;
-+            ctx.page_table_ptr_mask = conf.page_table_pointer_mask_bits > 0
-+                ? ~((uintptr_t{1} << conf.page_table_pointer_mask_bits) - 1u)
-+                : ~uintptr_t{0};
-+            ctx.absolute_offset_pt = conf.absolute_offset_page_table ? 1u : 0u;
-+            ctx.check_halt_on_mem = conf.check_halt_on_memory_access ? 1u : 0u;
-+            ctx.halt_reason = halt_reason;
-+            ctx.ticks_remaining = cycle_counting ? ticks_remaining : 0;
-+            ctx.ticks_executed = 0;
-+            ctx.exit_reason = LC32AotExitFallbackToInterpreter;
-+            ctx.check_bit = check_bit;
-+            ctx.host = this;
-+            ctx.ops = &kAotRuntimeOps;
++    static const LC32AotRuntimeOps kAotRuntimeOps{
++        &A32IRInterpreter::AotRead8,
++        &A32IRInterpreter::AotRead16,
++        &A32IRInterpreter::AotRead32,
++        &A32IRInterpreter::AotRead64,
++        &A32IRInterpreter::AotWrite8,
++        &A32IRInterpreter::AotWrite16,
++        &A32IRInterpreter::AotWrite32,
++        &A32IRInterpreter::AotWrite64,
++        &A32IRInterpreter::AotExclRead8,
++        &A32IRInterpreter::AotExclRead16,
++        &A32IRInterpreter::AotExclRead32,
++        &A32IRInterpreter::AotExclRead64,
++        &A32IRInterpreter::AotExclWrite8,
++        &A32IRInterpreter::AotExclWrite16,
++        &A32IRInterpreter::AotExclWrite32,
++        &A32IRInterpreter::AotExclWrite64,
++        &A32IRInterpreter::AotClearExclusive,
++        &A32IRInterpreter::AotCallSVC,
++        &A32IRInterpreter::AotExceptionRaised,
++        &A32IRInterpreter::AotISB,
++        &A32IRInterpreter::AotCpsrGet,
++        &A32IRInterpreter::AotCpsrSet,
++        &A32IRInterpreter::AotFpscrGet,
++        &A32IRInterpreter::AotFpscrSet,
++        &A32IRInterpreter::AotEvalIrOp,
++        &A32IRInterpreter::AotCoprocOp,
++        &A32IRInterpreter::AotLookupBlock,
++    };
 +
-+            {
-+                ScopedValue<LC32AotContext*> ctx_guard{active_aot_ctx, &ctx};
-+                while (fn != nullptr) {
-+                    fn = reinterpret_cast<LC32AotBlockFn>(fn(&ctx));
-+                }
-+            }
++    LC32AotContext ctx{};
++    ctx.regs = state.regs.data();
++    ctx.ext_regs = state.ext_regs.data();
++    ctx.cpsr_nzcv = &state.cpsr_nzcv;
++    ctx.cpsr_q = &state.cpsr_q;
++    ctx.cpsr_ge = &state.cpsr_ge;
++    ctx.upper_loc = &state.upper_location_descriptor;
++    ctx.fpsr = &state.fpsr;
++    ctx.fpsr_nzcv = &state.fpsr_nzcv;
++    ctx.cp15_uro_ptr = state.cp15_uro_ptr;
++    ctx.cp15_uprw_ptr = state.cp15_uprw_ptr;
++    ctx.page_table = conf.page_table ? conf.page_table->data() : nullptr;
++    ctx.write_page_table = conf.write_page_table ? conf.write_page_table->data() : nullptr;
++    ctx.page_table_ptr_mask = conf.page_table_pointer_mask_bits > 0
++        ? ~((uintptr_t{1} << conf.page_table_pointer_mask_bits) - 1u)
++        : ~uintptr_t{0};
++    ctx.absolute_offset_pt = conf.absolute_offset_page_table ? 1u : 0u;
++    ctx.check_halt_on_mem = conf.check_halt_on_memory_access ? 1u : 0u;
++    ctx.halt_reason = halt_reason;
++    ctx.ticks_remaining = cycle_counting ? ticks_remaining : std::numeric_limits<int64_t>::max();
++    ctx.ticks_executed = 0;
++    ctx.exit_reason = LC32AotExitFallbackToInterpreter;
++    ctx.check_bit = check_bit;
++    ctx.host = this;
++    ctx.ops = &kAotRuntimeOps;
 +
-+            check_bit = static_cast<u8>(ctx.check_bit & 1u);
-+            if (cycle_counting) {
-+                if (ctx.ticks_executed != 0) {
-+                    conf.callbacks->AddTicks(ctx.ticks_executed);
-+                }
-+                ticks_remaining = ctx.ticks_remaining;
-+                cycles_to_run = static_cast<u64>(ticks_remaining);
-+            }
-+
-+            if (ctx.exit_reason == LC32AotExitHaltRequested
-+                || ctx.exit_reason == LC32AotExitTicksExhausted
-+                || Atomic::Load(halt_reason) != 0
-+                || (cycle_counting && ticks_remaining <= 0)) {
-+                return TakeHaltReason();
-+            }
++    {
++        ScopedValue<LC32AotContext*> ctx_guard{active_aot_ctx, &ctx};
++        while (fn != nullptr) {
++            fn = reinterpret_cast<LC32AotBlockFn>(fn(&ctx));
 +        }
 +    }
 +
-     const bool use_block_linking = conf.HasOptimization(OptimizationFlag::BlockLinking) && !single_step;
-     const bool use_rsb = conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && !single_step;
++    check_bit = static_cast<u8>(ctx.check_bit & 1u);
++    if (cycle_counting) {
++        if (ctx.ticks_executed != 0) {
++            conf.callbacks->AddTicks(ctx.ticks_executed);
++        }
++        ticks_remaining = ctx.ticks_remaining;
++        cycles_to_run = static_cast<u64>(ticks_remaining);
++    }
++
++    if (ctx.exit_reason == LC32AotExitHaltRequested
++        || ctx.exit_reason == LC32AotExitTicksExhausted
++        || LoadHaltRelaxed(halt_reason) != 0
++        || (cycle_counting && ticks_remaining <= 0)) {
++        out_halt = TakeHaltReason();
++        return AotRunResult::Halt;
++    }
++    return AotRunResult::Fallback;
+ }
  
+ HaltReason A32IRInterpreter::TakeHaltReason() {
+@@ -847,6 +1484,15 @@
+ 
+     if (cycle_counting && ticks_remaining <= 0 && !single_step) {
+         return HaltReason::None;
++    }
++
++    ScopedValue<A32JitState*> state_guard{active_state, &state};
++
++    if (!single_step && aot_enabled && !aot_fully_invalidated) {
++        HaltReason aot_halt = HaltReason::None;
++        if (RunAotChain(state, cycle_counting, ticks_remaining, cycles_to_run, aot_halt) == AotRunResult::Halt) {
++            return aot_halt;
++        }
+     }
+ 
+     const bool use_block_linking = conf.HasOptimization(OptimizationFlag::BlockLinking) && !single_step;
+@@ -3234,6 +3880,17 @@
+                     flush_ticks();
+                     return TakeHaltReason();
+                 }
++                if (aot_enabled && !aot_fully_invalidated) {
++                    HaltReason aot_halt = HaltReason::None;
++                    const AotRunResult aot_res = RunAotChain(state, cycle_counting, ticks_remaining, cycles_to_run, aot_halt);
++                    if (aot_res == AotRunResult::Halt) {
++                        return aot_halt;
++                    }
++                    if (aot_res == AotRunResult::Fallback) {
++                        next_block = GetOrCompileBlock(state.GetLocationDescriptor());
++                        break;
++                    }
++                }
+                 const IR::LocationDescriptor next_desc = state.GetLocationDescriptor();
+                 if (use_rsb) {
+                     auto& rsb_entry = rsb[rsb_ptr];
+@@ -3268,6 +3925,12 @@
+                     flush_ticks();
+                     return TakeHaltReason();
+                 }
++                if (aot_enabled && !aot_fully_invalidated) {
++                    HaltReason aot_halt = HaltReason::None;
++                    if (RunAotChain(state, cycle_counting, ticks_remaining, cycles_to_run, aot_halt) == AotRunResult::Halt) {
++                        return aot_halt;
++                    }
++                }
+                 next_block = GetOrCompileBlock(state.GetLocationDescriptor());
+                 break;
+             }
 diff --git a/src/dynarmic/backend/arm64/a32_ir_interpreter.h b/src/dynarmic/backend/arm64/a32_ir_interpreter.h
 index 0f3c01d..3a75a68 100644
 --- a/src/dynarmic/backend/arm64/a32_ir_interpreter.h
 +++ b/src/dynarmic/backend/arm64/a32_ir_interpreter.h
-@@ -166,6 +166,8 @@ public:
+@@ -168,6 +168,8 @@
  private:
      static constexpr size_t L1_CACHE_SIZE = 16384;
      static constexpr size_t L1_CACHE_MASK = L1_CACHE_SIZE - 1;
@@ -695,31 +744,38 @@ index 0f3c01d..3a75a68 100644
      static constexpr size_t RSB_SIZE = 16;
      static constexpr size_t RSB_MASK = RSB_SIZE - 1;
  
-@@ -175,6 +177,12 @@ private:
+@@ -175,6 +177,18 @@
+         u64 desc = ~u64{0};
+         u64 epoch = 0;
          InterpBlock* block = nullptr;
-     };
- 
++    };
++
 +    struct AotL1Entry {
 +        u32 key = ~u32{0};
 +        u64 epoch = 0;
 +        LC32AotBlockFn fn = nullptr;
 +    };
 +
++    enum class AotRunResult : u8 {
++        Miss,
++        Fallback,
++        Halt,
+     };
+ 
      struct RSBEntry {
-         u64 desc = ~u64{0};
-         u64 epoch = 0;
-@@ -185,6 +193,10 @@ private:
+@@ -187,6 +201,11 @@
+     InterpBlock* GetOrCompileBlock(IR::LocationDescriptor descriptor);
      std::unique_ptr<InterpBlock> CompileBlock(IR::LocationDescriptor descriptor);
      HaltReason ExecuteLoop(A32JitState& state, bool single_step);
- 
++
 +    LC32AotBlockFn LookupAotBlock(u32 pc_and_thumb);
++    AotRunResult RunAotChain(A32JitState& state, bool cycle_counting, s64& ticks_remaining, u64& cycles_to_run, HaltReason& out_halt);
 +    void FlushAotTicks();
 +    void ReloadAotTicks();
-+
+ 
      void EnsureSlots(u32 num_slots);
      u32 LowerTerminal(const IR::Terminal& term, std::vector<InterpTermNode>& out);
- 
-@@ -198,9 +210,46 @@ private:
+@@ -201,8 +220,45 @@
      void WriteMem32(u32 vaddr, u32 value) const;
      void WriteMem64(u32 vaddr, u64 value) const;
  
@@ -754,7 +810,7 @@ index 0f3c01d..3a75a68 100644
 +
      const A32::UserConfig conf;
      volatile u32* halt_reason = nullptr;
- 
++
 +    bool aot_enabled = false;
 +    bool aot_fully_invalidated = false;
 +    u64 aot_epoch = 1;
@@ -762,16 +818,15 @@ index 0f3c01d..3a75a68 100644
 +    boost::icl::interval_set<u32> aot_invalidated_ranges;
 +    A32JitState* active_state = nullptr;
 +    LC32AotContext* active_aot_ctx = nullptr;
-+
+ 
      u64 cache_epoch = 1;
      std::array<L1Entry, L1_CACHE_SIZE> l1_cache{};
-     std::unordered_map<u64, std::unique_ptr<InterpBlock>> block_cache;
 diff --git a/src/dynarmic/interface/A32/aot_runtime.h b/src/dynarmic/interface/A32/aot_runtime.h
 new file mode 100644
 index 0000000..10c729a
 --- /dev/null
 +++ b/src/dynarmic/interface/A32/aot_runtime.h
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,130 @@
 +/* This file is part of the dynarmic project.
 + * Copyright (c) 2026 LiveExec32 contributors
 + * SPDX-License-Identifier: 0BSD
@@ -788,7 +843,9 @@ index 0000000..10c729a
 +#endif
 +
 +#define LC32_AOT_MAGIC 0x5441434Cu /* 'LCAT' */
-+#define LC32_AOT_ABI_VERSION 1u
++#define LC32_AOT_ABI_VERSION 2u
++#define LC32_AOT_RSB_SIZE 16u
++#define LC32_AOT_RSB_MASK (LC32_AOT_RSB_SIZE - 1u)
 +
 +struct LC32AotContext;
 +typedef void* (*LC32AotBlockFn)(struct LC32AotContext* ctx);
@@ -881,6 +938,10 @@ index 0000000..10c729a
 +    uint32_t check_bit;               /* IR CheckBit scratch */
 +    void* host;                       /* opaque A32IRInterpreter* */
 +    const LC32AotRuntimeOps* ops;     /* runtime helper table */
++    uint64_t rsb_key[LC32_AOT_RSB_SIZE];       /* inline RSB descriptor keys */
++    LC32AotBlockFn rsb_fn[LC32_AOT_RSB_SIZE];  /* inline RSB target functions */
++    uint32_t rsb_ptr;                          /* inline RSB stack pointer (masked) */
++    uint32_t _rsb_pad;                         /* alignment padding */
 +} LC32AotContext;
 +
 +typedef const LC32AotModuleHeader* (*LC32AotGetModuleHeaderFn)(void);
@@ -892,7 +953,7 @@ index 0000000..10c729a
 +static_assert(sizeof(void*) != 8 || sizeof(LC32AotBlockEntry) == 16, "LC32AotBlockEntry must be 16 bytes");
 +static_assert(sizeof(void*) != 8 || sizeof(LC32AotModuleHeader) == 64, "LC32AotModuleHeader must be 64 bytes");
 +static_assert(sizeof(void*) != 8 || sizeof(LC32AotRuntimeOps) == 216, "LC32AotRuntimeOps must be 216 bytes");
-+static_assert(sizeof(void*) != 8 || sizeof(LC32AotContext) == 160, "LC32AotContext must be 160 bytes");
++static_assert(sizeof(void*) != 8 || sizeof(LC32AotContext) == 424, "LC32AotContext must be 424 bytes");
 +#endif
 +
 +#endif /* DYNARMIC_INTERFACE_A32_AOT_RUNTIME_H */
@@ -912,7 +973,7 @@ index 413e761..bd768e3 100644
      /// instead of emitting native AArch64 machine code (No-JIT mode).
      bool use_interpreter = false;
  
-+    /// Optional ahead-of-time compiled A32 module (ABI v1) dispatched by the IR interpreter.
++    /// Optional ahead-of-time compiled A32 module (ABI v2) dispatched by the IR interpreter.
 +    const LC32AotModuleHeader* aot_module = nullptr;
 +    std::uint32_t aot_image_base = 0;
 +
