@@ -1235,6 +1235,14 @@ static inline void LC32AotVecExtractLower(uint64_t a_lo, uint64_t b_lo, uint8_t 
             NEON_OP(vreinterpretq_##NEON_REINT##_u64(_va),                                     \
                     vreinterpretq_##NEON_REINT##_u64(_vb))), o_lo, o_hi);                      \
     }
+#define LC32_AOT_DEF_VEC_BIN_INT64(name, NEON_OP, C_EXPR)                                      \
+    static inline void LC32AotVec##name(uint64_t a_lo, uint64_t a_hi,                          \
+                                        uint64_t b_lo, uint64_t b_hi,                          \
+                                        uint64_t* o_lo, uint64_t* o_hi) {                      \
+        const uint64x2_t _va = LC32AotVecPackU64(a_lo, a_hi);                                  \
+        const uint64x2_t _vb = LC32AotVecPackU64(b_lo, b_hi);                                  \
+        LC32AotVecUnpackU64(NEON_OP(_va, _vb), o_lo, o_hi);                                    \
+    }
 #else
 #define LC32_AOT_DEF_VEC_BIN_INT(name, UT, N, NEON_REINT, NEON_OP, C_EXPR)                     \
     static inline void LC32AotVec##name(uint64_t a_lo, uint64_t a_hi,                          \
@@ -1253,23 +1261,25 @@ static inline void LC32AotVecExtractLower(uint64_t a_lo, uint64_t b_lo, uint8_t 
         }                                                                                      \
         LC32AotVecStoreBytes(_ob, o_lo, o_hi);                                                 \
     }
+#define LC32_AOT_DEF_VEC_BIN_INT64(name, NEON_OP, C_EXPR) \
+    LC32_AOT_DEF_VEC_BIN_INT(name, uint64_t, 2u, u64, NEON_OP, C_EXPR)
 #endif
 
 LC32_AOT_DEF_VEC_BIN_INT(Add8,  uint8_t,  16u, u8,  vaddq_u8,  _x + _y)
 LC32_AOT_DEF_VEC_BIN_INT(Add16, uint16_t,  8u, u16, vaddq_u16, _x + _y)
 LC32_AOT_DEF_VEC_BIN_INT(Add32, uint32_t,  4u, u32, vaddq_u32, _x + _y)
-LC32_AOT_DEF_VEC_BIN_INT(Add64, uint64_t,  2u, u64, vaddq_u64, _x + _y)
+LC32_AOT_DEF_VEC_BIN_INT64(Add64, vaddq_u64, _x + _y)
 LC32_AOT_DEF_VEC_BIN_INT(Sub8,  uint8_t,  16u, u8,  vsubq_u8,  _x - _y)
 LC32_AOT_DEF_VEC_BIN_INT(Sub16, uint16_t,  8u, u16, vsubq_u16, _x - _y)
 LC32_AOT_DEF_VEC_BIN_INT(Sub32, uint32_t,  4u, u32, vsubq_u32, _x - _y)
-LC32_AOT_DEF_VEC_BIN_INT(Sub64, uint64_t,  2u, u64, vsubq_u64, _x - _y)
+LC32_AOT_DEF_VEC_BIN_INT64(Sub64, vsubq_u64, _x - _y)
 LC32_AOT_DEF_VEC_BIN_INT(Mul8,  uint8_t,  16u, u8,  vmulq_u8,  _x * _y)
 LC32_AOT_DEF_VEC_BIN_INT(Mul16, uint16_t,  8u, u16, vmulq_u16, _x * _y)
 LC32_AOT_DEF_VEC_BIN_INT(Mul32, uint32_t,  4u, u32, vmulq_u32, _x * _y)
 LC32_AOT_DEF_VEC_BIN_INT(Eq8,   uint8_t,  16u, u8,  vceqq_u8,  _x == _y ? 0xFFu : 0u)
 LC32_AOT_DEF_VEC_BIN_INT(Eq16,  uint16_t,  8u, u16, vceqq_u16, _x == _y ? 0xFFFFu : 0u)
 LC32_AOT_DEF_VEC_BIN_INT(Eq32,  uint32_t,  4u, u32, vceqq_u32, _x == _y ? 0xFFFFFFFFu : 0u)
-LC32_AOT_DEF_VEC_BIN_INT(Eq64,  uint64_t,  2u, u64, vceqq_u64, _x == _y ? ~0ULL : 0ULL)
+LC32_AOT_DEF_VEC_BIN_INT64(Eq64,  vceqq_u64, _x == _y ? ~0ULL : 0ULL)
 LC32_AOT_DEF_VEC_BIN_INT(MinS8,  int8_t,  16u, s8,  vminq_s8,  _x < _y ? _x : _y)
 LC32_AOT_DEF_VEC_BIN_INT(MinS16, int16_t,  8u, s16, vminq_s16, _x < _y ? _x : _y)
 LC32_AOT_DEF_VEC_BIN_INT(MinS32, int32_t,  4u, s32, vminq_s32, _x < _y ? _x : _y)
@@ -1284,6 +1294,7 @@ LC32_AOT_DEF_VEC_BIN_INT(MaxU16, uint16_t, 8u, u16, vmaxq_u16, _x > _y ? _x : _y
 LC32_AOT_DEF_VEC_BIN_INT(MaxU32, uint32_t, 4u, u32, vmaxq_u32, _x > _y ? _x : _y)
 
 #undef LC32_AOT_DEF_VEC_BIN_INT
+#undef LC32_AOT_DEF_VEC_BIN_INT64
 
 static inline void LC32AotVecMul64(uint64_t a_lo, uint64_t a_hi, uint64_t b_lo, uint64_t b_hi, uint64_t* o_lo, uint64_t* o_hi) {
     *o_lo = a_lo * b_lo; *o_hi = a_hi * b_hi;
