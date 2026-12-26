@@ -327,6 +327,37 @@ MediaAccessibility_LDFLAGS = \
   -compatibility_version 1.0.0 \
   -current_version 1.0.0
 
+MediaToolbox_FRAMEWORKS = LC32 CoreFoundation
+MediaToolbox_LDFLAGS = \
+  -compatibility_version 1.0.0 \
+  -current_version 1.0.0
+
+Contacts_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/Contacts/CNContactStore.m, \
+  $(call framework_sources,Contacts))
+
+CoreMotion_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/CoreMotion/CMPedometer.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/CoreMotion/CMMotionActivityManager.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/CoreMotion/CMStepCounter.m, \
+  $(call framework_sources,CoreMotion))
+
+MultipeerConnectivity_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/MultipeerConnectivity/MCNearbyServiceAdvertiser.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/MultipeerConnectivity/MCNearbyServiceBrowser.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/MultipeerConnectivity/MCAdvertiserAssistant.m, \
+  $(call framework_sources,MultipeerConnectivity))
+
+MediaPlayer_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/MediaPlayer/MPMediaLibrary.m, \
+  $(call framework_sources,MediaPlayer))
+
+MessageUI_FRAMEWORKS = LC32 UIKit Foundation
+MessageUI_FILES = $(filter-out \
+  $(GENERATED_FRAMEWORKS_ROOT)/MessageUI/MFMailComposeViewController.m \
+  $(GENERATED_FRAMEWORKS_ROOT)/MessageUI/MFMessageComposeViewController.m, \
+  $(call framework_sources,MessageUI))
+
 CoreLocation_FILES = $(filter-out \
   $(GENERATED_FRAMEWORKS_ROOT)/CoreLocation/CLLocationManager.m, \
   $(call framework_sources,CoreLocation))
@@ -497,6 +528,8 @@ VideoToolbox: | CoreFoundation
 VideoToolbox.all.framework.variables: | CoreFoundation.all.framework.variables
 MediaAccessibility: | CoreFoundation
 MediaAccessibility.all.framework.variables: | CoreFoundation.all.framework.variables
+MediaToolbox: | CoreFoundation
+MediaToolbox.all.framework.variables: | CoreFoundation.all.framework.variables
 CoreVideo: | CoreFoundation
 CoreVideo.all.framework.variables: | CoreFoundation.all.framework.variables
 ImageIO: | CoreFoundation
@@ -520,6 +553,9 @@ Social.all.framework.variables: | \
   UIKit.all.framework.variables Foundation.all.framework.variables
 StoreKit: | UIKit Foundation
 StoreKit.all.framework.variables: | \
+  UIKit.all.framework.variables Foundation.all.framework.variables
+MessageUI: | UIKit Foundation
+MessageUI.all.framework.variables: | \
   UIKit.all.framework.variables Foundation.all.framework.variables
 endif
 

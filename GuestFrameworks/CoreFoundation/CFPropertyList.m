@@ -3,6 +3,7 @@
 #import <objc/runtime.h>
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 static_assert(sizeof(CFPropertyListFormat) == sizeof(int32_t),
@@ -19,6 +20,118 @@ static BOOL LC32IsDispatchData(id object) {
     return NO;
 }
 
+static BOOL LC32IsCustomCFDictionary(CFPropertyListRef value) {
+    if(!value) return NO;
+    Class cls = objc_getClass("LC32CustomCFDictionary");
+    return cls && [(id)value isKindOfClass:cls];
+}
+
+static CFPropertyListRef LC32ConvertCustomPlistNode(
+        CFPropertyListRef node, BOOL *didConvert) {
+    if(!node) return NULL;
+    if(LC32IsCustomCFDictionary(node)) {
+        const CFIndex count = CFDictionaryGetCount((CFDictionaryRef)node);
+        CFMutableDictionaryRef out = CFDictionaryCreateMutable(
+            kCFAllocatorDefault, count,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks);
+        if(!out) return (CFPropertyListRef)CFRetain(node);
+        if(count > 0) {
+            const void **keys = calloc((size_t)count, sizeof(void *));
+            const void **vals = calloc((size_t)count, sizeof(void *));
+            if(keys && vals) {
+                CFDictionaryGetKeysAndValues(
+                    (CFDictionaryRef)node, keys, vals);
+                for(CFIndex i = 0; i < count; ++i) {
+                    if(!keys[i] || !vals[i]) continue;
+                    BOOL childChanged = NO;
+                    CFPropertyListRef convertedKey =
+                        LC32ConvertCustomPlistNode(keys[i], &childChanged);
+                    CFPropertyListRef convertedVal =
+                        LC32ConvertCustomPlistNode(vals[i], &childChanged);
+                    if(convertedKey && convertedVal) {
+                        CFDictionarySetValue(out, convertedKey, convertedVal);
+                    }
+                    if(convertedKey) CFRelease(convertedKey);
+                    if(convertedVal) CFRelease(convertedVal);
+                }
+            }
+            free(keys);
+            free(vals);
+        }
+        if(didConvert) *didConvert = YES;
+        return out;
+    }
+
+    if([(id)node isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)node;
+        BOOL anyChanged = NO;
+        CFMutableDictionaryRef out = nil;
+        for(id key in dict) {
+            id val = [dict objectForKey:key];
+            BOOL childChanged = NO;
+            CFPropertyListRef convertedVal =
+                LC32ConvertCustomPlistNode(val, &childChanged);
+            if(childChanged) {
+                if(!anyChanged) {
+                    out = CFDictionaryCreateMutableCopy(
+                        kCFAllocatorDefault, 0, (CFDictionaryRef)dict);
+                    anyChanged = YES;
+                }
+                if(out && convertedVal) {
+                    CFDictionarySetValue(out, key, convertedVal);
+                }
+            }
+            if(convertedVal) CFRelease(convertedVal);
+        }
+        if(anyChanged && out) {
+            if(didConvert) *didConvert = YES;
+            return out;
+        }
+        if(out) CFRelease(out);
+        return (CFPropertyListRef)CFRetain(node);
+    }
+
+    if([(id)node isKindOfClass:[NSArray class]]) {
+        NSArray *array = (NSArray *)node;
+        const NSUInteger count = array.count;
+        BOOL anyChanged = NO;
+        CFMutableArrayRef out = NULL;
+        for(NSUInteger i = 0; i < count; ++i) {
+            id item = [array objectAtIndex:i];
+            BOOL childChanged = NO;
+            CFPropertyListRef convertedItem =
+                LC32ConvertCustomPlistNode(item, &childChanged);
+            if(childChanged) {
+                if(!anyChanged) {
+                    out = CFArrayCreateMutableCopy(
+                        kCFAllocatorDefault, 0, (CFArrayRef)array);
+                    anyChanged = YES;
+                }
+                if(out && convertedItem) {
+                    CFArraySetValueAtIndex(out, (CFIndex)i, convertedItem);
+                }
+            }
+            if(convertedItem) CFRelease(convertedItem);
+        }
+        if(anyChanged && out) {
+            if(didConvert) *didConvert = YES;
+            return out;
+        }
+        if(out) CFRelease(out);
+        return (CFPropertyListRef)CFRetain(node);
+    }
+
+    return (CFPropertyListRef)CFRetain(node);
+}
+
+static CFPropertyListRef LC32CopySanitizedPropertyList(
+        CFPropertyListRef propertyList) {
+    if(!propertyList) return NULL;
+    BOOL changed = NO;
+    return LC32ConvertCustomPlistNode(propertyList, &changed);
+}
+
 CFPropertyListRef CFPropertyListCreateDeepCopy(
         CFAllocatorRef allocator, CFPropertyListRef propertyList,
         CFOptionFlags mutabilityOption) {
@@ -27,9 +140,13 @@ CFPropertyListRef CFPropertyListCreateDeepCopy(
        mutabilityOption > kCFPropertyListMutableContainersAndLeaves) {
         return NULL;
     }
-    return (CFPropertyListRef)LC32_CF_CALL(
+    CFPropertyListRef sanitized = LC32CopySanitizedPropertyList(propertyList);
+    if(!sanitized) return NULL;
+    CFPropertyListRef result = (CFPropertyListRef)LC32_CF_CALL(
         LC32CoreFoundationOpPropertyListCreateDeepCopy,
-        LC32_CF_HOST(propertyList), LC32_CF_U32(mutabilityOption));
+        LC32_CF_HOST(sanitized), LC32_CF_U32(mutabilityOption));
+    CFRelease(sanitized);
+    return result;
 }
 
 CFPropertyListRef CFPropertyListCreateWithData(
@@ -93,17 +210,29 @@ CFDataRef CFPropertyListCreateData(
         if(error) *error = NULL;
         return NULL;
     }
-    return (CFDataRef)LC32_CF_CALL(
+    CFPropertyListRef sanitized = LC32CopySanitizedPropertyList(propertyList);
+    if(!sanitized) {
+        if(error) *error = NULL;
+        return NULL;
+    }
+    CFDataRef data = (CFDataRef)LC32_CF_CALL(
         LC32CoreFoundationOpPropertyListCreateData,
-        LC32_CF_HOST(propertyList), LC32_CF_U32(format),
+        LC32_CF_HOST(sanitized), LC32_CF_U32(format),
         LC32_CF_U32(options), LC32_CF_U32((uintptr_t)error));
+    CFRelease(sanitized);
+    return data;
 }
 
 Boolean CFPropertyListIsValid(CFPropertyListRef propertyList,
                               CFPropertyListFormat format) {
-    return propertyList && LC32_CF_CALL(
+    if(!propertyList) return false;
+    CFPropertyListRef sanitized = LC32CopySanitizedPropertyList(propertyList);
+    if(!sanitized) return false;
+    const Boolean valid = LC32_CF_CALL(
         LC32CoreFoundationOpPropertyListIsValid,
-        LC32_CF_HOST(propertyList), LC32_CF_U32(format));
+        LC32_CF_HOST(sanitized), LC32_CF_U32(format));
+    CFRelease(sanitized);
+    return valid;
 }
 
 CFDataRef CFPropertyListCreateXMLData(CFAllocatorRef allocator,

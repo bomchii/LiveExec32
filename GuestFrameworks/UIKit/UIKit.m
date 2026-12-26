@@ -448,6 +448,233 @@ static void LC32StubLegacyAdMethod(const char *className,
            isClassMethod ? '+' : '-', className, selectorName);
 }
 
+static id LC32GetLegacyAdDelegate(id self) {
+    if(!self) return nil;
+    SEL delegateSel = sel_getUid("delegate");
+    if(!delegateSel || ![self respondsToSelector:delegateSel]) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(self, delegateSel);
+}
+
+static void LC32DispatchLegacyAdCloseCallbacks(id owner, id explicitDelegate,
+                                                NSString *zoneOrPlacement) {
+    id delegate = explicitDelegate ?: LC32GetLegacyAdDelegate(owner);
+    if(!delegate) return;
+    NSError *error = [NSError errorWithDomain:@"LC32LegacyAdErrorDomain"
+                                         code:-1
+                                     userInfo:@{
+        NSLocalizedDescriptionKey: @"Legacy ad SDK disabled"
+    }];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        static const char *const kNoArgSelectors[] = {
+            "adDidDismissScreen:",
+            "interstitialDidDismissScreen:",
+            "interstitialWillDismissScreen:",
+            "onVungleAdFinished",
+            "vungleSDKwillCloseAdWithViewInfo:",
+            "revMobAdDismissed",
+            "revMobUserClosedTheAd",
+            "didDismissInterstitial",
+            "didCloseInterstitial",
+        };
+        for(size_t i = 0;
+            i < sizeof(kNoArgSelectors) / sizeof(kNoArgSelectors[0]); i++) {
+            SEL sel = sel_getUid(kNoArgSelectors[i]);
+            if(!sel || ![delegate respondsToSelector:sel]) continue;
+            const char *name = kNoArgSelectors[i];
+            if(name[strlen(name) - 1] == ':') {
+                ((void (*)(id, SEL, id))objc_msgSend)(delegate, sel, owner);
+            } else {
+                ((void (*)(id, SEL))objc_msgSend)(delegate, sel);
+            }
+        }
+        static const char *const kFailWithErrorSelectors[] = {
+            "adView:didFailToReceiveAdWithError:",
+            "interstitial:didFailToReceiveAdWithError:",
+            "didFailToLoadRewardedVideo:withError:",
+            "didFailToShowAdWithError:",
+            "revMobAdDidFailWithError:",
+        };
+        for(size_t i = 0;
+            i < sizeof(kFailWithErrorSelectors) /
+                sizeof(kFailWithErrorSelectors[0]); i++) {
+            SEL sel = sel_getUid(kFailWithErrorSelectors[i]);
+            if(!sel || ![delegate respondsToSelector:sel]) continue;
+            ((void (*)(id, SEL, id, id))objc_msgSend)(
+                delegate, sel, owner, error);
+        }
+        SEL adColonyFailSel = sel_getUid(
+            "onAdColonyAdAttemptFinished:inZone:");
+        if(adColonyFailSel && [delegate respondsToSelector:adColonyFailSel]) {
+            ((void (*)(id, SEL, BOOL, id))objc_msgSend)(
+                delegate, adColonyFailSel, NO, zoneOrPlacement);
+        }
+        SEL chartboostFailSel = sel_getUid(
+            "didFailToLoadInterstitial:withError:");
+        if(chartboostFailSel &&
+           [delegate respondsToSelector:chartboostFailSel]) {
+            ((void (*)(id, SEL, id, NSInteger))objc_msgSend)(
+                delegate, chartboostFailSel, zoneOrPlacement ?: @"", 0);
+        }
+        SEL unityFinishSel = sel_getUid(
+            "unityAdsDidFinish:withState:");
+        if(unityFinishSel && [delegate respondsToSelector:unityFinishSel]) {
+            ((void (*)(id, SEL, id, NSInteger))objc_msgSend)(
+                delegate, unityFinishSel, zoneOrPlacement ?: @"", 0);
+        }
+        SEL adColonyLegacySel = sel_getUid(
+            "adColonyNoAdAvailableInZone:");
+        if(adColonyLegacySel &&
+           [delegate respondsToSelector:adColonyLegacySel]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(
+                delegate, adColonyLegacySel, zoneOrPlacement ?: @"");
+        }
+    });
+}
+
+static void LC32NoopLegacyAdShowVoid(id self, SEL _cmd) {
+    (void)_cmd;
+    LC32DispatchLegacyAdCloseCallbacks(self, nil, nil);
+}
+
+static void LC32NoopLegacyAdShowObj(id self, SEL _cmd, id arg1) {
+    (void)_cmd;
+    NSString *zone = [arg1 isKindOfClass:[NSString class]] ? arg1 : nil;
+    LC32DispatchLegacyAdCloseCallbacks(self, nil, zone);
+}
+
+static void LC32NoopLegacyAdShowObjDelegate(id self, SEL _cmd,
+                                            id arg1, id delegate) {
+    (void)_cmd;
+    NSString *zone = [arg1 isKindOfClass:[NSString class]] ? arg1 : nil;
+    LC32DispatchLegacyAdCloseCallbacks(self, delegate, zone);
+}
+
+static void LC32StubLegacyAdShowMethod(const char *className,
+                                       const char *selectorName,
+                                       BOOL isClassMethod,
+                                       int argKind) {
+    Class cls = objc_getClass(className);
+    if(!cls) return;
+    SEL selector = sel_getUid(selectorName);
+    if(!selector) return;
+    Method method = isClassMethod
+        ? class_getClassMethod(cls, selector)
+        : class_getInstanceMethod(cls, selector);
+    if(!method) return;
+    char *returnType = method_copyReturnType(method);
+    if(!returnType) return;
+    const char *enc = returnType;
+    while(*enc == 'r' || *enc == 'n' || *enc == 'N' ||
+          *enc == 'o' || *enc == 'O' || *enc == 'R' ||
+          *enc == 'V') {
+        enc++;
+    }
+    const BOOL isVoid = (*enc == 'v');
+    free(returnType);
+    if(!isVoid) {
+        LC32StubLegacyAdMethod(className, selectorName, isClassMethod);
+        return;
+    }
+    IMP replacement = (IMP)LC32NoopLegacyAdShowVoid;
+    if(argKind == 1) replacement = (IMP)LC32NoopLegacyAdShowObj;
+    else if(argKind == 2) replacement = (IMP)LC32NoopLegacyAdShowObjDelegate;
+    method_setImplementation(method, replacement);
+    printf("LC32: stubbed legacy ad show method %c[%s %s] (async dismiss)\n",
+           isClassMethod ? '+' : '-', className, selectorName);
+}
+
+static BOOL LC32ClassNameMatchesPrefix(const char *className,
+                                       const char *prefix) {
+    if(!className || !prefix) return NO;
+    const size_t len = strlen(prefix);
+    return strncmp(className, prefix, len) == 0;
+}
+
+static BOOL LC32SelectorIsSafeToStubForSDK(const char *selName) {
+    if(!selName || selName[0] == '\0' || selName[0] == '.') return NO;
+    if(strcmp(selName, "init") == 0 ||
+       strcmp(selName, "dealloc") == 0 ||
+       strcmp(selName, "retain") == 0 ||
+       strcmp(selName, "release") == 0 ||
+       strcmp(selName, "autorelease") == 0 ||
+       strcmp(selName, "description") == 0 ||
+       strcmp(selName, "hash") == 0 ||
+       strcmp(selName, "isEqual:") == 0 ||
+       strcmp(selName, "copyWithZone:") == 0 ||
+       strcmp(selName, "mutableCopyWithZone:") == 0 ||
+       strcmp(selName, "class") == 0 ||
+       strcmp(selName, "superclass") == 0 ||
+       strcmp(selName, "load") == 0 ||
+       strcmp(selName, "initialize") == 0 ||
+       strcmp(selName, "alloc") == 0 ||
+       strcmp(selName, "allocWithZone:") == 0 ||
+       strcmp(selName, "new") == 0) {
+        return NO;
+    }
+    static const char *const kAllowedSubstrings[] = {
+        "start", "Start", "connect", "Connect", "login", "Login",
+        "initWith", "initialize", "Initialize", "request", "Request",
+        "send", "Send", "upload", "Upload", "track", "Track",
+        "log", "Log", "report", "Report", "fetch", "Fetch",
+        "sync", "Sync", "launch", "Launch", "show", "Show",
+        "present", "Present", "register", "Register", "enable", "Enable",
+        "configure", "Configure", "post", "Post", "submit", "Submit",
+        "update", "Update", "activate", "Activate", "loadAd", "getAd",
+        "play", "Play",
+    };
+    for(size_t i = 0;
+        i < sizeof(kAllowedSubstrings) / sizeof(kAllowedSubstrings[0]); i++) {
+        if(strstr(selName, kAllowedSubstrings[i]) != NULL) return YES;
+    }
+    return NO;
+}
+
+static void LC32StubMethodsForClass(Class cls, BOOL isMeta) {
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    if(!methods) return;
+    const char *className = class_getName(cls);
+    for(unsigned int i = 0; i < count; i++) {
+        SEL sel = method_getName(methods[i]);
+        const char *selName = sel_getName(sel);
+        if(!LC32SelectorIsSafeToStubForSDK(selName)) continue;
+        LC32StubLegacyAdMethod(className, selName, isMeta);
+    }
+    free(methods);
+}
+
+static void LC32StubClassesWithPrefixes(const char *const *prefixes,
+                                        size_t prefixCount,
+                                        BOOL requireOpenFeintUppercase) {
+    if(!prefixes || prefixCount == 0) return;
+    unsigned int classCount = 0;
+    Class *classes = objc_copyClassList(&classCount);
+    if(!classes) return;
+    for(unsigned int i = 0; i < classCount; i++) {
+        Class cls = classes[i];
+        const char *name = class_getName(cls);
+        if(!name) continue;
+        BOOL matched = NO;
+        if(requireOpenFeintUppercase &&
+           name[0] == 'O' && name[1] == 'F' &&
+           name[2] >= 'A' && name[2] <= 'Z') {
+            matched = YES;
+        }
+        for(size_t p = 0; !matched && p < prefixCount; p++) {
+            if(LC32ClassNameMatchesPrefix(name, prefixes[p])) {
+                matched = YES;
+            }
+        }
+        if(!matched) continue;
+        LC32StubMethodsForClass(cls, NO);
+        Class meta = object_getClass(cls);
+        if(meta && meta != cls) {
+            LC32StubMethodsForClass(meta, YES);
+        }
+    }
+    free(classes);
+}
+
 static void LC32DisableLegacyAdMobNetworking(void) {
     /*
      * A few old games statically embedded a Google Mobile Ads release whose
@@ -645,6 +872,74 @@ static void LC32DisableLegacyAdMobNetworking(void) {
         { "OFAchievementService", "unlockAchievement:onSuccess:onFailure:", YES },
         { "OFAchievementService", "updateAchievement:andPercentComplete:andShowNotification:onSuccess:onFailure:", YES },
         { "OFAchievementService", "getAchievementsForApplication:onSuccess:onFailure:", YES },
+        { "MCEGOHTTPFormRequest", "startAsynchronous", NO },
+        { "MCEGOHTTPFormRequest", "startSynchronous", NO },
+        { "MCEGOHTTPRequest", "startAsynchronous", NO },
+        { "MCEGOHTTPRequest", "startSynchronous", NO },
+        { "MCEnvironment", "start", NO },
+        { "MCHTTPFormRequest", "start", NO },
+        { "MCHTTPFormRequest", "send", NO },
+        { "MCHTTPRequest", "start", NO },
+        { "MCHTTPRequest", "send", NO },
+        { "MCLogs", "sendLogs", YES },
+        { "MCLogs", "upload", YES },
+        { "MCResourcesController", "start", NO },
+        { "MCResourcesController", "downloadResources", NO },
+        { "PlusPlatform", "initialize", YES },
+        { "PlusPlatform", "start", YES },
+        { "PlusPlatform", "login", NO },
+        { "PlusManager", "start", YES },
+        { "PlusManager", "initialize", YES },
+        { "PlusSession", "start", NO },
+        { "PlusSession", "resume", NO },
+        { "PlusLoginViewController", "show", NO },
+        { "OriginSDK", "initialize", YES },
+        { "OriginSDK", "startup", YES },
+        { "OriginSDK", "login", YES },
+        { "Parse", "setApplicationId:clientKey:", YES },
+        { "PFAnalytics", "trackAppOpenedWithLaunchOptions:", YES },
+        { "PFAnalytics", "trackEvent:", YES },
+        { "PFAnalytics", "trackEvent:dimensions:", YES },
+        { "PFInstallation", "saveInBackground", NO },
+        { "PFPush", "sendPushMessageToChannelInBackground:withMessage:", YES },
+        { "PFPush", "subscribeToChannelInBackground:", YES },
+        { "KochavaTracker", "initKochavaWithParams:", NO },
+        { "KochavaTracker", "trackEvent:value:", NO },
+        { "AppsFlyerTracker", "trackAppLaunch", NO },
+        { "AppsFlyerTracker", "trackEvent:withValues:", NO },
+        { "AppsFlyerLib", "start", NO },
+        { "AppsFlyerLib", "logEvent:withValues:", NO },
+        { "Adjust", "appDidLaunch:", YES },
+        { "Adjust", "trackEvent:", YES },
+        { "FBSDKApplicationDelegate", "application:didFinishLaunchingWithOptions:", NO },
+        { "FBSDKApplicationDelegate", "application:openURL:sourceApplication:annotation:", NO },
+        { "FBSDKApplicationDelegate", "application:openURL:options:", NO },
+        { "FBSDKAppEvents", "activateApp", YES },
+        { "FBSDKAppEvents", "logEvent:", YES },
+        { "FBSDKAppEvents", "logEvent:parameters:", YES },
+        { "FBSDKAppEvents", "logPurchase:currency:", YES },
+        { "FBSDKSettings", "setAppID:", YES },
+        { "FBSession", "openActiveSessionWithReadPermissions:allowLoginUI:completionHandler:", YES },
+        { "FBSession", "openActiveSessionWithAllowLoginUI:", YES },
+        { "FBSession", "renewSystemCredentials:", YES },
+        { "FBRequestConnection", "start", NO },
+        { "FBRequestConnection", "startWithCompletionHandler:", NO },
+        { "FBRequestConnection", "startForMeWithCompletionHandler:", YES },
+        { "FBAppCall", "handleDidBecomeActive", YES },
+        { "FBAppCall", "handleOpenURL:sourceApplication:", YES },
+        { "Facebook", "authorize:", NO },
+        { "Facebook", "requestWithGraphPath:andDelegate:", NO },
+        { "Facebook", "requestWithParams:andDelegate:", NO },
+        { "PLCrashReporter", "enableCrashReporter", NO },
+        { "PLCrashReporter", "enableCrashReporterAndReturnError:", NO },
+        { "KSCrash", "install", NO },
+        { "BITHockeyManager", "configureWithIdentifier:", NO },
+        { "BITHockeyManager", "configureWithIdentifier:delegate:", NO },
+        { "BITHockeyManager", "startManager", NO },
+        { "BITCrashManager", "startManager", NO },
+        { "Bugsnag", "startBugsnagWithApiKey:", YES },
+        { "Bugsnag", "startBugsnagWithConfiguration:", YES },
+        { "BugsnagNotifier", "start", NO },
     };
 
     const size_t targetCount =
@@ -655,7 +950,41 @@ static void LC32DisableLegacyAdMobNetworking(void) {
             kLegacyAdTargets[i].selectorName,
             kLegacyAdTargets[i].isClassMethod);
     }
+
+    LC32StubLegacyAdShowMethod("Chartboost", "showInterstitial:", NO, 1);
+    LC32StubLegacyAdShowMethod("VGVunglePub", "playModalAd:animated:", YES, 1);
+    LC32StubLegacyAdShowMethod("AdColony", "playVideoAdForZone:withDelegate:", YES, 2);
+    LC32StubLegacyAdShowMethod("GADInterstitial", "presentFromRootViewController:", NO, 1);
+    LC32StubLegacyAdShowMethod("MPInterstitialAdController", "showFromViewController:", NO, 1);
+    LC32StubLegacyAdShowMethod("RevMobAds", "showFullscreen", NO, 0);
+    LC32StubLegacyAdShowMethod("RevMobFullscreen", "showAd", NO, 0);
+    LC32StubLegacyAdShowMethod("ALInterstitialAd", "show", YES, 0);
+    LC32StubLegacyAdShowMethod("ALInterstitialAd", "showOver:", NO, 1);
+    LC32StubLegacyAdShowMethod("HZInterstitialAd", "show", YES, 0);
+    LC32StubLegacyAdShowMethod("HZInterstitialAd", "showFromViewController:", YES, 1);
+    LC32StubLegacyAdShowMethod("UnityAds", "show:placementId:", YES, 1);
+    LC32StubLegacyAdShowMethod("UnityAds", "show:", YES, 1);
+    LC32StubLegacyAdShowMethod("MobclixFullScreenAdViewController", "displayAdFromViewController:", NO, 1);
+
     LC32StubLegacyAdMethodYes("OpenFeint", "hasUserSetFeintAccess", YES);
+
+    static const char *const kLegacySDKPrefixes[] = {
+        "GLive",
+        "GLLive",
+        "GameloftLive",
+        "GLTracking",
+        "GLPushNotification",
+        "EACore",
+        "Chillingo",
+        "Crystal",
+        "Beeline",
+        "CapcomSocial",
+    };
+    const BOOL hasOpenFeint = (objc_getClass("OpenFeint") != Nil);
+    LC32StubClassesWithPrefixes(
+        kLegacySDKPrefixes,
+        sizeof(kLegacySDKPrefixes) / sizeof(kLegacySDKPrefixes[0]),
+        hasOpenFeint);
 }
 
 /*
@@ -957,17 +1286,89 @@ void UIImageWriteToSavedPhotosAlbum(UIImage *image,
 
 @end
 
+static NSString *LC32FindCaseInsensitiveBundleImagePath(NSBundle *bundle,
+                                                        NSString *name) {
+    NSString *resourcePath = bundle.resourcePath;
+    if(!resourcePath.length || !name.length) return nil;
+    static NSDictionary<NSString *, NSString *> *cachedMap;
+    static NSString *cachedResourcePath;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cachedResourcePath = [resourcePath copy];
+        NSArray<NSString *> *entries = [[NSFileManager defaultManager]
+            contentsOfDirectoryAtPath:resourcePath error:nil];
+        NSMutableDictionary<NSString *, NSString *> *map =
+            [NSMutableDictionary dictionaryWithCapacity:entries.count];
+        for(NSString *entry in entries) {
+            NSString *lower = entry.lowercaseString;
+            if(lower.length && !map[lower]) {
+                map[lower] = [resourcePath
+                    stringByAppendingPathComponent:entry];
+            }
+        }
+        cachedMap = [map copy];
+    });
+    if(!cachedResourcePath || ![cachedResourcePath isEqualToString:resourcePath]) {
+        return nil;
+    }
+    NSString *lowerName = name.lowercaseString;
+    NSString *direct = cachedMap[lowerName];
+    if(direct) return direct;
+    if(![name pathExtension].length) {
+        NSString *png = cachedMap[[lowerName stringByAppendingString:@".png"]];
+        if(png) return png;
+        NSString *jpg = cachedMap[[lowerName stringByAppendingString:@".jpg"]];
+        if(jpg) return jpg;
+    }
+    return nil;
+}
+
 @implementation UIImage (LC32CoreGraphics)
 
 + (UIImage *)imageNamed:(NSString *)name {
+    if(!name || name.length == 0) return nil;
+
     /*
      * UIKit's native +imageNamed: searches LiveContainer's bundle.  Route
-     * the convenience API through its bundle-aware form so resources are
-     * loaded from the selected guest application instead.
+     * the convenience API through its bundle-aware form using the guest's
+     * scale/idiom traits so resources are loaded from the selected guest
+     * application instead.
      */
-    return [self imageNamed:name
-                   inBundle:NSBundle.mainBundle
-compatibleWithTraitCollection:nil];
+    NSBundle *bundle = NSBundle.mainBundle;
+    UITraitCollection *traits = nil;
+    UIScreen *screen = UIScreen.mainScreen;
+    UIDevice *device = UIDevice.currentDevice;
+    NSMutableArray<UITraitCollection *> *components =
+        [NSMutableArray arrayWithCapacity:2];
+    if(screen) {
+        [components addObject:
+            [UITraitCollection traitCollectionWithDisplayScale:screen.scale]];
+    }
+    if(device) {
+        [components addObject:
+            [UITraitCollection traitCollectionWithUserInterfaceIdiom:
+                device.userInterfaceIdiom]];
+    }
+    if(components.count) {
+        traits = [UITraitCollection
+            traitCollectionWithTraitsFromCollections:components];
+    }
+
+    UIImage *image = [self imageNamed:name
+                             inBundle:bundle
+        compatibleWithTraitCollection:traits];
+    if(!image && traits) {
+        image = [self imageNamed:name
+                        inBundle:bundle
+   compatibleWithTraitCollection:nil];
+    }
+    if(!image) {
+        NSString *path = LC32FindCaseInsensitiveBundleImagePath(bundle, name);
+        if(path) {
+            image = [self imageWithContentsOfFile:path];
+        }
+    }
+    return image;
 }
 
 + (UIImage *)imageWithCGImage:(CGImageRef)image {

@@ -157,6 +157,34 @@ static void LC32GameKitPersistScores(NSArray *scores) {
                  withCompletionHandler:typedHandler];
 }
 
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    NSString *identifier = [coder decodeObjectForKey:@"identifier"];
+    self = identifier ? [self initWithIdentifier:identifier] : [self init];
+    if(self) {
+        if([coder containsValueForKey:@"percentComplete"]) {
+            self.percentComplete = [coder decodeDoubleForKey:@"percentComplete"];
+        }
+        if([coder containsValueForKey:@"showsCompletionBanner"]) {
+            self.showsCompletionBanner =
+                [coder decodeBoolForKey:@"showsCompletionBanner"];
+        }
+    }
+    return self;
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder {
+    if(self.identifier) {
+        [coder encodeObject:self.identifier forKey:@"identifier"];
+    }
+    [coder encodeDouble:self.percentComplete forKey:@"percentComplete"];
+    [coder encodeBool:self.showsCompletionBanner
+               forKey:@"showsCompletionBanner"];
+    if(self.lastReportedDate) {
+        [coder encodeObject:self.lastReportedDate forKey:@"lastReportedDate"];
+    }
+    [coder encodeBool:self.isCompleted forKey:@"completed"];
+}
+
 @end
 
 @implementation GKLeaderboard (LC32LegacyPropertyCompatibility)

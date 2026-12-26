@@ -173,6 +173,30 @@ static const LC32ValueLayout LC32ValueLayouts[] = {
         .hostToGuest = LC32Guest2Floats,
     },
     {
+        .guestEncoding = "{CGVector=ff}",
+        .hostEncoding = "{CGVector=dd}",
+        .guestSize = 8,
+        .hostSize = 16,
+        .guestToHost = LC32Host2Floats,
+        .hostToGuest = LC32Guest2Floats,
+    },
+    {
+        .guestEncoding = "{UIOffset=ff}",
+        .hostEncoding = "{UIOffset=dd}",
+        .guestSize = 8,
+        .hostSize = 16,
+        .guestToHost = LC32Host2Floats,
+        .hostToGuest = LC32Guest2Floats,
+    },
+    {
+        .guestEncoding = "{CGAffineTransform=ffffff}",
+        .hostEncoding = "{CGAffineTransform=dddddd}",
+        .guestSize = 24,
+        .hostSize = 48,
+        .guestToHost = LC32Host6Floats,
+        .hostToGuest = LC32Guest6Floats,
+    },
+    {
         .guestEncoding = "{CGRect={CGPoint=ff}{CGSize=ff}}",
         .hostEncoding = "{CGRect={CGPoint=dd}{CGSize=dd}}",
         .guestSize = 16,
@@ -183,6 +207,14 @@ static const LC32ValueLayout LC32ValueLayouts[] = {
     {
         .guestEncoding = "{UIEdgeInsets=ffff}",
         .hostEncoding = "{UIEdgeInsets=dddd}",
+        .guestSize = 16,
+        .hostSize = 32,
+        .guestToHost = LC32Host4Floats,
+        .hostToGuest = LC32Guest4Floats,
+    },
+    {
+        .guestEncoding = "{NSEdgeInsets=ffff}",
+        .hostEncoding = "{NSEdgeInsets=dddd}",
         .guestSize = 16,
         .hostSize = 32,
         .guestToHost = LC32Host4Floats,
@@ -240,6 +272,110 @@ static const LC32ValueLayout *LC32ValueLayoutForHostEncoding(
         }
     }
     return NULL;
+}
+
+/*
+ * Check whether an ObjC type encoding represents an arbitrary POD struct
+ * whose fields all have identical ARM32 and ARM64 sizes/alignments (e.g.
+ * {?=ii}, {MyPair=ff}, etc.), rejecting pointers, objects, selectors, blocks,
+ * and long/unsigned long fields whose width differs across ABIs.
+ */
+static BOOL LC32MeasurePODEncoding(const char **cursor,
+                                   uint32_t *outSize,
+                                   uint32_t *outAlign) {
+    const char *p = LC32UnqualifiedValueType(*cursor);
+    if(!p || !*p) return NO;
+
+    uint32_t size = 0;
+    uint32_t align = 1;
+    switch(*p) {
+        case 'B':
+        case 'C':
+        case 'c':
+            size = 1; align = 1; p++;
+            break;
+        case 'S':
+        case 's':
+            size = 2; align = 2; p++;
+            break;
+        case 'I':
+        case 'i':
+        case 'f':
+            size = 4; align = 4; p++;
+            break;
+        case 'Q':
+        case 'q':
+        case 'd':
+            size = 8; align = 8; p++;
+            break;
+        case '[': {
+            p++;
+            uint32_t count = 0;
+            if(*p < '0' || *p > '9') return NO;
+            while(*p >= '0' && *p <= '9') {
+                if(count > UINT32_MAX / 10) return NO;
+                count = count * 10 + (uint32_t)(*p - '0');
+                p++;
+            }
+            uint32_t elemSize = 0, elemAlign = 1;
+            if(!LC32MeasurePODEncoding(&p, &elemSize, &elemAlign)) return NO;
+            if(*p != ']') return NO;
+            p++;
+            if(count > 0 && elemSize > LC32_HOST_SIZED_INDIRECT_MAX_SIZE / count)
+                return NO;
+            size = count * elemSize;
+            align = elemAlign;
+            break;
+        }
+        case '{': {
+            p++;
+            while(*p && *p != '=' && *p != '}') p++;
+            if(*p == '=') {
+                p++;
+                uint32_t offset = 0;
+                uint32_t maxAlign = 1;
+                while(*p && *p != '}') {
+                    uint32_t fSize = 0, fAlign = 1;
+                    if(!LC32MeasurePODEncoding(&p, &fSize, &fAlign))
+                        return NO;
+                    if(fAlign > maxAlign) maxAlign = fAlign;
+                    const uint32_t rem = offset % fAlign;
+                    if(rem) offset += fAlign - rem;
+                    if(fSize > LC32_HOST_SIZED_INDIRECT_MAX_SIZE - offset)
+                        return NO;
+                    offset += fSize;
+                }
+                const uint32_t rem = offset % maxAlign;
+                if(rem) offset += maxAlign - rem;
+                size = offset;
+                align = maxAlign;
+            }
+            if(*p != '}') return NO;
+            p++;
+            break;
+        }
+        default:
+            return NO;
+    }
+    if(size > LC32_HOST_SIZED_INDIRECT_MAX_SIZE) return NO;
+    *cursor = p;
+    if(outSize) *outSize = size;
+    if(outAlign) *outAlign = align;
+    return YES;
+}
+
+static BOOL LC32FixedWidthPODStructSize(const char *type, uint32_t *outSize) {
+    type = LC32UnqualifiedValueType(type);
+    if(!type || *type != '{') return NO;
+    const char *cursor = type;
+    uint32_t size = 0;
+    if(!LC32MeasurePODEncoding(&cursor, &size, NULL)) return NO;
+    if(*cursor != '\0' || size == 0 ||
+       size > LC32_HOST_SIZED_INDIRECT_MAX_SIZE) {
+        return NO;
+    }
+    if(outSize) *outSize = size;
+    return YES;
 }
 
 /* Native Darwin keeps these scalar widths identical to ARM32 except for
@@ -372,6 +508,9 @@ static char *LC32HostValueTypeEncoding(id value, uint32_t *hostCapacity) {
         if(LC32ScalarValueSizes(unqualifiedType, NULL, &nativeSize) &&
            hostCapacity) {
             *hostCapacity = nativeSize;
+        } else if(LC32FixedWidthPODStructSize(unqualifiedType, &nativeSize) &&
+                  hostCapacity) {
+            *hostCapacity = nativeSize;
         }
         const char *numberEncoding = LC32CanonicalGuestNumberEncoding(
             value, unqualifiedType);
@@ -480,17 +619,27 @@ static id LC32InstallGuestValueStorage(id value, const void *bytes,
     } else {
         const LC32ValueLayout *layout =
             LC32ValueLayoutForEncoding(unqualifiedType);
-        if(!layout) {
-            LC32RejectUnsupportedValueType(
-                "valueWithBytes:objCType:", type);
-            return nil;
+        if(layout) {
+            hostValueStorage = malloc(layout->hostSize);
+            if(!hostValueStorage) return nil;
+            layout->guestToHost(bytes, hostValueStorage);
+            guestValueSize = layout->guestSize;
+            hostValueSize = layout->hostSize;
+            hostEncoding = layout->hostEncoding;
+        } else {
+            uint32_t podSize = 0;
+            if(!LC32FixedWidthPODStructSize(unqualifiedType, &podSize)) {
+                LC32RejectUnsupportedValueType(
+                    "valueWithBytes:objCType:", type);
+                return nil;
+            }
+            hostValueStorage = malloc(podSize);
+            if(!hostValueStorage) return nil;
+            memcpy(hostValueStorage, bytes, podSize);
+            guestValueSize = podSize;
+            hostValueSize = podSize;
+            hostEncoding = unqualifiedType;
         }
-        hostValueStorage = malloc(layout->hostSize);
-        if(!hostValueStorage) return nil;
-        layout->guestToHost(bytes, hostValueStorage);
-        guestValueSize = layout->guestSize;
-        hostValueSize = layout->hostSize;
-        hostEncoding = layout->hostEncoding;
     }
 
     static uint64_t hostCommand __attribute__((aligned(8)));
@@ -580,8 +729,11 @@ static id LC32InstallGuestValueStorage(id value, const void *bytes,
     const LC32ValueLayout *layout =
         LC32ValueLayoutForEncoding(unqualifiedType);
     uint32_t guestSize = 0;
+    BOOL isPODStruct = NO;
     if(layout) {
         guestSize = layout->guestSize;
+    } else if(LC32FixedWidthPODStructSize(unqualifiedType, &guestSize)) {
+        isPODStruct = YES;
     } else if(!LC32ScalarValueSizes(
                   unqualifiedType, &guestSize, NULL)) {
         [storage release];
@@ -618,6 +770,8 @@ static id LC32InstallGuestValueStorage(id value, const void *bytes,
 
     if(layout) {
         layout->hostToGuest(hostBytes, value);
+    } else if(isPODStruct) {
+        memcpy(value, hostBytes, guestSize);
     } else if(!LC32ConvertHostScalarToGuest(
                   unqualifiedType, hostBytes, value)) {
         LC32RejectUnsupportedValueType("getValue:", type);

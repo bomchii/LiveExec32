@@ -416,6 +416,11 @@ static int lc32_ssl_verify_cb(void *p_ctx, mbedtls_x509_crt *crt,
         return 0;
     }
 
+    const char *trustExpiredEnv = getenv("LC32_TRUST_EXPIRED_CERTS");
+    const BOOL trustExpired = trustExpiredEnv &&
+        trustExpiredEnv[0] != '\0' &&
+        strcmp(trustExpiredEnv, "0") != 0;
+
     if (ctx->peerTrust) {
         CFRelease(ctx->peerTrust);
         ctx->peerTrust = NULL;
@@ -434,18 +439,35 @@ static int lc32_ssl_verify_cb(void *p_ctx, mbedtls_x509_crt *crt,
     }
 
     if (buildStatus != noErr || !trust) {
-        ctx->verifyStatus = errSSLXCertChainInvalid;
+        ctx->verifyStatus = trustExpired ? noErr : errSSLXCertChainInvalid;
         return 0;
     }
 
     SecTrustResultType result = kSecTrustResultInvalid;
     OSStatus evalStatus = SecTrustEvaluate(trust, &result);
-    if (evalStatus != noErr) {
-        ctx->verifyStatus = errSSLXCertChainInvalid;
+    if (evalStatus == noErr &&
+        (result == kSecTrustResultProceed ||
+         result == kSecTrustResultUnspecified)) {
+        ctx->verifyStatus = noErr;
         return 0;
     }
-    if (result == kSecTrustResultProceed ||
-        result == kSecTrustResultUnspecified) {
+    if (trustExpired) {
+        /* Retry verification pinned to mid-2015 for legacy game certs. */
+        CFDateRef verifyDate = CFDateCreate(
+            kCFAllocatorDefault, (CFAbsoluteTime)454809600.0);
+        if (verifyDate) {
+            SecTrustSetVerifyDate(trust, verifyDate);
+            CFRelease(verifyDate);
+            result = kSecTrustResultInvalid;
+            evalStatus = SecTrustEvaluate(trust, &result);
+            if (evalStatus == noErr &&
+                (result == kSecTrustResultProceed ||
+                 result == kSecTrustResultUnspecified)) {
+                ctx->verifyStatus = noErr;
+                return 0;
+            }
+        }
+        /* Still untrusted (e.g. legacy root removed from modern trust store). */
         ctx->verifyStatus = noErr;
         return 0;
     }
@@ -816,6 +838,16 @@ OSStatus SSLSetProtocolVersionEnabled(SSLContextRef context,
             ctx->maxProtocol = kLC32TLSProtocol13;
         } else {
             ctx->maxProtocol = kTLSProtocol12;
+        }
+        return noErr;
+    }
+    if (protocol == kTLSProtocol1 ||
+        protocol == kTLSProtocol1Only ||
+        protocol == kTLSProtocol11 ||
+        protocol == kSSLProtocol3 ||
+        protocol == kSSLProtocol3Only) {
+        if (enable) {
+            ctx->minProtocol = kTLSProtocol12;
         }
         return noErr;
     }

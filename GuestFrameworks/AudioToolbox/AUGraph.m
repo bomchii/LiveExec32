@@ -19,12 +19,27 @@ typedef struct LC32GraphInput {
     AURenderCallbackStruct callback;
 } LC32GraphInput;
 
+typedef struct LC32GraphRenderNotify {
+    struct LC32GraphRenderNotify *next;
+    AURenderCallback callback;
+    void *userData;
+} LC32GraphRenderNotify;
+
 struct OpaqueAUGraph {
     LC32GraphNode *nodes;
     LC32GraphInput *inputs;
+    LC32GraphRenderNotify *renderNotifies;
     AUNode nextID;
     Boolean open, initialized, running, dirty;
 };
+
+static AudioUnit FindOutputUnit(AUGraph graph) {
+    for(LC32GraphNode *node = graph ? graph->nodes : NULL; node; node = node->next) {
+        if(node->description.componentType == kAudioUnitType_Output && node->unit)
+            return node->unit;
+    }
+    return NULL;
+}
 
 static LC32GraphNode *FindNode(AUGraph graph, AUNode id) {
     for(LC32GraphNode *node = graph ? graph->nodes : NULL; node; node = node->next)
@@ -262,6 +277,16 @@ OSStatus AUGraphOpen(AUGraph graph) {
             if(result) break;
         }
     }
+    if(!result) {
+        AudioUnit outputUnit = FindOutputUnit(graph);
+        if(outputUnit) {
+            for(LC32GraphRenderNotify *notify = graph->renderNotifies;
+                notify; notify = notify->next) {
+                (void)AudioUnitAddRenderNotify(
+                    outputUnit, notify->callback, notify->userData);
+            }
+        }
+    }
     if(result) {
         for(LC32GraphNode *node = graph->nodes; node; node = node->next) {
             if(node->unit) AudioComponentInstanceDispose(node->unit);
@@ -353,6 +378,11 @@ OSStatus DisposeAUGraph(AUGraph graph) {
     if(!graph) return kAudio_ParamError;
     OSStatus result = AUGraphClose(graph);
     if(result) return result;
+    while(graph->renderNotifies) {
+        LC32GraphRenderNotify *notify = graph->renderNotifies;
+        graph->renderNotifies = notify->next;
+        free(notify);
+    }
     while(graph->inputs) {
         LC32GraphInput *input = graph->inputs;
         graph->inputs = input->next;
@@ -382,5 +412,47 @@ OSStatus AUGraphIsInitialized(AUGraph graph, Boolean *value) {
 OSStatus AUGraphIsRunning(AUGraph graph, Boolean *value) {
     if(!graph || !value) return kAudio_ParamError;
     *value = graph->running;
+    return noErr;
+}
+
+OSStatus AUGraphAddRenderNotify(AUGraph graph,
+                                AURenderCallback inCallback,
+                                void *inRefCon) {
+    if(!graph || !inCallback) return kAudio_ParamError;
+    LC32GraphRenderNotify *entry = calloc(1, sizeof(*entry));
+    if(!entry) return kAudio_MemFullError;
+    entry->callback = inCallback;
+    entry->userData = inRefCon;
+    entry->next = graph->renderNotifies;
+    graph->renderNotifies = entry;
+    if(graph->open) {
+        AudioUnit outputUnit = FindOutputUnit(graph);
+        if(outputUnit) {
+            return AudioUnitAddRenderNotify(outputUnit, inCallback, inRefCon);
+        }
+    }
+    return noErr;
+}
+
+OSStatus AUGraphRemoveRenderNotify(AUGraph graph,
+                                   AURenderCallback inCallback,
+                                   void *inRefCon) {
+    if(!graph || !inCallback) return kAudio_ParamError;
+    LC32GraphRenderNotify **link = &graph->renderNotifies;
+    while(*link) {
+        LC32GraphRenderNotify *entry = *link;
+        if(entry->callback == inCallback && entry->userData == inRefCon) {
+            *link = entry->next;
+            free(entry);
+            break;
+        }
+        link = &entry->next;
+    }
+    if(graph->open) {
+        AudioUnit outputUnit = FindOutputUnit(graph);
+        if(outputUnit) {
+            return AudioUnitRemoveRenderNotify(outputUnit, inCallback, inRefCon);
+        }
+    }
     return noErr;
 }

@@ -2288,8 +2288,9 @@ static OSStatus LC32AudioUnitSetProperty(AudioUnit inUnit, AudioUnitPropertyID i
 
 OSStatus AudioUnitAddPropertyListener(AudioUnit unit, AudioUnitPropertyID property,
         AudioUnitPropertyListenerProc proc, void *userData) {
+    if(!unit || !proc) return kAudio_ParamError;
     LC32SilentAudioUnit *silent = LC32SilentAudioUnitForHandle(unit);
-    if(!silent || !proc) return kAudio_ParamError;
+    if(!silent) return noErr;
     pthread_mutex_lock(&silent->mutex);
     size_t count = silent->propertyListenerCount;
     if(silent->disposed || count == SIZE_MAX / sizeof(LC32AudioPropertyListener)) {
@@ -2308,8 +2309,9 @@ OSStatus AudioUnitAddPropertyListener(AudioUnit unit, AudioUnitPropertyID proper
 
 static OSStatus LC32RemovePropertyListener(AudioUnit unit, AudioUnitPropertyID property,
         AudioUnitPropertyListenerProc proc, void *userData, BOOL matchUserData) {
+    if(!unit || !proc) return kAudio_ParamError;
     LC32SilentAudioUnit *silent = LC32SilentAudioUnitForHandle(unit);
-    if(!silent || !proc) return kAudio_ParamError;
+    if(!silent) return noErr;
     pthread_mutex_lock(&silent->mutex);
     size_t remaining = 0;
     for(size_t i = 0; i < silent->propertyListenerCount; ++i) {
@@ -2777,8 +2779,9 @@ OSStatus AudioUnitGetParameter(AudioUnit inUnit,
 OSStatus AudioUnitAddRenderNotify(AudioUnit inUnit,
                                   AURenderCallback inProc,
                                   void *inProcUserData) {
+    if(!inUnit || !inProc) return kAudio_ParamError;
     LC32SilentAudioUnit *silent = LC32SilentAudioUnitForHandle(inUnit);
-    if(!silent || !inProc) return kAudio_ParamError;
+    if(!silent) return noErr;
 
     pthread_mutex_lock(&silent->mutex);
     if(silent->renderNotifyCount ==
@@ -2807,8 +2810,9 @@ OSStatus AudioUnitAddRenderNotify(AudioUnit inUnit,
 OSStatus AudioUnitRemoveRenderNotify(AudioUnit inUnit,
                                      AURenderCallback inProc,
                                      void *inProcUserData) {
+    if(!inUnit || !inProc) return kAudio_ParamError;
     LC32SilentAudioUnit *silent = LC32SilentAudioUnitForHandle(inUnit);
-    if(!silent || !inProc) return kAudio_ParamError;
+    if(!silent) return noErr;
 
     pthread_mutex_lock(&silent->mutex);
     size_t index = 0;
@@ -5309,4 +5313,15 @@ OSStatus MusicDeviceStopNote(MusicDeviceComponent inUnit,
     }
     pthread_mutex_unlock(&silent->mutex);
     return noErr;
+}
+
+__attribute__((visibility("default")))
+void CAShow(void *inObject) {
+    (void)inObject;
+}
+
+__attribute__((visibility("default")))
+void CAShowFile(void *inObject, FILE *inFile) {
+    (void)inObject;
+    (void)inFile;
 }
