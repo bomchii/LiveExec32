@@ -457,7 +457,7 @@ JSValueRef ResolveValue(u32 token) {
 
 JSObjectRef ResolveObject(u32 token) {
     return reinterpret_cast<JSObjectRef>(
-        const_cast<void *>(ResolveValue(token)));
+        ResolveHandle(token, HandleKind::Value));
 }
 
 JSClassRef ResolveClass(u32 token) {

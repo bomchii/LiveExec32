@@ -819,6 +819,9 @@ BOOL LC32LegacyPrefersStatusBarHidden(UIViewController *, SEL) {
     return LC32GuestInterfacePolicy().statusBarHidden;
 }
 
+bool LC32GuestNeedsLegacyIPadCanvas(void);
+bool LC32GuestUsesFixedLandscapePhoneCanvas(void);
+
 static bool LC32DeferSystemGesturesEnabled(void) {
     const char *env = getenv("LC32_DEFER_SYSTEM_GESTURES");
     return !(env && env[0] == '0' && env[1] == '\0');
