@@ -401,6 +401,9 @@ static NSInteger LC32AVAudioSessionCurrentHardwareOutputChannels(
     return ((NSInteger (*)(id, SEL))objc_msgSend)(self, modern);
 }
 
+extern "C" void LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation(void)
+    __attribute__((weak_import));
+
 static BOOL LC32AVAudioSessionSetActiveWithFlags(
         id self, SEL _cmd, BOOL active, NSInteger flags, NSError **outError) {
     (void)_cmd;
@@ -412,10 +415,6 @@ static BOOL LC32AVAudioSessionSetActiveWithFlags(
     return ((BOOL (*)(id, SEL, BOOL, NSUInteger, NSError **))objc_msgSend)(
         self, modern, active, static_cast<NSUInteger>(flags), outError);
 }
-
-// Weak-imported: W12-5 defines this symbol in AudioToolbox / AVAudioPlayer hooks.
-extern "C" void LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation(void)
-    __attribute__((weak_import));
 
 static void LC32GuestAudioSessionRequestRecordPermission(
         id self, SEL _cmd, void (^response)(BOOL granted)) {
@@ -1379,7 +1378,7 @@ static UIWindow *LC32FindActiveGuestWindow(UIApplication *app) {
                 if(win.hidden) continue;
                 BOOL isGuest = NO;
 #if LC32_UIKIT_COMPATIBILITY
-                isGuest = (win.guest_selfOrNull != nil);
+                isGuest = (win.guest_selfOrNull != 0);
 #endif
                 if(win.isKeyWindow && isGuest) return win;
                 if(isGuest && !fallback) fallback = win;
