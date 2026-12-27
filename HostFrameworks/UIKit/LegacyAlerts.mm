@@ -20,6 +20,14 @@
 struct LC32AlertBuildVersion { uint32_t platform, version; };
 extern "C" bool dyld_program_sdk_at_least(LC32AlertBuildVersion version);
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@interface LC32AlertViewDelegateProxy : NSObject <UIAlertViewDelegate>
+@property(nonatomic, weak) id<UIAlertViewDelegate> target;
+@property(nonatomic, weak) UIAlertView *alertView;
+@end
+#pragma clang diagnostic pop
+
 namespace {
 struct NativeMethod {
     Class owner;
@@ -185,67 +193,6 @@ void ScheduleOrphanedAlertWindowCleanup(void) {
             CleanupOrphanedAlertWindows();
         });
 }
-
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-@interface LC32AlertViewDelegateProxy : NSObject <UIAlertViewDelegate>
-@property(nonatomic, weak) id<UIAlertViewDelegate> target;
-@property(nonatomic, weak) UIAlertView *alertView;
-@end
-
-@implementation LC32AlertViewDelegateProxy
-- (BOOL)respondsToSelector:(SEL)aSelector {
-    if(aSelector == @selector(didPresentAlertView:) ||
-       aSelector == @selector(alertView:clickedButtonAtIndex:) ||
-       aSelector == @selector(alertView:willDismissWithButtonIndex:) ||
-       aSelector == @selector(alertView:didDismissWithButtonIndex:)) {
-        return [super respondsToSelector:aSelector] || [self.target respondsToSelector:aSelector];
-    }
-    return [self.target respondsToSelector:aSelector] || [super respondsToSelector:aSelector];
-}
-- (id)forwardingTargetForSelector:(SEL)aSelector {
-    return self.target;
-}
-- (void)didPresentAlertView:(UIAlertView *)alertView {
-    objc_setAssociatedObject(alertView, kLC32AlertDidPresentKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if([self.target respondsToSelector:@selector(didPresentAlertView:)]) {
-        [self.target didPresentAlertView:alertView];
-    }
-}
-- (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)buttonIndex {
-    // Programmatic dismissWithClickedButtonIndex:animated: must never fire clickedButtonAtIndex:.
-    if([objc_getAssociatedObject(alertView, kLC32AlertProgrammaticDismissKey) boolValue]) {
-        return;
-    }
-    if([self.target respondsToSelector:@selector(alertView:clickedButtonAtIndex:)]) {
-        [self.target alertView:alertView clickedButtonAtIndex:buttonIndex];
-    }
-}
-- (void)alertView:(UIAlertView *)alertView willDismissWithButtonIndex:(NSInteger)buttonIndex {
-    if(![objc_getAssociatedObject(alertView, kLC32AlertDidPresentKey) boolValue]) {
-        objc_setAssociatedObject(alertView, kLC32AlertDidPresentKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if([self.target respondsToSelector:@selector(didPresentAlertView:)]) {
-            [self.target didPresentAlertView:alertView];
-        }
-    }
-    if([self.target respondsToSelector:@selector(alertView:willDismissWithButtonIndex:)]) {
-        [self.target alertView:alertView willDismissWithButtonIndex:buttonIndex];
-    }
-}
-- (void)alertView:(UIAlertView *)alertView didDismissWithButtonIndex:(NSInteger)buttonIndex {
-    if(![objc_getAssociatedObject(alertView, kLC32AlertDidPresentKey) boolValue]) {
-        objc_setAssociatedObject(alertView, kLC32AlertDidPresentKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if([self.target respondsToSelector:@selector(didPresentAlertView:)]) {
-            [self.target didPresentAlertView:alertView];
-        }
-    }
-    objc_setAssociatedObject(alertView, kLC32AlertProgrammaticDismissKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if([self.target respondsToSelector:@selector(alertView:didDismissWithButtonIndex:)]) {
-        [self.target alertView:alertView didDismissWithButtonIndex:buttonIndex];
-    }
-}
-@end
-#pragma clang diagnostic pop
 
 void DismissAlertViewSafely(id self, SEL selector, NSInteger buttonIndex, BOOL animated) {
     __weak id weakSelf = self;
@@ -534,6 +481,62 @@ bool PrepareHooks(void) {
     return true;
 }
 } // namespace
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@implementation LC32AlertViewDelegateProxy
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if(aSelector == @selector(didPresentAlertView:) ||
+       aSelector == @selector(alertView:clickedButtonAtIndex:) ||
+       aSelector == @selector(alertView:willDismissWithButtonIndex:) ||
+       aSelector == @selector(alertView:didDismissWithButtonIndex:)) {
+        return [super respondsToSelector:aSelector] || [self.target respondsToSelector:aSelector];
+    }
+    return [self.target respondsToSelector:aSelector] || [super respondsToSelector:aSelector];
+}
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    return self.target;
+}
+- (void)didPresentAlertView:(UIAlertView *)alertView {
+    objc_setAssociatedObject(alertView, kLC32AlertDidPresentKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if([self.target respondsToSelector:@selector(didPresentAlertView:)]) {
+        [self.target didPresentAlertView:alertView];
+    }
+}
+- (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)buttonIndex {
+    // Programmatic dismissWithClickedButtonIndex:animated: must never fire clickedButtonAtIndex:.
+    if([objc_getAssociatedObject(alertView, kLC32AlertProgrammaticDismissKey) boolValue]) {
+        return;
+    }
+    if([self.target respondsToSelector:@selector(alertView:clickedButtonAtIndex:)]) {
+        [self.target alertView:alertView clickedButtonAtIndex:buttonIndex];
+    }
+}
+- (void)alertView:(UIAlertView *)alertView willDismissWithButtonIndex:(NSInteger)buttonIndex {
+    if(![objc_getAssociatedObject(alertView, kLC32AlertDidPresentKey) boolValue]) {
+        objc_setAssociatedObject(alertView, kLC32AlertDidPresentKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if([self.target respondsToSelector:@selector(didPresentAlertView:)]) {
+            [self.target didPresentAlertView:alertView];
+        }
+    }
+    if([self.target respondsToSelector:@selector(alertView:willDismissWithButtonIndex:)]) {
+        [self.target alertView:alertView willDismissWithButtonIndex:buttonIndex];
+    }
+}
+- (void)alertView:(UIAlertView *)alertView didDismissWithButtonIndex:(NSInteger)buttonIndex {
+    if(![objc_getAssociatedObject(alertView, kLC32AlertDidPresentKey) boolValue]) {
+        objc_setAssociatedObject(alertView, kLC32AlertDidPresentKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if([self.target respondsToSelector:@selector(didPresentAlertView:)]) {
+            [self.target didPresentAlertView:alertView];
+        }
+    }
+    objc_setAssociatedObject(alertView, kLC32AlertProgrammaticDismissKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if([self.target respondsToSelector:@selector(alertView:didDismissWithButtonIndex:)]) {
+        [self.target alertView:alertView didDismissWithButtonIndex:buttonIndex];
+    }
+}
+@end
+#pragma clang diagnostic pop
 
 @interface LC32LegacyAlerts : NSObject
 @end
