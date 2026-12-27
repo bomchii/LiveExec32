@@ -7,12 +7,12 @@ on:
         description: "macOS runner label"
         required: false
         type: choice
-        default: macos-15-intel
+        default: macos-latest
         options:
-          - macos-15-intel
-          - macos-15
           - macos-latest
+          - macos-15
           - macos-26
+          - macos-15-intel
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -55,9 +55,9 @@ jobs:
         tools_dir="$RUNNER_TEMP/lc32-tools"
         mkdir -p "$tools_dir"
 
-        # On Intel macOS Sequoia, Homebrew stopped providing bottles for boost/ldid
-        # (building boost+icu4c+cmake from source takes 30+ min). Install only make
-        # via brew, fetch prebuilt Procursus ldid, and extract header-only Boost.
+        # Keep Homebrew use minimal: install only GNU make via brew when the
+        # runner image lacks gmake, fetch prebuilt Procursus ldid, and extract
+        # header-only Boost instead of building it from source.
         if ! command -v gmake >/dev/null 2>&1; then
           brew install make
         fi
