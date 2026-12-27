@@ -5,8 +5,11 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+extern "C" uint32_t LC32GetGuestExecutableSDKVersion(void);
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
